@@ -12,6 +12,8 @@ After SPAKE2, HKDF-SHA256 splits the shared secret into one key per direction an
 
 QUIC uses self-signed peer certificates, pinned in both directions to the fingerprints exchanged during key confirmation (`network/quic.rs`). The receiver, as QUIC client, accepts only the sender's certificate. The sender, as QUIC server, requires a client certificate and accepts only the receiver's, so a stranger who connects first is refused rather than served. Handshake signatures are verified, so a copy of a certificate is useless without its private key. Before pinning, the sender accepts no QUIC connection at all. Integrity of the transfer itself does not depend on this, because it comes from the sealed peer channel (`network/secure.rs`): every frame is opened with the direction key and a per-direction counter nonce, so an on-path attacker who does not know the code cannot forge, replay, reorder or reflect frames, and every frame a peer acts on is the next one its peer sent. Dropping frames is detected only as a stall: the final `TransferComplete` is not acknowledged, so if it is withheld the sender reports success while the receiver never finishes (it does not report a completed transfer). A party that knows the whole code can run its own SPAKE2 exchanges and act as a man in the middle; the signaling server and `ws://` observers see only the nameplate and cannot.
 
+QUIC's TLS 1.3 handshake runs on the aws-lc-rs provider and offers the hybrid X25519MLKEM768 key exchange first (classical X25519 combined with ML-KEM-768), so a direct-path session recorded today stays sealed unless both are broken. A peer built before this change negotiates plain X25519 instead. This post-quantum layer covers the direct QUIC path only. SPAKE2 is classical, and relay mode carries frames over the signaling WebSocket without QUIC, so a relayed transfer that is recorded now rests on SPAKE2 alone until a post-quantum PAKE is available.
+
 The ProVerif models in `formal/` check these properties; see `formal/README.md` for what is proved and under which abstractions.
 
 ## File encryption and integrity
@@ -29,6 +31,7 @@ The receiver writes incoming files to the selected save directory. When no direc
 
 ## Known limitations
 
+- Post-quantum key exchange protects the direct QUIC path only; relay mode and the SPAKE2 step remain classical.
 - There is no certificate authority: certificates are pinned to fingerprints confirmed under the SPAKE2 key, so peer authentication still rests entirely on the transfer code.
 - Anyone told the whole code can join in the receiver's place; share it only through a channel you trust.
 - The signaling server sees participant IP addresses and nameplates. Relay mode also exposes timing and message sizes.
