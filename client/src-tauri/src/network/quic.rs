@@ -54,7 +54,9 @@ impl QuicEndpoint {
         let cert_fingerprint = fingerprint(&cert_der);
 
         let expected_client = Arc::new(RwLock::new(None));
-        let server_crypto = rustls::ServerConfig::builder()
+        let server_crypto = rustls::ServerConfig::builder_with_provider(crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| AppError::Crypto(format!("server TLS versions: {e}")))?
             .with_client_cert_verifier(Arc::new(PinnedClientVerifier {
                 expected: expected_client.clone(),
                 algorithms: algorithms(),
@@ -131,7 +133,9 @@ impl QuicEndpoint {
         addr: SocketAddr,
         peer_fingerprint: [u8; 32],
     ) -> AppResult<Connection> {
-        let client_crypto = rustls::ClientConfig::builder()
+        let client_crypto = rustls::ClientConfig::builder_with_provider(crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| AppError::Crypto(format!("client TLS versions: {e}")))?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(PinnedServerVerifier {
                 expected: peer_fingerprint,
@@ -185,8 +189,19 @@ impl Drop for QuicEndpoint {
     }
 }
 
+/// The rustls provider for every QUIC handshake, on both sides.
+///
+/// aws-lc-rs with `prefer-post-quantum` offers the hybrid X25519MLKEM768 key
+/// exchange first (X25519 and ML-KEM-768 combined, so the session key holds
+/// unless both break) and falls back to classical X25519 for a peer built
+/// before this change. TLS 1.3 signs the whole handshake, so an attacker
+/// cannot force that fallback between two current peers.
+pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
 fn algorithms() -> WebPkiSupportedAlgorithms {
-    rustls::crypto::ring::default_provider().signature_verification_algorithms
+    crypto_provider().signature_verification_algorithms
 }
 
 fn check_pin(cert: &CertificateDer<'_>, expected: Option<[u8; 32]>) -> Result<(), rustls::Error> {
