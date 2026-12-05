@@ -22,5 +22,5 @@ jobs:
 
       - name: Policy checks
         run: |
-          node --test scripts/ci/require-tests-and-docs.test.mjs
+          node --test scripts/ci/*.test.mjs
           node scripts/ci/require-tests-and-docs.mjs

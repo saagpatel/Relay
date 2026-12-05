@@ -20,6 +20,17 @@ go -C server mod verify
 make check
 ```
 
+### Check Lighthouse scores
+
+From the repository root, build the client and run Lighthouse. It writes reports to `client/.lighthouseci/`.
+
+```bash
+pnpm --dir client build
+pnpm --dir client lighthouse
+```
+
+To publish a temporary public report link, run `LHCI_UPLOAD__TARGET=temporary-public-storage pnpm --dir client lighthouse`.
+
 ### Run the client
 
 Start the local signaling server with `cd server && go run .` in a separate terminal at the repository root. The client defaults to `ws://localhost:8080`. For transfers between computers, configure both clients in Settings to use a signaling server they can both reach.
