@@ -22,6 +22,7 @@ This document defines the minimum release gates for Relay and maps them to concr
 - `scripts/ci/validate-operational-config.mjs` validates both config files for schema and policy correctness.
 - GitHub Actions workflows enforce build/test checks against `master` and `main` (transitional compatibility).
 - CI vulnerability scanning is hard-fail via `govulncheck`, `cargo audit`, and `pnpm audit`.
+- G3 requires the Rust audit to fail on vulnerabilities after configured ignores. It must print unmaintained, unsound, yanked, and notice warnings and allow a warning-only report to pass.
 - `scripts/ci/check-release-evidence.mjs` enforces G3/G5 evidence in enforced mode and template presence pre-credentials.
 - `scripts/ci/check-release-materials.mjs` enforces required release materials in release preflight.
 
