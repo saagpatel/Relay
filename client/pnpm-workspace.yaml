@@ -15,9 +15,11 @@ overrides:
   basic-ftp: ^6.2.6
   ip-address: ^10.7.4
   js-yaml: ^3.15.0
+  # GHSA-wp8c-jm64-5g84: babel-plugin-jsx-dom-expressions still pins parse5 ^7; build-time only.
+  parse5: ^8.1.1
   postcss: ^8.5.16
   qs: ^6.15.2
   tmp: ^0.2.6
   uuid: ^11.1.1
   ws@7: ^7.5.11
-  ws@8: ^8.21.0
+  ws@8: ^8.23.0
