@@ -21,6 +21,7 @@ func main() {
 	maxSessions := flag.Int("max-sessions", cfg.MaxSessions, "maximum concurrent sessions")
 	sessionTTL := flag.Duration("session-ttl", cfg.SessionTTL, "session time-to-live")
 	relayRateLimit := flag.Int64("relay-rate-limit", cfg.RelayRateLimit, "relay rate limit in bytes/sec (default 10 MB/s)")
+	stunAddr := flag.String("stun-addr", cfg.StunAddr, "UDP address that tells clients their outside address, for example 192.0.2.7:3478, or several with commas (default off)")
 	flag.Parse()
 	if err := (serverConfig{Addr: *addr, MaxSessions: *maxSessions, SessionTTL: *sessionTTL, RelayRateLimit: *relayRateLimit}).validate(); err != nil {
 		log.Fatalf("server configuration error: %v", err)
@@ -31,6 +32,10 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	go srv.CleanupLoopContext(ctx, 60*time.Second)
+
+	if err := startAddressResponder(ctx, *stunAddr); err != nil {
+		log.Fatalf("address responder (RELAY_STUN_ADDR) failed: %v", err)
+	}
 
 	mux := newMux(srv)
 

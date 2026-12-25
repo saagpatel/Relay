@@ -122,6 +122,7 @@ Relay is a peer-to-peer file transfer application with automatic connection fall
    - **On Success**: Direct P2P transfer (LAN speed)
    - **On Failure**: Both request relay from server
    - Server accepts relay → establishes relay loop
+   - A peer waiting for the relay stops after 30 seconds in all, or as soon as the server says the other peer left. The server also sends an `error` in that case, and when a relay request arrives with nobody on the other side, because older clients ignore `peer_disconnected` while they wait
 
 5. **File Transfer** (Both)
    - Every peer message from here on is sealed with the sender's direction key and a counter nonce (`network/secure.rs`)
