@@ -16,12 +16,15 @@ use std::time::Duration;
 
 use relay_lib::commands::receive::run_receive_with_signaling;
 use relay_lib::commands::send::run_send_with_signaling;
+use relay_lib::crypto::spake::KeyExchange;
 use relay_lib::error::AppError;
 use relay_lib::network::lock::{KeyLock, KxPolicy};
 use relay_lib::network::quic::QuicEndpoint;
 use relay_lib::network::signaling::SignalingClient;
+use relay_lib::network::transport::Transport;
 use relay_lib::transfer::code::TransferCode;
 use relay_lib::transfer::progress::ProgressEvent;
+use relay_lib::transfer::receiver::run_receive;
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -452,4 +455,108 @@ async fn strict_receiver_refuses_the_relay_when_direct_is_impossible() {
     assert_eq!(out.receiver_connection(), None);
     assert!(!Outcome::completed(&out.sender_events));
     assert_eq!(out.received_sha256, None);
+}
+
+/// The receiver leaves signaling before its direct connection arrives, so the
+/// sender hears `peer_disconnected` while its QUIC accept is still pending.
+/// That is not a request for the relay: the sender must wait for the direct
+/// connection, then use it and say which lock it had. A strict sender is the
+/// one most likely to get this wrong, so it runs strict.
+#[tokio::test]
+async fn sender_hears_the_receiver_leave_signaling_and_still_uses_the_direct_connection() {
+    let server = TestServer::start();
+    let work = tempfile::tempdir().unwrap();
+    let photo = work.path().join("photo.jpg");
+    std::fs::write(&photo, photo_bytes(512 * 1024)).unwrap();
+    let recv_dir = tempfile::tempdir().unwrap();
+
+    let sender_quic = QuicEndpoint::with_policy(0, KxPolicy::PostQuantumOnly)
+        .await
+        .unwrap();
+    let register_addr: SocketAddr =
+        format!("127.0.0.1:{}", sender_quic.local_addr().unwrap().port())
+            .parse()
+            .unwrap();
+    let mut signaling = SignalingClient::allocate(&server.url).await.unwrap();
+    signaling
+        .register("sender", Some(register_addr))
+        .await
+        .unwrap();
+    let nameplate = signaling.wait_for_allocation().await.unwrap();
+    let code = TransferCode::generate(nameplate).to_code_string();
+    let (send_tx, mut send_rx) = mpsc::unbounded_channel::<ProgressEvent>();
+    let send_code = code.clone();
+    let send_photo = photo.clone();
+    let sender = tokio::spawn(async move {
+        run_send_with_signaling(
+            vec![send_photo],
+            sender_quic,
+            &send_code,
+            signaling,
+            ("send-session".into(), send_tx),
+            CancellationToken::new(),
+        )
+        .await
+    });
+
+    // A receiver driven by hand: it does everything the real one does, but it
+    // leaves signaling and waits before it connects.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut rx_signaling = SignalingClient::connect(&server.url, &code).await.unwrap();
+    rx_signaling.register("receiver", None).await.unwrap();
+    let peer = rx_signaling.wait_for_peer().await.unwrap();
+    let kx = KeyExchange::new(&code);
+    let outbound = kx.outbound_message().to_vec();
+    let theirs = rx_signaling.exchange_spake2(&outbound).await.unwrap();
+    let key = kx.finish(&theirs).unwrap();
+    let rx_quic = QuicEndpoint::with_policy(0, KxPolicy::PostQuantumOnly)
+        .await
+        .unwrap();
+    let peer_fp = rx_signaling
+        .exchange_cert_fingerprint(&rx_quic.cert_fingerprint(), &key)
+        .await
+        .unwrap();
+    rx_signaling.disconnect().await.unwrap();
+    // The sender has now been told the receiver left, and is still waiting.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(
+        !sender.is_finished(),
+        "the sender gave up when signaling ended"
+    );
+
+    let addr: SocketAddr = format!("{}:{}", peer.local_ip, peer.local_port)
+        .parse()
+        .unwrap();
+    let (conn, lock) = rx_quic.connect_with_lock(addr, peer_fp).await.unwrap();
+    assert_eq!(lock, KeyLock::PostQuantum);
+    let (send, recv) = conn.accept_bi().await.unwrap();
+    let mut transport = Transport::Direct { send, recv };
+    let (recv_tx, _recv_rx) = mpsc::unbounded_channel::<ProgressEvent>();
+    let (accept_tx, accept_rx) = oneshot::channel::<bool>();
+    let _ = accept_tx.send(true);
+    let received = run_receive(
+        "receive-session".into(),
+        recv_dir.path().to_path_buf(),
+        &mut transport,
+        key,
+        recv_tx,
+        accept_rx,
+        CancellationToken::new(),
+    )
+    .await;
+    received.unwrap();
+    sender.await.unwrap().unwrap();
+
+    let mut events = Vec::new();
+    while let Ok(e) = send_rx.try_recv() {
+        events.push(e);
+    }
+    assert_eq!(
+        Outcome::connection(&events),
+        Some(("direct".to_string(), KeyLock::PostQuantum))
+    );
+    assert_eq!(
+        sha256_hex(&photo),
+        sha256_hex(&recv_dir.path().join("photo.jpg"))
+    );
 }
