@@ -6,11 +6,11 @@ export interface NewSession {
   connectionLock: "unknown";
 }
 export declare function newSession(sessionId: string): NewSession;
-export declare function startSession(
+export declare function startSession<T extends string | { session_id: string }>(
   guard: StartGuard,
-  start: () => Promise<string>,
+  start: () => Promise<T>,
   on: {
-    apply: (session: NewSession) => void;
+    apply: (session: NewSession, answer: T) => void;
     cancel: (sessionId: string) => Promise<unknown>;
     fail: (error: unknown) => void;
   }

@@ -4,6 +4,7 @@ import {
   REQUIRE_POST_QUANTUM_KEY,
   parseRequirePostQuantum,
   saveRequirePostQuantum,
+  settingLocked,
 } from "./require-post-quantum.mjs";
 
 test("only a missing value or the text false is off", () => {
@@ -35,4 +36,14 @@ test("a refused save says so and writes nothing", () => {
     },
   };
   assert.equal(saveRequirePostQuantum(storage, true), false);
+});
+
+test("the setting is locked while a transfer or a code is active, and only then", () => {
+  for (const phase of ["waiting", "connecting", "offer", "transferring", "something new"]) {
+    assert.equal(settingLocked(phase), true, phase);
+  }
+  // After a refusal or a finished transfer it can be changed for the next one.
+  for (const phase of ["idle", "selecting", "entering-code", "completed", "error"]) {
+    assert.equal(settingLocked(phase), false, phase);
+  }
 });
