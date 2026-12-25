@@ -329,8 +329,8 @@ test("an error ends a transfer for good, whatever older event comes after it", a
   assert.ok(relay.has("Transfer Failed"));
 });
 
-/** Waits until the three tries to cancel an abandoned start are over. */
-const triedThrice = () => new Promise((resolve) => setTimeout(resolve, 800));
+/** Waits until the three tries to cancel an abandoned start are over, and a fourth would be, too. */
+const triedThrice = () => new Promise((resolve) => setTimeout(resolve, 1100));
 
 for (const secondIsKnown of [true, false]) {
   const when = secondIsKnown ? "after" : "before";
@@ -391,6 +391,67 @@ test("a transfer that is done before the cancel arrives shows that it is done", 
   assert.equal(relay.focused(), shown);
   assert.ok(!relay.has("Receiving..."));
   assert.notEqual(shown, "Relay");
+});
+
+test("a transfer whose end was reported is not called running when the cancel then fails", async () => {
+  for (const leave of ["Decline", "Accept"]) {
+    const relay = await openRelay();
+    await enterCode(relay);
+    await relay.emit("fileOffer", FILES);
+    let answer;
+    relay.late.set("cancel_transfer", new Promise((resolve) => (answer = resolve)));
+    relay.refused.add("accept_transfer").add("cancel_transfer");
+    await relay.press(leave);
+    await relay.emit("error", { message: "it broke" });
+    answer();
+    await settle();
+    assert.ok(relay.has("Transfer Failed") && relay.has("it broke"));
+    assert.ok(!relay.has("may still be running"), leave);
+  }
+});
+
+test("Try again says that it tries, and that it failed, and the focus is never lost", async () => {
+  const relay = await openRelay();
+  let answer;
+  relay.late.set("start_receive", new Promise((resolve) => (answer = resolve)));
+  relay.refused.add("cancel_transfer");
+  await enterCode(relay);
+  await relay.key("Escape");
+  relay.answers.start_send = { code: "8-cabin-crane", session_id: "s2", port: 5000 };
+  for (const name of ["Send", "Select Files", "Start Sending"]) await relay.press(name);
+  answer();
+  await triedThrice();
+  const cancels = () => relay.calls.filter(([command]) => command === "cancel_transfer").length;
+  const before = cancels();
+  relay.late.set("cancel_transfer", new Promise((resolve) => (answer = resolve)));
+  await relay.press("Try again");
+  assert.equal(relay.focused(), "Trying...");
+  await relay.press("Trying...");
+  assert.equal(cancels(), before + 1, "one try at a time");
+  answer();
+  await settle();
+  assert.match(relay.find('[role="alert"]').textContent, /That did not work/);
+  assert.equal(relay.focused(), "Try again");
+  relay.refused.clear();
+  await relay.press("Try again");
+  assert.equal(relay.find('[role="alert"]'), null);
+  assert.equal(relay.focused(), "Transfer Code", "the title of the transfer on screen");
+});
+
+test("a failed Try again is not told of the next transfer", async () => {
+  const relay = await openRelay();
+  relay.refused.add("cancel_transfer");
+  await enterCode(relay);
+  await relay.key("Escape");
+  await relay.press("Try again");
+  assert.ok(relay.has("That did not work."));
+  await relay.emit("error", { message: "it broke" });
+  assert.equal(relay.focused(), "Transfer Failed");
+  await relay.key("Escape");
+  relay.answers.start_receive = "s2";
+  await enterCode(relay);
+  await relay.key("Escape");
+  assert.ok(relay.has("A transfer could not be stopped") && !relay.has("That did not work."));
 });
 
 /** The box of "Require post-quantum lock", with what a person does to it and finds around it. */
