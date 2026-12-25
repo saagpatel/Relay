@@ -1,7 +1,11 @@
 package main
 
 import (
+	"errors"
+	"net"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -282,5 +286,75 @@ func TestLeavingWithoutARelayRequestSendsNoError(t *testing.T) {
 	var extra SignalMessage
 	if err := receiver.ReadJSON(&extra); err == nil {
 		t.Fatalf("unexpected extra message %q after peer_disconnected", extra.Type)
+	}
+}
+
+// One peer leaves in the very moment the other asks for the relay. The server
+// is stopped halfway through its decision about the first of the two, the
+// second one is sent, and only then does the first go on. Whoever asked must
+// always hear how it ended: an error, or a relay whose connection then closes.
+func TestLeavingWhileTheOtherAsksForTheRelayNeverHangs(t *testing.T) {
+	roles := [][2]string{{"sender", "receiver"}, {"receiver", "sender"}}
+	for _, stopIn := range []string{"leave", "request"} {
+		for _, r := range roles {
+			leaverRole, askerRole := r[0], r[1]
+			t.Run(stopIn+" first, "+leaverRole+" leaves", func(t *testing.T) {
+				srv, ts := newTestServer(t, 100, 10*time.Minute)
+				defer ts.Close()
+				reached := make(chan struct{})
+				var once sync.Once
+				var armed atomic.Bool
+				srv.testPause = func(where string) {
+					if armed.Load() && where == stopIn {
+						once.Do(func() {
+							close(reached)
+							time.Sleep(200 * time.Millisecond)
+						})
+					}
+				}
+
+				leaver := dialWS(t, ts, "leave-and-ask")
+				asker := dialWS(t, ts, "leave-and-ask")
+				defer asker.Close()
+				register(leaver, leaverRole)
+				register(asker, askerRole)
+				readMsg(t, leaver)
+				readMsg(t, asker)
+
+				if stopIn == "leave" {
+					armed.Store(true)
+					_ = leaver.Close()
+				} else {
+					// The leaver wants the relay too, so the asker's request
+					// is the one that would start it.
+					_ = leaver.WriteJSON(SignalMessage{Type: "relay_request"})
+					if msg := readMsg(t, asker); msg.Type != "relay_request" {
+						t.Fatalf("expected the forwarded relay_request, got %q", msg.Type)
+					}
+					armed.Store(true)
+					go func() {
+						<-reached
+						_ = leaver.Close()
+					}()
+				}
+				if stopIn == "leave" {
+					<-reached
+				}
+
+				switch got := releasedCopyWaitsForRelay(t, asker, 3*time.Second); got {
+				case "error":
+				case "active":
+					_ = asker.WriteJSON(SignalMessage{Type: "relay_ready"})
+					_ = asker.SetReadDeadline(time.Now().Add(3 * time.Second))
+					_, _, err := asker.ReadMessage()
+					var netErr net.Error
+					if err == nil || (errors.As(err, &netErr) && netErr.Timeout()) {
+						t.Fatalf("the relay started with nobody there and stayed open: %v", err)
+					}
+				default:
+					t.Fatalf("the peer that asked for the relay ended with %q", got)
+				}
+			})
+		}
 	}
 }

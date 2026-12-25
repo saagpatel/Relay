@@ -19,7 +19,9 @@ use crate::network::lock::{recording_provider, KeyLock, KxPolicy, KxRecorder};
 /// fail the pin, and each leaves a little memory behind (see
 /// `recording_provider`), so past this many the endpoint refuses them all. The
 /// right peer is then refused too and goes to the relay, with the older lock.
-/// Only addresses that answered a retry count, so forged ones cannot do this.
+/// Only addresses that answered a retry count, so forged ones cannot do this
+/// unless the sender can read the replies: someone on the network path can take
+/// the token from a retry.
 pub const MAX_INCOMING_HANDSHAKES: u64 = 32;
 
 /// SHA-256 of a DER certificate: what peers exchange during key confirmation.
