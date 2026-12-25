@@ -618,9 +618,15 @@ test("a start sends the files that were there at the click, whatever comes while
       await relay.press(chooser);
       await relay.press("Start Sending");
     });
-    await drop(relay, "/pretend/second.jpg");
-    choose();
-    await settle();
+    // Each of the two is refused, and that is said.
+    const said = () => relay.has("The files of this transfer are fixed.");
+    assert.ok(!said());
+    const late = [() => drop(relay, "/pretend/second.jpg"), async () => (choose(), await settle())];
+    if (chooser === "Select Folder") late.reverse();
+    await late[0]();
+    assert.ok(said());
+    assert.match(relay.find('[role="status"]').textContent, /are fixed/);
+    await late[1]();
     for (const button of relay.document.querySelectorAll("button")) {
       if (button.textContent.startsWith("Select")) assert.ok(button.disabled);
     }
@@ -629,6 +635,47 @@ test("a start sends the files that were there at the click, whatever comes while
     const [, sent] = relay.calls.find(([command]) => command === "start_send");
     assert.deepEqual([...sent.filePaths], ["/pretend/first.jpg"]);
     assert.equal(sent.signalServerUrl, "ws://localhost:8080");
+    await relay.press("Cancel");
+    await relay.press("Send");
+    await drop(relay, "/pretend/third.jpg");
+    assert.ok(!said() && relay.has("third.jpg"), "it went with the start");
+  }
+});
+
+test("a picker that is still open when its screen is left adds nothing to the next one", async () => {
+  for (const leave of [(relay) => relay.press("Back"), (relay) => relay.key("Escape")]) {
+    const relay = await openRelay();
+    await relay.press("Send");
+    let choose;
+    relay.late.set("plugin:dialog|open", new Promise((resolve) => (choose = resolve)));
+    await relay.press("Select Files");
+    await leave(relay);
+    await relay.press("Send");
+    await drop(relay, "/pretend/first.jpg");
+    choose();
+    await settle();
+    assert.ok(relay.has("first.jpg") && !relay.has("one.jpg"));
+  }
+});
+
+test("a picker or a paste from the first screen changes nothing behind open Settings", async () => {
+  for (const key of ["o", "v"]) {
+    const relay = await openRelay();
+    let answer;
+    const waits = new Promise((resolve) => (answer = resolve));
+    relay.window.navigator.clipboard = { readText: () => waits.then(() => "8-cabin-crane") };
+    relay.late.set("plugin:dialog|open", waits);
+    await relay.key(key, { metaKey: true, ctrlKey: true });
+    await relay.press("Settings");
+    answer();
+    await settle();
+    await relay.press("Close");
+    assert.ok(relay.has("Share files. No cloud."), key);
+    // With Settings open these keys do nothing either.
+    await relay.press("Settings");
+    await relay.key(key, { metaKey: true, ctrlKey: true });
+    await relay.press("Close");
+    assert.ok(relay.has("Share files. No cloud."), key);
   }
 });
 

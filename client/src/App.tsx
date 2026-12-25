@@ -1,5 +1,5 @@
 import { createEffect, createSignal, on, onMount, onCleanup, Switch, Match, Show } from "solid-js";
-import { transfer, setTransfer, resetTransfer, addSpeedDataPoint } from "./stores/transfer";
+import { transfer, setTransfer, resetTransfer, refuseFiles, addSpeedDataPoint } from "./stores/transfer";
 import { settings, applyTheme } from "./stores/settings";
 import { onTransferProgress, type ProgressEvent } from "./lib/tauri-bridge";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -65,9 +65,6 @@ export default function App() {
       e.stopPropagation();
       setIsDragActive(false);
 
-      // The files of a start that is on its way are fixed.
-      if (transfer.starting) return;
-
       // Only handle drops when in idle or selecting phase
       if (transfer.phase !== "idle" && transfer.phase !== "selecting") {
         return;
@@ -84,7 +81,7 @@ export default function App() {
           }
         }
 
-        if (paths.length > 0) {
+        if (paths.length > 0 && !refuseFiles()) {
           setTransfer("phase", "selecting");
           setTransfer("role", "sender");
           setTransfer("selectedFiles", paths);
@@ -105,7 +102,9 @@ export default function App() {
     };
     mediaQuery.addEventListener("change", handleThemeChange);
 
-    // Add keyboard shortcuts
+    // Add keyboard shortcuts. A picker or the clipboard can take long to answer, and by
+    // then something else may be on screen.
+    const isHome = () => transfer.phase === "idle" && !showSettings();
     const handleKeyDown = async (e: KeyboardEvent) => {
       const isMac = navigator.platform.toUpperCase().indexOf("MAC") >= 0;
       const metaKey = isMac ? e.metaKey : e.ctrlKey;
@@ -128,10 +127,9 @@ export default function App() {
       // Cmd+O / Ctrl+O: Open file picker
       if (metaKey && e.key === "o") {
         e.preventDefault();
-        if (transfer.phase === "idle") {
+        if (isHome()) {
           const selected = await open({ multiple: true, directory: false });
-          // Something else may be on screen by now, or even starting.
-          if (selected && transfer.phase === "idle") {
+          if (selected && isHome()) {
             const paths = Array.isArray(selected) ? selected : [selected];
             setTransfer("phase", "selecting");
             setTransfer("role", "sender");
@@ -142,11 +140,11 @@ export default function App() {
 
       // Cmd+V / Ctrl+V: Paste transfer code
       if (metaKey && e.key === "v") {
-        if (transfer.phase === "idle") {
+        if (isHome()) {
           e.preventDefault();
           try {
             const clipboardText = await navigator.clipboard.readText();
-            if (clipboardText && transfer.phase === "idle") {
+            if (clipboardText && isHome()) {
               // Check if it matches transfer code format (number-word-word)
               const codePattern = /^[1-9]\d{0,4}-[a-z]+-[a-z]+$/i;
               if (codePattern.test(clipboardText.trim())) {
