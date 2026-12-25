@@ -47,7 +47,9 @@ async fn serve(listener: tokio::net::TcpListener) {
             let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
             let nameplate = r#"{"type":"allocated","code":"7"}"#.to_string();
             let unknown = format!(r#"{{"type":"seen {ADDRESS}"}}"#);
-            let error = format!(r#"{{"type":"error","message":"no room for {ADDRESS}:4433"}}"#);
+            let error = format!(
+                r#"{{"type":"error","code":"NO_CAPACITY","message":"no room for {ADDRESS}:4433"}}"#
+            );
             let first = ws.next().await.unwrap().unwrap().to_string();
             let allocates = first.contains("sender");
             for text in [unknown, nameplate]
@@ -187,6 +189,21 @@ async fn what_others_say_is_shown_but_not_logged() {
         let error = error.await.expect("no error was shown");
         assert!(error.contains(ADDRESS), "{error}");
     }
+    // Nobody listens there any more.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let nobody = Some(format!("ws://{}", closed.local_addr().unwrap()));
+    drop(closed);
+    let (code, save_dir) = (TransferCode::generate(7).to_code_string(), folder.path());
+    let started = start_receive(
+        app.handle().clone(),
+        code,
+        save_dir.display().to_string(),
+        nobody,
+    );
+    started.await.unwrap();
+    let error = async { while !shown.recv().await.unwrap().contains(r#""error""#) {} };
+    within(20, error).await;
+
     for end in [End::Cancel, End::DamagedFile] {
         let error = receive_from(end).await;
         assert!(error.contains(ADDRESS), "{end:?}: {error}");
@@ -203,6 +220,8 @@ async fn what_others_say_is_shown_but_not_logged() {
     }
     for line in [
         "ignoring another message",
+        "refused by the server: the server is full",
+        "failed to connect: connection refused",
         "receiver: file 1 verified",
         "receiver: sender stopped",
         "closed by the app with code 7",

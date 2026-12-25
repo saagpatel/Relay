@@ -116,12 +116,18 @@ pub(crate) async fn recv_from(
     }
 }
 
+/// For the log: what went wrong, without words of the server or a library.
+pub(crate) fn kind(error: &WsError) -> String {
+    match error {
+        WsError::Io(e) => e.kind().to_string(),
+        WsError::ConnectionClosed | WsError::AlreadyClosed => "closed".into(),
+        WsError::Http(answer) => format!("HTTP status {}", answer.status().as_u16()),
+        _ => "WebSocket error".into(),
+    }
+}
+
 /// The connection is gone. The log keeps the kind of the error; people get one clear line.
 fn lost(step: &str, e: WsError) -> AppError {
-    match e {
-        WsError::Io(e) => debug!("relay {step}: {}", e.kind()),
-        WsError::ConnectionClosed | WsError::AlreadyClosed => debug!("relay {step}: closed"),
-        _ => debug!("relay {step}: WebSocket error"),
-    }
+    debug!("relay {step}: {}", kind(&e));
     AppError::ConnectionLost
 }
