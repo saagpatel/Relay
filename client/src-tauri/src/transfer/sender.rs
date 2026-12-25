@@ -16,8 +16,8 @@ use crate::network::secure::{
 };
 use crate::network::transport::Transport;
 use crate::protocol::chunker::FileChunker;
-use crate::protocol::messages::{short_reason, FileInfo, PeerMessage};
-use crate::protocol::version::CURRENT_PROTOCOL_VERSION;
+use crate::protocol::messages::{short_reason, AcceptBody, FileInfo, PeerMessage};
+use crate::protocol::version::{knows_additions, CURRENT_PROTOCOL_VERSION};
 use crate::transfer::progress::{ProgressEvent, ProgressTracker};
 
 /// Run the sender pipeline over an established transport (QUIC or relay).
@@ -136,7 +136,18 @@ async fn send_session(
     };
     match response {
         PeerMessage::FileAccept => {
-            info!("sender: peer accepted transfer");
+            info!("sender: peer accepted transfer (3.0.0)");
+        }
+        PeerMessage::Accepted { body } => {
+            let accept = AcceptBody::from_bytes(&body)?;
+            let version = short_reason(&accept.protocol_version);
+            // Only a peer that knows this answer sends it, and says so in it.
+            if !knows_additions(&version) {
+                return Err(AppError::Transfer(format!(
+                    "the receiver answered with version '{version}', which does not fit"
+                )));
+            }
+            info!("sender: peer accepted transfer ({version})");
         }
         PeerMessage::FileDecline => {
             warn!("sender: peer declined transfer");

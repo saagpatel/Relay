@@ -11,10 +11,10 @@ use crate::crypto::session_keys::{Role, SessionKeys};
 use crate::error::{AppError, AppResult};
 use crate::network::secure::{source_wait, SecureChannel};
 use crate::network::transport::Transport;
-use crate::protocol::messages::{short_reason, PeerMessage};
+use crate::protocol::messages::{short_reason, AcceptBody, PeerMessage};
 use crate::protocol::reassembler::FileReassembler;
 use crate::protocol::version::{
-    is_peer_protocol_compatible, COMPATIBILITY_POLICY, CURRENT_PROTOCOL_VERSION,
+    is_peer_protocol_compatible, knows_additions, COMPATIBILITY_POLICY, CURRENT_PROTOCOL_VERSION,
 };
 use crate::transfer::progress::{FileOfferInfo, ProgressEvent, ProgressTracker};
 
@@ -100,7 +100,7 @@ async fn receive_files(
 
     // Receive file offer
     let offer = channel.recv_within(source_wait()).await?;
-    let files = match offer {
+    let (files, sender_knows_additions) = match offer {
         PeerMessage::FileOffer {
             protocol_version,
             files,
@@ -113,7 +113,7 @@ async fn receive_files(
                     "incompatible peer protocol version '{peer_version}' (local {CURRENT_PROTOCOL_VERSION}, policy {COMPATIBILITY_POLICY})"
                 )));
             }
-            files
+            (files, knows_additions(peer_version))
         }
         PeerMessage::Cancel { reason } => {
             let reason = short_reason(&reason);
@@ -152,7 +152,16 @@ async fn receive_files(
         return Err(AppError::Cancelled);
     }
 
-    channel.send(&PeerMessage::FileAccept).await?;
+    // The offer is sealed, so nobody on the way can make a new sender look old.
+    let accept = if sender_knows_additions {
+        let body = AcceptBody {
+            protocol_version: CURRENT_PROTOCOL_VERSION.to_string(),
+        };
+        body.to_message()?
+    } else {
+        PeerMessage::FileAccept
+    };
+    channel.send(&accept).await?;
     progress_tx
         .send(ProgressEvent::StateChanged {
             session_id: session_id.clone(),

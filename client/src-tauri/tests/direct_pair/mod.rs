@@ -126,15 +126,25 @@ pub async fn offer<'a>(
     transport: &'a mut Transport,
     files: Vec<FileInfo>,
 ) -> (SecureChannel<'a>, SessionKeys) {
+    let (channel, keys, answer) = offer_as(CURRENT_PROTOCOL_VERSION, transport, files).await;
+    assert!(matches!(answer, PeerMessage::Accepted { .. }), "{answer:?}");
+    (channel, keys)
+}
+
+/// The same with any version in the offer. Returns the answer as well.
+pub async fn offer_as<'a>(
+    version: &str,
+    transport: &'a mut Transport,
+    files: Vec<FileInfo>,
+) -> (SecureChannel<'a>, SessionKeys, PeerMessage) {
     let (mut channel, keys) = SecureChannel::from_shared(transport, &KEY, Role::Sender).unwrap();
     let offer = PeerMessage::FileOffer {
-        protocol_version: Some(CURRENT_PROTOCOL_VERSION.to_string()),
+        protocol_version: Some(version.to_string()),
         files,
     };
     channel.send(&offer).await.unwrap();
     let answer = channel.recv().await.unwrap();
-    assert!(matches!(answer, PeerMessage::FileAccept), "{answer:?}");
-    (channel, keys)
+    (channel, keys, answer)
 }
 
 /// The two messages that carry a small file, with a right or wrong checksum.
