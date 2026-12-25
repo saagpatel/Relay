@@ -8,8 +8,12 @@ const refuse = async () => {
   throw "the-file: no answer";
 };
 
+/** Lets everything run that waits for no answer. */
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+
 /** A backend with its rule, the calls it got, and what the window knows. */
-function open() {
+function open(t) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const saved = { on: false };
   const calls = [];
   const backend = {
@@ -18,11 +22,27 @@ function open() {
   };
   // The commands are looked up at each call, so a test can replace them.
   const rule = createLockRule({ get: () => backend.get(), set: (on) => backend.set(on) });
-  return { saved, calls, backend, rule };
+  /** From now on this command ends only when the returned function is called. */
+  const usual = { ...backend };
+  const hold = (command) => {
+    let end;
+    const held = new Promise((resolve) => (end = resolve));
+    backend[command] = async (...args) => {
+      calls.push(`${command} begins`);
+      await held;
+      return usual[command](...args);
+    };
+    return async () => {
+      end();
+      await settle();
+    };
+  };
+  const seconds = (n) => t.mock.timers.tick(n * 1000);
+  return { saved, calls, backend, rule, hold, seconds };
 }
 
-test("it knows nothing before the first answer, and then what the backend says", async () => {
-  const { saved, rule } = open();
+test("it knows nothing before the first answer, and then what the backend says", async (t) => {
+  const { saved, rule, seconds } = open(t);
   assert.equal(rule.required(), undefined);
   await rule.refresh();
   assert.equal(rule.required(), false);
@@ -31,10 +51,12 @@ test("it knows nothing before the first answer, and then what the backend says",
   saved.on = false; // another copy of Relay
   await rule.refresh();
   assert.equal(rule.required(), false);
+  seconds(60);
+  assert.equal(rule.required(), false, "an answer stands until the next question");
 });
 
-test("without an answer the rule is unknown, until one comes", async () => {
-  const { saved, backend, rule } = open();
+test("after an error instead of an answer the rule is unknown, until one comes", async (t) => {
+  const { saved, backend, rule } = open(t);
   const { get } = backend;
   saved.on = true;
   await rule.refresh();
@@ -46,32 +68,88 @@ test("without an answer the rule is unknown, until one comes", async () => {
   assert.equal(rule.required(), true);
 });
 
-test("reads and changes go one after the other", async () => {
-  const { saved, calls, backend, rule } = open();
-  const { set } = backend;
-  let finish;
-  backend.set = async (on) => {
-    calls.push("set begins");
-    await new Promise((resolve) => (finish = resolve));
-    await set(on);
-  };
-  const slow = rule.change(true);
-  const focus = rule.refresh();
-  await new Promise((resolve) => setTimeout(resolve));
-  backend.set = set;
+test("a question that never ends makes the rule unknown and holds up no other", async (t) => {
+  const { saved, rule, hold, seconds } = open(t);
+  await rule.refresh();
+  const answerOld = hold("get");
+  rule.refresh();
+  seconds(1.9);
+  assert.equal(rule.required(), false);
+  seconds(0.2);
+  assert.equal(rule.required(), undefined);
+  // The window comes to the front, and this time there is an answer.
+  const answerNew = hold("get");
+  rule.refresh();
+  saved.on = true;
+  await answerNew();
+  assert.equal(rule.required(), true);
+  // The first one ends after all.
+  saved.on = false;
+  await answerOld();
+  assert.equal(rule.required(), true, "an old answer does not replace a newer one");
+});
+
+test("an answer that comes late counts", async (t) => {
+  const { saved, rule, hold, seconds } = open(t);
+  const answer = hold("get");
+  rule.refresh();
+  seconds(3);
+  saved.on = true;
+  await answer();
+  assert.equal(rule.required(), true);
+});
+
+test("a change that never ends makes the rule unknown, and nothing is asked until it does", async (t) => {
+  const { calls, rule, hold, seconds } = open(t);
+  await rule.refresh();
+  const answer = hold("set");
+  rule.change(true);
+  await settle();
+  seconds(2.1);
+  await rule.refresh();
+  assert.deepEqual([rule.required(), rule.saving()], [undefined, true]);
+  assert.deepEqual(calls, ["get", "set begins"]);
+  await answer();
+  assert.deepEqual([rule.required(), rule.saving()], [true, false]);
+});
+
+test("changes go one after the other, and then the window asks what holds", async (t) => {
+  const { saved, calls, rule, hold } = open(t);
+  const answer = hold("set");
+  rule.change(true);
+  await settle();
   const second = rule.change(false);
+  await settle();
   assert.deepEqual(calls, ["set begins"]);
-  assert.equal(rule.unconfirmed(), true);
-  finish();
-  await slow;
+  const answerSecond = hold("set");
+  await answer();
+  assert.deepEqual(calls, ["set begins", "set true", "set begins"]);
   assert.equal(rule.unconfirmed(), true, "the second change still waits");
-  await Promise.all([focus, second]);
-  assert.deepEqual(calls, ["set begins", "set true", "get", "get", "set false", "get"]);
+  await answerSecond();
+  await second;
+  assert.deepEqual(calls.slice(3), ["set false", "get"]);
   assert.deepEqual([saved.on, rule.required(), rule.unconfirmed()], [false, false, false]);
 });
 
-test("an error is remembered until a change succeeds, and what holds is asked", async () => {
-  const { saved, backend, rule } = open();
+test("an answer from before a click does not move the box back", async (t) => {
+  const { saved, rule, hold } = open(t);
+  const told = [];
+  const dispose = createRoot((end) => (createEffect(() => told.push(rule.required())), end));
+  // The window was behind and asks. The person clicks before the answer is here.
+  const answer = hold("get");
+  rule.refresh();
+  const answerChange = hold("set");
+  const change = rule.change(true);
+  await answer();
+  assert.deepEqual(told, [undefined]);
+  await answerChange();
+  await change;
+  dispose();
+  assert.deepEqual([saved.on, told], [true, [undefined, true]]);
+});
+
+test("an error is remembered until a change succeeds, and what holds is asked", async (t) => {
+  const { saved, backend, rule } = open(t);
   const { set } = backend;
   for (const worked of [false, true]) {
     backend.set = async (on) => {
@@ -88,8 +166,19 @@ test("an error is remembered until a change succeeds, and what holds is asked", 
   assert.deepEqual([rule.error(), rule.unconfirmed()], [undefined, false]);
 });
 
-test("an answer that is the same is told again, because a click has moved the box", async () => {
-  const { backend, rule } = open();
+test("the same error is told again, because it is gone while the next change waits", async (t) => {
+  const { backend, rule } = open(t);
+  const told = [];
+  const dispose = createRoot((end) => (createEffect(() => told.push(rule.error())), end));
+  backend.set = refuse;
+  await rule.change(true);
+  await rule.change(true);
+  dispose();
+  assert.deepEqual(told, [undefined, "the-file: no answer", undefined, "the-file: no answer"]);
+});
+
+test("an answer that is the same is told again, because a click has moved the box", async (t) => {
+  const { backend, rule } = open(t);
   await rule.refresh();
   const told = [];
   const dispose = createRoot((end) => (createEffect(() => told.push(rule.required())), end));

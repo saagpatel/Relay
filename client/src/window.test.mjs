@@ -438,6 +438,21 @@ test("without an answer the lock box is neither on nor off, and Relay asks again
   assert.ok(!relay.has("It is not known whether this is on."));
 });
 
+test("while a change of the lock has no answer for long, the box is neither on nor off", async () => {
+  const relay = await openRelay();
+  await relay.press("Settings");
+  const box = lockBox(relay);
+  let answer;
+  relay.late.set("set_require_post_quantum", new Promise((resolve) => (answer = resolve)));
+  await box.click();
+  await new Promise((resolve) => setTimeout(resolve, 2100));
+  assert.equal(box.state(), "unknown, locked");
+  assert.ok(relay.has("Relay asks again when the last change has its answer."));
+  answer();
+  await settle();
+  assert.equal(box.state(), "on");
+});
+
 test("a change of the lock that fails is told on every screen until one succeeds", async () => {
   const relay = await openRelay();
   await relay.press("Settings");
@@ -448,12 +463,16 @@ test("a change of the lock that fails is told on every screen until one succeeds
   await box.click();
   await relay.press("Close");
   assert.ok(box.warned(), "it has no answer yet");
+  await relay.press("Settings");
+  assert.ok(relay.has("The last change is still being saved."));
+  await relay.press("Close");
   answer();
   await settle();
   for (const name of ["Send", "Select Files", "Start Sending"]) await relay.press(name);
   assert.ok(relay.has("Waiting for receiver...") && box.warned());
   await relay.key(",", { metaKey: true, ctrlKey: true });
   assert.equal(box.state(), "off", "what holds, not what was clicked");
+  assert.ok(!relay.has("still being saved"));
   assert.match(relay.find('[role="alert"]').textContent, /answered with an error.*set_require_post_quantum refused/);
   await box.click();
   assert.equal(box.state(), "off", "the box goes back");
