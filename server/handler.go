@@ -251,13 +251,14 @@ func (s *Server) forwardLoop(sess *Session, peer *Peer, code string) {
 			((other.Role == "sender" && sess.SenderWantsRelay) ||
 				(other.Role == "receiver" && sess.ReceiverWantsRelay))
 		s.pauseForTest("leave")
-		// The request goes with the peer that made it.
+		// No request outlives this: one goes with the peer that made it, the
+		// other gets its final error below.
+		sess.SenderWantsRelay = false
+		sess.ReceiverWantsRelay = false
 		if peer.Role == "sender" {
 			sess.Sender = nil
-			sess.SenderWantsRelay = false
 		} else {
 			sess.Receiver = nil
-			sess.ReceiverWantsRelay = false
 		}
 		empty := sess.Sender == nil && sess.Receiver == nil
 		sess.mu.Unlock()
@@ -322,26 +323,28 @@ func (s *Server) forwardLoop(sess *Session, peer *Peer, code string) {
 			// Decide in one locked section, so that a peer who is leaving
 			// cannot be counted as one who wants the relay.
 			sess.mu.Lock()
+			other := sess.OtherPeer(peer)
+			if other == nil {
+				// Nobody is there to opt in: say so instead of letting the
+				// requester wait for a relay that cannot start. The request
+				// is over and leaves no flag behind, or a peer who joins
+				// later could start the relay with it.
+				sess.mu.Unlock()
+				sendError(peer, "NO_PEER", "the other side is not connected, so there is no relay to start")
+				continue
+			}
 			if peer.Role == "sender" {
 				sess.SenderWantsRelay = true
 			} else {
 				sess.ReceiverWantsRelay = true
 			}
-			other := sess.OtherPeer(peer)
-			bothWant := other != nil && sess.SenderWantsRelay && sess.ReceiverWantsRelay
+			bothWant := sess.SenderWantsRelay && sess.ReceiverWantsRelay
 			s.pauseForTest("request")
 			if bothWant {
 				sess.RelayActive = true
 			}
 			sender, receiver := sess.Sender, sess.Receiver
 			sess.mu.Unlock()
-
-			if other == nil {
-				// Nobody is there to opt in: say so instead of letting the
-				// requester wait for a relay that cannot start.
-				sendError(peer, "NO_PEER", "the other side is not connected, so there is no relay to start")
-				continue
-			}
 
 			if bothWant {
 				log.Printf("relay: both peers requested relay for session %s", code)
@@ -367,9 +370,7 @@ func (s *Server) forwardLoop(sess *Session, peer *Peer, code string) {
 			}
 
 			// Forward relay_request to the other peer (only the first one).
-			if other != nil {
-				_ = other.WriteJSON(msg)
-			}
+			_ = other.WriteJSON(msg)
 
 		default:
 			sendError(peer, "UNKNOWN_TYPE", "unsupported message type: "+msg.Type)
