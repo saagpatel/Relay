@@ -1,7 +1,7 @@
 import { Show, createSignal } from "solid-js";
 import { open } from "@tauri-apps/plugin-dialog";
 import { transfer, setTransfer, resetTransfer } from "../stores/transfer";
-import { settings } from "../stores/settings";
+import { requirePostQuantumNow, settings } from "../stores/settings";
 import { startSend } from "../lib/tauri-bridge";
 import { cancelTransfer } from "../lib/tauri-bridge";
 import { useStartGuard } from "../lib/start-guard.mjs";
@@ -46,7 +46,7 @@ export default function SendView() {
       const result = await startSend(
         transfer.selectedFiles,
         settings.signalServerUrl || undefined,
-        settings.requirePostQuantum
+        requirePostQuantumNow()
       );
       if (!guard.isCurrent(token)) {
         // The user left or restarted while the nameplate was being allocated.

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   REQUIRE_POST_QUANTUM_KEY,
   parseRequirePostQuantum,
+  readRequirePostQuantum,
   saveRequirePostQuantum,
 } from "./require-post-quantum.mjs";
 
@@ -39,4 +40,26 @@ test("a refused save says so and writes nothing", () => {
     throw new Error("SecurityError");
   };
   assert.equal(saveRequirePostQuantum(blocked, true), false);
+});
+
+test("a second copy of Relay sees the change of the first at its next start", () => {
+  const shared = {};
+  const storage = () => ({
+    getItem: (key) => shared[key] ?? null,
+    setItem: (key, value) => void (shared[key] = value),
+  });
+  const secondCopy = () => readRequirePostQuantum(storage);
+  assert.equal(secondCopy(), false);
+  saveRequirePostQuantum(storage, true);
+  assert.equal(secondCopy(), true);
+  saveRequirePostQuantum(storage, false);
+  assert.equal(secondCopy(), false);
+});
+
+test("a setting that cannot be read means required", () => {
+  const refuse = () => {
+    throw new Error("SecurityError");
+  };
+  assert.equal(readRequirePostQuantum(refuse), true);
+  assert.equal(readRequirePostQuantum(() => ({ getItem: refuse })), true);
 });

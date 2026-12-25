@@ -1,5 +1,5 @@
 import { createStore } from "solid-js/store";
-import { saveRequirePostQuantum } from "../lib/require-post-quantum.mjs";
+import { readRequirePostQuantum, saveRequirePostQuantum } from "../lib/require-post-quantum.mjs";
 import { loadSettings } from "../lib/stored-settings.mjs";
 
 export interface SettingsStore {
@@ -22,6 +22,15 @@ export function setRequirePostQuantum(value: boolean): boolean {
   if (!saveRequirePostQuantum(() => localStorage, value)) return false;
   setSettings("requirePostQuantum", value);
   return true;
+}
+
+/**
+ * The rule for a transfer that starts now. Read again each time, because another open
+ * copy of Relay may have changed it since this one started.
+ */
+export function requirePostQuantumNow(): boolean {
+  setSettings("requirePostQuantum", readRequirePostQuantum(() => localStorage));
+  return settings.requirePostQuantum;
 }
 
 // "requirePostQuantum" has its own setter (it saves before it changes).
