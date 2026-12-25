@@ -63,7 +63,7 @@ fn read_reply(packet: &[u8], number: &Number) -> Option<SocketAddrV4> {
                 let ip = u32::from_be_bytes(ip.try_into().ok()?) ^ COOKIE;
                 address = Some(SocketAddrV4::new(Ipv4Addr::from(ip), port));
             }
-            XOR_MAPPED_ADDRESS | MAPPED_ADDRESS | [0x80.., _] => {}
+            XOR_MAPPED_ADDRESS | MAPPED_ADDRESS | [0x80..=0xff, _] => {}
             // It has to be understood, and is not.
             _ => return None,
         }
