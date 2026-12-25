@@ -1,4 +1,9 @@
 import { createStore } from "solid-js/store";
+import {
+  parseRequirePostQuantum,
+  saveRequirePostQuantum,
+  REQUIRE_POST_QUANTUM_KEY,
+} from "../lib/require-post-quantum.mjs";
 
 export interface SettingsStore {
   signalServerUrl: string;
@@ -13,12 +18,25 @@ const stored = {
     localStorage.getItem("relay:signalServerUrl") || "ws://localhost:8080",
   defaultSaveDir: localStorage.getItem("relay:defaultSaveDir") || "",
   theme: (localStorage.getItem("relay:theme") as "dark" | "light" | "system") || "system",
-  requirePostQuantum: localStorage.getItem("relay:requirePostQuantum") === "true",
+  requirePostQuantum: parseRequirePostQuantum(
+    localStorage.getItem(REQUIRE_POST_QUANTUM_KEY)
+  ),
 };
 
 export const [settings, setSettings] = createStore<SettingsStore>(stored);
 
-export function updateSetting<K extends keyof SettingsStore>(
+/**
+ * Change "Require post-quantum lock". Saves first and only then changes the
+ * setting; returns false (and changes nothing) if saving failed.
+ */
+export function setRequirePostQuantum(value: boolean): boolean {
+  if (!saveRequirePostQuantum(localStorage, value)) return false;
+  setSettings("requirePostQuantum", value);
+  return true;
+}
+
+// "requirePostQuantum" has its own setter (it saves before it changes).
+export function updateSetting<K extends Exclude<keyof SettingsStore, "requirePostQuantum">>(
   key: K,
   value: SettingsStore[K]
 ) {

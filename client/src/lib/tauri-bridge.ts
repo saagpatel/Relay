@@ -76,8 +76,8 @@ export type ProgressEvent =
 
 export async function startSend(
   filePaths: string[],
-  signalServerUrl?: string,
-  requirePostQuantum?: boolean
+  signalServerUrl: string | undefined,
+  requirePostQuantum: boolean
 ): Promise<SendStarted> {
   return invoke<SendStarted>("start_send", {
     filePaths,
@@ -89,8 +89,8 @@ export async function startSend(
 export async function startReceive(
   code: string,
   saveDir: string,
-  signalServerUrl?: string,
-  requirePostQuantum?: boolean
+  signalServerUrl: string | undefined,
+  requirePostQuantum: boolean
 ): Promise<string> {
   return invoke<string>("start_receive", {
     code,

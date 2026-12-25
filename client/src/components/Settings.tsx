@@ -1,10 +1,21 @@
-import { settings, updateSetting } from "../stores/settings";
+import { Show, createSignal } from "solid-js";
+import {
+  settings,
+  setRequirePostQuantum,
+  updateSetting,
+} from "../stores/settings";
+import { transfer } from "../stores/transfer";
 
 interface Props {
   onClose: () => void;
 }
 
 export default function Settings(props: Props) {
+  // The setting applies from the next transfer, so it is locked while one is
+  // running or a code is waiting.
+  const transferActive = () => transfer.phase !== "idle";
+  const [saveFailed, setSaveFailed] = createSignal(false);
+
   return (
     <div class="w-full max-w-md space-y-6">
       <div class="flex items-center justify-between">
@@ -48,9 +59,13 @@ export default function Settings(props: Props) {
             <input
               type="checkbox"
               checked={settings.requirePostQuantum}
-              onChange={(e) =>
-                updateSetting("requirePostQuantum", e.currentTarget.checked)
-              }
+              disabled={transferActive()}
+              onChange={(e) => {
+                const wanted = e.currentTarget.checked;
+                const saved = setRequirePostQuantum(wanted);
+                if (!saved) e.currentTarget.checked = settings.requirePostQuantum;
+                setSaveFailed(!saved);
+              }}
             />
             Require post-quantum lock
           </label>
@@ -58,8 +73,19 @@ export default function Settings(props: Props) {
             Off by default. When on, Relay connects only with the post-quantum
             lock. If the other copy is older, or this network blocks direct
             connections, the transfer stops before anything is sent. The relay
-            is never used, because it uses the older lock.
+            is never used, because it uses the older lock. A change applies
+            from the next transfer.
           </p>
+          <Show when={transferActive()}>
+            <p class="text-xs text-[#a0a0a0]">
+              Locked while a transfer or a waiting code is active.
+            </p>
+          </Show>
+          <Show when={saveFailed()}>
+            <p role="alert" class="text-xs text-red-400">
+              This setting could not be saved, so it was not changed.
+            </p>
+          </Show>
         </div>
 
         <div class="space-y-2">
