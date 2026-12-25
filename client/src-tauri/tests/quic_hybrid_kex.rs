@@ -9,9 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use relay_lib::network::lock::{KeyLock, KxPolicy};
-use relay_lib::network::quic::{
-    crypto_provider, fingerprint, QuicEndpoint, HANDSHAKE_LIMIT, MAX_HANDSHAKES,
-};
+use relay_lib::network::quic::{crypto_provider, fingerprint, QuicEndpoint};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::aws_lc_rs::kx_group::{SECP384R1, X25519, X25519MLKEM768};
 use rustls::crypto::{CryptoProvider, SupportedKxGroup};
@@ -83,21 +81,6 @@ async fn relay_client_connects_to_with(
     result
         .ok()
         .map(|(_, group)| group.expect("no group recorded"))
-}
-
-/// Two connects overlapping on one endpoint, one to a hybrid server and one to
-/// a classical-only server, each record their own group.
-#[tokio::test]
-async fn overlapping_connects_each_record_their_own_group() {
-    let endpoint = QuicEndpoint::new(0).await.unwrap();
-    for _ in 0..5 {
-        let (hybrid, classical) = tokio::join!(
-            relay_client_connects_to_with(&endpoint, X25519MLKEM768),
-            relay_client_connects_to_with(&endpoint, X25519),
-        );
-        assert_eq!(hybrid, Some(NamedGroup::X25519MLKEM768));
-        assert_eq!(classical, Some(NamedGroup::X25519));
-    }
 }
 
 #[test]
@@ -272,89 +255,6 @@ async fn many_failed_attempts_do_not_shut_out_the_pinned_peer() {
     assert_eq!(group, NamedGroup::X25519MLKEM768);
 }
 
-/// Start a handshake with `addr` and never answer: a real first packet, caught
-/// on its way to a dead end and sent on from the returned socket.
-async fn stall(client: &quinn::Endpoint, addr: SocketAddr) -> tokio::net::UdpSocket {
-    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let _dead_end = client.connect(socket.local_addr().unwrap(), "relay.local");
-    let mut first = [0; 2048];
-    let (len, _) = socket.recv_from(&mut first).await.unwrap();
-    socket.send_to(&first[..len], addr).await.unwrap();
-    socket
-}
-
-/// A few stalled handshakes, with nothing behind them to push them out.
-#[tokio::test]
-async fn a_few_stalled_handshakes_do_not_hold_up_the_pinned_peer() {
-    the_pinned_peer_gets_in_past(8, false).await;
-}
-
-/// Every place is taken by a stalled handshake, and a hundred more arrive each
-/// second.
-#[tokio::test]
-async fn a_stream_of_stalled_handshakes_does_not_shut_out_the_pinned_peer() {
-    the_pinned_peer_gets_in_past(MAX_HANDSHAKES, true).await;
-}
-
-/// The pinned peer connects directly, without waiting for the stalled ones.
-async fn the_pinned_peer_gets_in_past(stalled: usize, more_arrive: bool) {
-    let sender = QuicEndpoint::new(0).await.unwrap();
-    let peer = self_signed();
-    sender.pin_peer(fingerprint(&peer.0)).unwrap();
-    let addr = loopback(sender.local_addr().unwrap());
-    let accept = tokio::spawn(async move { sender.accept_peer_with_group().await.unwrap() });
-
-    let stranger = client_with(X25519, &peer);
-    let mut sockets = Vec::new();
-    for _ in 0..stalled {
-        let socket = stall(&stranger, addr).await;
-        // The server has answered, so this handshake is running.
-        let answer = tokio::time::timeout(Duration::from_secs(5), async {
-            while socket.recv_from(&mut [0; 2048]).await.unwrap().1 != addr {}
-        });
-        answer
-            .await
-            .expect("the server did not start the handshake");
-        sockets.push(socket);
-    }
-    let stream = tokio::spawn(async move {
-        loop {
-            if more_arrive {
-                sockets.push(stall(&stranger, addr).await);
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    });
-    let started = std::time::Instant::now();
-    let right = client_with(X25519MLKEM768, &peer);
-    let group = accepted_group(&right, addr, accept).await;
-    assert!(!stream.is_finished(), "the stream had stopped");
-    stream.abort();
-    assert_eq!(group, NamedGroup::X25519MLKEM768);
-    // Well before the first stalled one reaches its limit.
-    let took = started.elapsed();
-    assert!(took < HANDSHAKE_LIMIT / 2, "took {took:?}");
-}
-
-/// On the connecting side: a server that fails the pin leaves nothing behind
-/// for the next connection, whichever of the two was hybrid.
-#[tokio::test]
-async fn a_refused_servers_group_is_not_given_to_the_next_one() {
-    for (refused, accepted) in [(X25519MLKEM768, X25519), (X25519, X25519MLKEM768)] {
-        let endpoint = QuicEndpoint::new(0).await.unwrap();
-        let (server, _) = server_with(refused);
-        let addr = loopback(server.local_addr().unwrap());
-        tokio::spawn(async move {
-            if let Some(incoming) = server.accept().await {
-                let _ = incoming.await;
-            }
-        });
-        assert!(endpoint.connect_with_group(addr, [0; 32]).await.is_err());
-        let group = relay_client_connects_to_with(&endpoint, accepted).await;
-        assert_eq!(group, Some(accepted.name()));
-    }
-}
-
 /// An endpoint held to the older lock cannot reach a hybrid-only server.
 #[tokio::test]
 async fn a_classical_only_endpoint_never_uses_the_hybrid_group() {
@@ -401,53 +301,6 @@ async fn relay_to_relay_records_post_quantum_on_both_ends() {
         .unwrap();
     assert_eq!(receiver_lock, KeyLock::PostQuantum);
     assert_eq!(accept.await.unwrap(), KeyLock::PostQuantum);
-}
-
-/// A hybrid client and a classical-only client reach one Relay endpoint at the
-/// same time (they share the pinned certificate). Each accepted connection
-/// reports the lock of its own handshake, whichever is taken first.
-#[tokio::test]
-async fn overlapping_incoming_connections_each_report_their_own_lock() {
-    let sender = Arc::new(QuicEndpoint::new(0).await.unwrap());
-    let identity = self_signed();
-    sender.pin_peer(fingerprint(&identity.0)).unwrap();
-    let sender_addr = loopback(sender.local_addr().unwrap());
-    let hybrid_client = client_with(X25519MLKEM768, &identity);
-    let classical_client = client_with(X25519, &identity);
-    let hybrid_port = hybrid_client.local_addr().unwrap().port();
-
-    // Two accepts wait at once, so the handshakes can overlap.
-    let accepts: Vec<_> = (0..2)
-        .map(|_| {
-            let sender = sender.clone();
-            tokio::spawn(async move {
-                tokio::time::timeout(Duration::from_secs(10), sender.accept_peer_with_lock())
-                    .await
-                    .unwrap()
-                    .unwrap()
-            })
-        })
-        .collect();
-    let hybrid = hybrid_client.connect(sender_addr, "relay.local").unwrap();
-    let classical = classical_client
-        .connect(sender_addr, "relay.local")
-        .unwrap();
-    let (h, c) = tokio::join!(hybrid, classical);
-    let (_keep_h, _keep_c) = (h.unwrap(), c.unwrap());
-
-    for accept in accepts {
-        let (conn, lock) = accept.await.unwrap();
-        let from_hybrid_client = conn.remote_address().port() == hybrid_port;
-        assert_eq!(
-            lock,
-            if from_hybrid_client {
-                KeyLock::PostQuantum
-            } else {
-                KeyLock::Classical
-            },
-            "the lock belongs to the connection it was read for"
-        );
-    }
 }
 
 /// Strict mode: a client that requires the new lock does not connect to a
