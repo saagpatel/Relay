@@ -96,7 +96,7 @@ export async function startReceive(
   });
 }
 
-/** Both starts read this rule by themselves. It is here only for the settings. */
+/** Both starts look for this rule by themselves. The window only shows and changes it. */
 export async function getRequirePostQuantum(): Promise<boolean> {
   return invoke<boolean>("get_require_post_quantum");
 }

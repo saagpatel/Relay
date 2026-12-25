@@ -1,22 +1,19 @@
-import { Show, createSignal, onCleanup, onMount } from "solid-js";
-import { settings, updateSetting } from "../stores/settings";
-import { getRequirePostQuantum, setRequirePostQuantum } from "../lib/tauri-bridge";
-import { lockRule } from "../lib/lock-rule.mjs";
+import { Show, createEffect, onCleanup, onMount } from "solid-js";
+import { lockRule, settings, updateSetting } from "../stores/settings";
 
 interface Props {
   onClose: () => void;
 }
 
 export default function Settings(props: Props) {
-  const [saveFailed, setSaveFailed] = createSignal(false);
-  // Not to be used before it shows what is saved.
-  const [known, setKnown] = createSignal(false);
   let box!: HTMLInputElement;
-  const rule = lockRule({ get: getRequirePostQuantum, set: setRequirePostQuantum }, (required) => {
-    box.checked = required;
-    setKnown(true);
+  const unknown = () => lockRule.required() === undefined;
+  createEffect(() => {
+    box.checked = lockRule.required() === true;
+    // Neither on nor off.
+    box.indeterminate = unknown();
   });
-  const refresh = () => void rule.refresh();
+  const refresh = () => void lockRule.refresh();
   onMount(refresh);
   // Another open copy of Relay may have changed it.
   window.addEventListener("focus", refresh);
@@ -71,24 +68,32 @@ export default function Settings(props: Props) {
             <input
               type="checkbox"
               ref={box}
-              disabled={!known()}
-              onChange={async () => setSaveFailed(!(await rule.change(box.checked)))}
+              disabled={unknown()}
+              aria-describedby="lock-rule-unknown lock-rule-help"
+              onChange={() => void lockRule.change(box.checked)}
             />
             Require post-quantum lock
           </label>
-          <p class="text-xs text-muted">
-            Off by default. When on, Relay connects only with the post-quantum
-            lock. If the other copy is older, or this network blocks direct
-            connections, the transfer stops before any file is sent. The relay
-            is never used, because it uses the older lock. A change applies
-            from the next transfer. One that has started, or whose code waits,
-            keeps the rule it began with.
-          </p>
-          <Show when={saveFailed()}>
-            <p role="alert" class="text-xs text-bad">
-              This setting could not be saved, so it was not changed.
+          <Show when={unknown()}>
+            <p id="lock-rule-unknown" class="text-xs text-muted">
+              It is not known whether this is on. Relay asks again when its
+              window comes to the front.
             </p>
           </Show>
+          <Show when={lockRule.failed()}>
+            <p role="alert" class="text-xs text-bad">
+              The last change was answered with an error. Check this setting
+              before you start a transfer, or change it again.
+            </p>
+          </Show>
+          <p id="lock-rule-help" class="text-xs text-muted">
+            Off by default. When on, Relay connects to the other copy only with
+            the post-quantum lock. If that copy is older, or no direct
+            connection is possible, the transfer stops before any file is sent.
+            The relay is never used, because it uses the older lock. A change
+            applies from the next transfer. One that has started, or whose code
+            waits, keeps the rule it began with.
+          </p>
         </div>
 
         <div class="space-y-2">

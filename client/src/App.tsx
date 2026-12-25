@@ -1,6 +1,6 @@
 import { createSignal, onMount, onCleanup, Switch, Match, Show } from "solid-js";
 import { transfer, setTransfer, resetTransfer, addSpeedDataPoint } from "./stores/transfer";
-import { settings, applyTheme } from "./stores/settings";
+import { lockRule, settings, applyTheme } from "./stores/settings";
 import { onTransferProgress, type ProgressEvent } from "./lib/tauri-bridge";
 import { open } from "@tauri-apps/plugin-dialog";
 import { eventFate, phaseForState } from "./lib/phase-transition.mjs";
@@ -274,6 +274,12 @@ export default function App() {
           <button class="underline" onClick={() => stopAgain()}>
             Try again
           </button>
+        </p>
+      </Show>
+      <Show when={lockRule.unconfirmed() && !showSettings()}>
+        <p role="alert" class="px-6 py-3 text-sm text-center text-bad">
+          The last change to "Require post-quantum lock" is not confirmed. Check
+          it in Settings before you start a transfer.
         </p>
       </Show>
       <ConnectionStatus />

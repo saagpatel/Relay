@@ -1,10 +1,10 @@
-export declare function lockRule(
-  saved: {
-    get: () => Promise<boolean>;
-    set: (required: boolean) => Promise<void>;
-  },
-  show: (required: boolean) => void
-): {
+export declare function createLockRule(backend: {
+  get: () => Promise<boolean>;
+  set: (required: boolean) => Promise<void>;
+}): {
+  required: () => boolean | undefined;
+  failed: () => boolean;
+  unconfirmed: () => boolean;
   refresh: () => Promise<void>;
-  change: (required: boolean) => Promise<boolean>;
+  change: (on: boolean) => Promise<void>;
 };
