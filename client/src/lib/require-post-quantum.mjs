@@ -16,12 +16,13 @@ export function parseRequirePostQuantum(raw) {
  * Save before the setting changes on screen. Returns false when the browser
  * refused to store it (full, blocked), so the caller can leave the setting as
  * it was and say so, instead of showing a rule that will not survive a restart.
- * @param {{ setItem(key: string, value: string): void }} storage
+ * @param {() => { setItem(key: string, value: string): void }} storage asked for
+ *   only here, because a browser that blocks storage refuses that already
  * @param {boolean} value
  */
 export function saveRequirePostQuantum(storage, value) {
   try {
-    storage.setItem(REQUIRE_POST_QUANTUM_KEY, String(value));
+    storage().setItem(REQUIRE_POST_QUANTUM_KEY, String(value));
     return true;
   } catch {
     return false;
