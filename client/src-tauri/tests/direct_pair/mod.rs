@@ -7,6 +7,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use relay_lib::commands::transfer::until_cancelled;
 use relay_lib::crypto::aes_gcm::ChunkEncryptor;
 use relay_lib::crypto::session_keys::{Role, SessionKeys};
 use relay_lib::error::AppResult;
@@ -88,6 +89,33 @@ impl Pair {
         let cancel = CancellationToken::new();
         let into = into.to_path_buf();
         receiver::run_receive("r".into(), into, &mut transport, KEY, tx, accepted, cancel).await
+    }
+}
+
+impl Pair {
+    /// The app's own receiver with the wish to keep a broken transfer. The
+    /// person accepts at once.
+    pub async fn receive_keeping(&self, into: &Path, keep: bool) -> AppResult<()> {
+        let cancel = CancellationToken::new();
+        self.receive_until(into, keep, cancel).await
+    }
+
+    /// The same, and `cancel` is the person's Cancel button, as in the app.
+    pub async fn receive_until(
+        &self,
+        into: &Path,
+        keep: bool,
+        cancel: CancellationToken,
+    ) -> AppResult<()> {
+        let mut transport = self.receiver_transport().await;
+        let (tx, _rx) = mpsc::unbounded_channel::<ProgressEvent>();
+        let (accept, accepted) = oneshot::channel();
+        accept.send(true).unwrap();
+        let (heard, into) = (cancel.clone(), into.to_path_buf());
+        let link = &mut transport;
+        let receive =
+            receiver::run_receive_keeping("r".into(), into, link, KEY, tx, accepted, heard, keep);
+        until_cancelled(cancel, receive).await
     }
 }
 

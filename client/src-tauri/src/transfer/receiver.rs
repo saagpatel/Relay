@@ -17,7 +17,7 @@ use crate::protocol::version::{
     is_peer_protocol_compatible, knows_additions, COMPATIBILITY_POLICY, CURRENT_PROTOCOL_VERSION,
 };
 use crate::transfer::progress::{FileOfferInfo, ProgressEvent, ProgressTracker};
-use crate::transfer::unfinished;
+use crate::transfer::unfinished::{self, Unfinished};
 
 /// Run the receiver pipeline over an established transport (QUIC or relay).
 /// `encryption_key` is the raw SPAKE2 output; directional keys are derived here.
@@ -30,6 +30,40 @@ pub async fn run_receive(
     accept_rx: oneshot::Receiver<bool>,
     cancel: tokio_util::sync::CancellationToken,
 ) -> AppResult<()> {
+    run_receive_keeping(
+        session_id,
+        save_dir,
+        transport,
+        encryption_key,
+        progress_tx,
+        accept_rx,
+        cancel,
+        false,
+    )
+    .await
+}
+
+/// `run_receive` that can keep what it has when the connection breaks. Nothing
+/// is kept after Cancel, after another error, or when the transfer is finished.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_receive_keeping(
+    session_id: String,
+    save_dir: PathBuf,
+    transport: &mut Transport,
+    encryption_key: [u8; 32],
+    progress_tx: mpsc::UnboundedSender<ProgressEvent>,
+    accept_rx: oneshot::Receiver<bool>,
+    cancel: tokio_util::sync::CancellationToken,
+    keep_unfinished: bool,
+) -> AppResult<()> {
+    // Off means off: then nothing is looked for, made or deleted.
+    if keep_unfinished {
+        unfinished::delete_expired(&save_dir);
+    }
+    let cancelled = cancel.clone();
+    // Dropped when this future is, which is how the app ends a cancelled
+    // transfer that does not end by itself.
+    let mut kept = None;
     // Frames from the sender open only under the sender->receiver key, in order;
     // anything forged, replayed or reflected aborts the transfer (protocol 3.0.0).
     let (mut channel, keys) =
@@ -42,6 +76,7 @@ pub async fn run_receive(
         progress_tx,
         accept_rx,
         cancel,
+        keep_unfinished.then_some(&mut kept),
     )
     .await;
     if let Err(e) = &result {
@@ -51,8 +86,21 @@ pub async fn run_receive(
             tokio::time::timeout(PARTING_WAIT, told).await.ok();
         }
         channel.linger(PARTING_WAIT).await;
+        // Last, so that Cancel still deletes while this side says goodbye.
+        let wanted = broke(e) && !cancelled.is_cancelled();
+        if let (true, Some(kept)) = (wanted, kept.take()) {
+            kept.keep();
+        }
     }
     result
+}
+
+/// Whether the connection was at fault, and not the files or a person.
+fn broke(err: &AppError) -> bool {
+    matches!(
+        err,
+        AppError::ConnectionLost | AppError::IdleTimeout(_) | AppError::Crypto(_)
+    )
 }
 
 /// How long a receiver that stops on an error stays to tell the sender.
@@ -82,6 +130,7 @@ fn reason_for_sender(err: &AppError) -> Option<String> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn receive_files(
     channel: &mut SecureChannel<'_>,
     keys: &SessionKeys,
@@ -90,6 +139,7 @@ async fn receive_files(
     progress_tx: mpsc::UnboundedSender<ProgressEvent>,
     accept_rx: oneshot::Receiver<bool>,
     cancel: tokio_util::sync::CancellationToken,
+    keep_in: Option<&mut Option<Unfinished>>,
 ) -> AppResult<()> {
     info!("receiver: waiting for file offer");
     progress_tx
@@ -174,6 +224,15 @@ async fn receive_files(
     let mut tracker = ProgressTracker::new(total_bytes);
 
     let destinations = validate_destinations(&save_dir, &files).await?;
+    let mut nowhere = None;
+    let kept = match keep_in {
+        // A 3.0.0 sender cannot go on with it.
+        Some(kept) if sender_knows_additions => {
+            *kept = start_keeping(&save_dir, &files, &destinations);
+            kept
+        }
+        _ => &mut nowhere,
+    };
     let mut reassemblers: Vec<Option<FileReassembler>> = (0..files.len()).map(|_| None).collect();
     let mut next_chunk = vec![0u32; files.len()];
     let mut verified = vec![false; files.len()];
@@ -216,10 +275,10 @@ async fn receive_files(
                     return Err(AppError::Transfer("invalid encrypted chunk size".into()));
                 }
                 if reassemblers[idx].is_none() {
-                    reassemblers[idx] = Some(
-                        FileReassembler::new(&destinations[idx], ChunkDecryptor::new(&keys.chunk)?)
-                            .await?,
-                    );
+                    let decryptor = ChunkDecryptor::new(&keys.chunk)?;
+                    let target = &destinations[idx];
+                    reassemblers[idx] =
+                        Some(new_file(kept.as_mut(), file_index, target, decryptor).await?);
                 }
                 let reassembler = reassemblers[idx]
                     .as_mut()
@@ -256,25 +315,32 @@ async fn receive_files(
                     return Err(AppError::Transfer("file already completed".into()));
                 }
                 if slot.is_none() {
-                    *slot = Some(
-                        FileReassembler::new(&destinations[idx], ChunkDecryptor::new(&keys.chunk)?)
-                            .await?,
-                    );
+                    let decryptor = ChunkDecryptor::new(&keys.chunk)?;
+                    let target = &destinations[idx];
+                    *slot = Some(new_file(kept.as_mut(), file_index, target, decryptor).await?);
                 }
                 let reassembler = slot
                     .take()
                     .ok_or_else(|| AppError::Transfer("file already completed".into()))?;
-                reassembler
-                    .verify(&sha256, files[idx].size)
-                    .await
-                    .map_err(|e| match e {
-                        // Said as it is: it is not about this file.
-                        AppError::Io(e) if e.kind() == std::io::ErrorKind::StorageFull => e.into(),
-                        e => AppError::FileNotSaved {
-                            name: files[idx].name.clone(),
-                            why: e.to_string(),
-                        },
-                    })?;
+                let save = async {
+                    let verified = reassembler.check(&sha256, files[idx].size).await?;
+                    if let Some(kept) = kept.as_mut() {
+                        kept.saved(file_index, &sha256);
+                    }
+                    verified.publish().await?;
+                    if let Some(kept) = kept.as_mut() {
+                        kept.published(file_index);
+                    }
+                    Ok::<(), AppError>(())
+                };
+                save.await.map_err(|e| match e {
+                    // Said as it is: it is not about this file.
+                    AppError::Io(e) if e.kind() == std::io::ErrorKind::StorageFull => e.into(),
+                    e => AppError::FileNotSaved {
+                        name: files[idx].name.clone(),
+                        why: e.to_string(),
+                    },
+                })?;
                 verified[idx] = true;
                 missing -= 1;
                 info!("receiver: file '{}' verified", files[idx].name);
@@ -328,6 +394,46 @@ async fn receive_files(
     // sender's goodbye is only awaited so that closing does not cut it off.
     channel.recv().await.ok();
     Ok(())
+}
+
+/// Keep this transfer, unless that is not possible: then it goes on without.
+fn start_keeping(
+    save_dir: &Path,
+    files: &[crate::protocol::messages::FileInfo],
+    targets: &[PathBuf],
+) -> Option<Unfinished> {
+    let started = std::fs::canonicalize(save_dir)
+        .map_err(AppError::from)
+        .and_then(|root| {
+            if unfinished::on_one_disk(&root, targets.iter().filter_map(|t| t.parent())) {
+                Unfinished::start(&root, &unfinished::manifest_hash(files))
+            } else {
+                Err(AppError::Transfer("the folder spans two disks".into()))
+            }
+        });
+    match started {
+        Ok(None) => {
+            warn!("receiver: the same files are being received here already; not keeping this one");
+            None
+        }
+        Ok(started) => started,
+        Err(e) => {
+            warn!("receiver: this transfer cannot be kept if it breaks: {e}");
+            None
+        }
+    }
+}
+
+async fn new_file(
+    kept: Option<&mut Unfinished>,
+    index: u16,
+    target: &Path,
+    decryptor: ChunkDecryptor,
+) -> AppResult<FileReassembler> {
+    match kept.and_then(|kept| kept.new_part(index)) {
+        Some(part) => Ok(FileReassembler::kept(target, part, decryptor)),
+        None => FileReassembler::new(target, decryptor).await,
+    }
 }
 
 /// Sanitize a relative path for folder transfers.
@@ -481,6 +587,22 @@ fn checked_file_mut<T>(files: &mut [T], index: u16) -> AppResult<&mut T> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_connection_that_broke_is_worth_another_try() {
+        let crypto = AppError::Crypto("bad frame".into());
+        for err in [AppError::ConnectionLost, AppError::IdleTimeout(30), crypto] {
+            assert!(broke(&err), "{err}");
+        }
+        let (name, why) = ("a".to_string(), "b".to_string());
+        for err in [
+            AppError::Cancelled,
+            AppError::Transfer("sender cancelled".into()),
+            AppError::FileNotSaved { name, why },
+        ] {
+            assert!(!broke(&err), "{err}");
+        }
+    }
+
     use super::*;
 
     #[test]

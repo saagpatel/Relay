@@ -68,6 +68,14 @@ pub fn leads_into_reserved(root: &Path, folder: &Path) -> bool {
         })
 }
 
+/// Whether these folders are on one disk. A part gets its real name by a second
+/// link to the same file, which cannot reach another disk.
+pub fn on_one_disk<'a>(root: &Path, mut folders: impl Iterator<Item = &'a Path>) -> bool {
+    let disk = |path: &Path| Some(identity(&std::fs::metadata(path).ok()?)?.0);
+    let ours = disk(root);
+    ours.is_some() && folders.all(|folder| disk(folder) == ours)
+}
+
 /// What makes two offers the same transfer: names, paths, sizes and order.
 pub fn manifest_hash(files: &[FileInfo]) -> [u8; 32] {
     let mut hash = Sha256::new();

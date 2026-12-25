@@ -23,6 +23,8 @@ pub struct FileReassembler {
     file: Option<tokio::fs::File>,
     target: PathBuf,
     partial: PathBuf,
+    /// Somebody else looks after the partial: it stays when this is dropped.
+    kept: bool,
     decryptor: ChunkDecryptor,
     checksum: Option<StreamingChecksum>,
     bytes_written: u64,
@@ -58,14 +60,36 @@ impl FileReassembler {
                 Err(e) => return Err(e.into()),
             }
         };
-        Ok(Self {
+        Ok(Self::with(target, partial, file, false, decryptor))
+    }
+
+    /// Like `new`, with the partial in a place that `transfer/unfinished.rs`
+    /// looks after.
+    pub fn kept(
+        target: &Path,
+        (partial, file): (PathBuf, std::fs::File),
+        decryptor: ChunkDecryptor,
+    ) -> Self {
+        let file = tokio::fs::File::from_std(file);
+        Self::with(target, partial, file, true, decryptor)
+    }
+
+    fn with(
+        target: &Path,
+        partial: PathBuf,
+        file: tokio::fs::File,
+        kept: bool,
+        decryptor: ChunkDecryptor,
+    ) -> Self {
+        Self {
             file: Some(file),
             target: target.to_owned(),
             partial,
+            kept,
             decryptor,
             checksum: Some(StreamingChecksum::new()),
             bytes_written: 0,
-        })
+        }
     }
 
     /// Decrypt and write one chunk. Returns the plaintext byte count.
@@ -99,7 +123,7 @@ impl FileReassembler {
     }
 
     /// Flush, then verify size and checksum.
-    async fn check(mut self, expected: &[u8; 32], expected_size: u64) -> AppResult<Verified> {
+    pub async fn check(mut self, expected: &[u8; 32], expected_size: u64) -> AppResult<Verified> {
         let mut file = self
             .file
             .take()
@@ -143,7 +167,7 @@ impl FileReassembler {
 }
 
 /// A file whose size and checksum were right. Only this can get its real name.
-struct Verified {
+pub struct Verified {
     file: FileReassembler,
     checked: std::fs::File,
 }
@@ -151,7 +175,7 @@ struct Verified {
 impl Verified {
     /// Give the file its real name, without replacing one that is there.
     /// A partial that another program replaced gets no name and is not deleted.
-    async fn publish(self) -> AppResult<()> {
+    pub async fn publish(self) -> AppResult<()> {
         let Self { mut file, checked } = self;
         if was_replaced(&file.partial, &checked) {
             file.partial.clear();
@@ -159,6 +183,17 @@ impl Verified {
             return Err(AppError::Transfer(why.into()));
         }
         tokio::fs::hard_link(&file.partial, &file.target).await?;
+        // A swap in the last instant. Only where the partial has a name that
+        // others can know, and where the disk was seen to show a second name as
+        // the same file: not every disk does.
+        if file.kept && was_replaced(&file.target, &checked) {
+            file.partial.clear();
+            return Err(AppError::Transfer(
+                "another program replaced the partial file at the last moment, and its \
+                 contents, which nobody checked, have the name of this file now"
+                    .into(),
+            ));
+        }
         let ours = !was_replaced(&file.partial, &checked);
         // Some network drives do not delete a file that is open.
         drop(checked);
@@ -173,7 +208,7 @@ impl Verified {
 impl Drop for FileReassembler {
     fn drop(&mut self) {
         drop(self.file.take());
-        if !self.partial.as_os_str().is_empty() {
+        if !self.kept && !self.partial.as_os_str().is_empty() {
             let _ = std::fs::remove_file(&self.partial);
         }
     }
@@ -214,24 +249,32 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
-    /// Another program swaps the partial after it was checked. What it put there
-    /// gets no name and stays.
+    /// Another program swaps the partial after it was checked, in both places
+    /// where a partial can be. What it put there gets no name and stays.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_partial_that_was_replaced_is_not_published() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("output.txt");
-        let decryptor = ChunkDecryptor::new(&[8; 32]).unwrap();
-        let file = FileReassembler::new(&target, decryptor).await.unwrap();
-        let partial = file.partial.clone();
-        let empty = StreamingChecksum::new().finalize();
-        let verified = file.check(&empty, 0).await.unwrap();
-        let theirs = dir.path().join("theirs");
-        std::fs::write(&theirs, b"unchecked").unwrap();
-        std::fs::rename(&theirs, &partial).unwrap();
-        assert!(verified.publish().await.is_err());
-        assert!(!target.exists());
-        assert_eq!(std::fs::read(&partial).unwrap(), b"unchecked");
+        for kept in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("output.txt");
+            let decryptor = ChunkDecryptor::new(&[8; 32]).unwrap();
+            let file = if kept {
+                let partial = dir.path().join("0.part");
+                let made = std::fs::File::create_new(&partial).unwrap();
+                FileReassembler::kept(&target, (partial, made), decryptor)
+            } else {
+                FileReassembler::new(&target, decryptor).await.unwrap()
+            };
+            let partial = file.partial.clone();
+            let empty = StreamingChecksum::new().finalize();
+            let verified = file.check(&empty, 0).await.unwrap();
+            let theirs = dir.path().join("theirs");
+            std::fs::write(&theirs, b"unchecked").unwrap();
+            std::fs::rename(&theirs, &partial).unwrap();
+            assert!(verified.publish().await.is_err());
+            assert!(!target.exists());
+            assert_eq!(std::fs::read(&partial).unwrap(), b"unchecked");
+        }
     }
 
     #[tokio::test]
