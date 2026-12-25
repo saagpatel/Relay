@@ -14,16 +14,28 @@ const ON: &[u8] = b"on";
 /// The folder of the setting, which the app is given once when it starts.
 pub struct SettingFolder(pub PathBuf);
 
+/// Anything but a file there is not opened: a pipe would wait for the other end.
+fn is_no_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|there| !there.is_file())
+}
+
 /// Only if the file has exactly this word in it.
 fn is_on(folder: &Path) -> bool {
-    fs::read(folder.join(FILE)).is_ok_and(|word| word == ON)
+    let path = folder.join(FILE);
+    !is_no_file(&path) && fs::read(path).is_ok_and(|word| word == ON)
 }
 
 /// Off is written down as well, not shown by a missing file: a word is on the
 /// disk once its file is flushed, so off survives a power cut.
 fn switch(folder: &Path, on: bool) -> io::Result<()> {
     fs::create_dir_all(folder)?;
-    let mut file = File::create(folder.join(FILE))?;
+    let path = folder.join(FILE);
+    if is_no_file(&path) {
+        return Err(io::Error::other(
+            "something else has the name of the setting",
+        ));
+    }
+    let mut file = File::create(path)?;
     file.write_all(if on { ON } else { b"off" })?;
     file.sync_all()
 }
@@ -77,5 +89,18 @@ mod tests {
         for on in [true, false] {
             assert!(switch(dir.path(), on).is_err(), "it was not saved");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_does_not_hang_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = dir.path().join(FILE);
+        let made = std::process::Command::new("mkfifo").arg(pipe).status();
+        assert!(made.unwrap().success());
+        let (tx, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send((is_on(dir.path()), switch(dir.path(), true).is_err())));
+        let limit = std::time::Duration::from_secs(10);
+        assert_eq!(done.recv_timeout(limit), Ok((false, true)));
     }
 }

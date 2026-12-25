@@ -13,8 +13,9 @@ use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::prelude::*;
 use futures_util::future::join_all;
-use futures_util::{Stream, StreamExt};
+use futures_util::{SinkExt, StreamExt};
 use relay_lib::commands::connect_homes::{set_connect_homes, SettingFolder};
 use relay_lib::commands::lock_rule::{
     get_require_post_quantum, set_require_post_quantum, RuleFolder,
@@ -34,8 +35,9 @@ use relay_lib::transfer::receiver::run_receive;
 use sha2::{Digest, Sha256};
 use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime};
 use tauri::{Listener, Manager};
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
-use tokio_tungstenite::tungstenite;
+use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
 use tokio_util::sync::CancellationToken;
 
 fn server_binary() -> PathBuf {
@@ -604,11 +606,11 @@ impl Relay {
         }
     }
 
-    async fn between_homes(on: bool) -> Self {
-        let relay = Self::with_stored_rule(false).await;
-        let app = relay.app.handle().clone();
+    /// The same with "Try direct connections between homes" on or off.
+    async fn homes(self, on: bool) -> Self {
+        let app = self.app.handle().clone();
         set_connect_homes(app, on).await.unwrap();
-        relay
+        self
     }
 
     /// What the window hears first: the connection, or the error.
@@ -648,9 +650,9 @@ fn stored_rule_cases() -> [(bool, String); 2] {
 
 #[tokio::test]
 async fn start_send_follows_the_stored_rule() {
-    for (required, expected) in stored_rule_cases() {
+    for ((required, expected), homes) in with_and_without_homes(&stored_rule_cases()) {
         let server = TestServer::start();
-        let mut relay = Relay::with_stored_rule(required).await;
+        let mut relay = Relay::with_stored_rule(required).await.homes(homes).await;
         let photo = relay.folder.path().join("photo.jpg");
         std::fs::write(&photo, photo_bytes(1024)).unwrap();
         let started = start_send(
@@ -692,9 +694,9 @@ async fn start_send_follows_the_stored_rule() {
 
 #[tokio::test]
 async fn start_receive_follows_the_stored_rule() {
-    for (required, expected) in stored_rule_cases() {
+    for ((required, expected), homes) in with_and_without_homes(&stored_rule_cases()) {
         let server = TestServer::start();
-        let mut relay = Relay::with_stored_rule(required).await;
+        let mut relay = Relay::with_stored_rule(required).await.homes(homes).await;
         let photo = relay.folder.path().join("photo.jpg");
         std::fs::write(&photo, photo_bytes(1024)).unwrap();
 
@@ -743,7 +745,8 @@ async fn silent_from(
     mut signaling: SignalingClient,
     code: &str,
     quic: &QuicEndpoint,
-) -> impl Stream<Item = tungstenite::Result<tungstenite::Message>> {
+) -> WebSocketStream<MaybeTlsStream<TcpStream>> {
+    let last = if last == ANSWERED { "spake2" } else { last };
     if last != "spake2" {
         signaling.wait_for_peer().await.unwrap();
         let kx = KeyExchange::new(code);
@@ -771,14 +774,37 @@ async fn silent_from(
 /// No step before the cancel may hold the tests up for good.
 async fn soon<T>(step: impl std::future::Future<Output = T>) -> T {
     let done = tokio::time::timeout(Duration::from_secs(60), step).await;
-    done.expect("a step before the cancel did not come")
+    done.expect("a step of the other side did not come")
+}
+
+/// A step at which the other side does answer, but only after the cancel.
+const ANSWERED: &str = "answered";
+
+/// Then the command must not go on to tell the other side who and where it is.
+async fn answer(code: &str, ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>) {
+    let first = BASE64_STANDARD.encode(KeyExchange::new(code).outbound_message());
+    let first = serde_json::json!({"type": "spake2", "message": first});
+    ws.send(Message::text(first.to_string())).await.unwrap();
+    let mut heard = String::new();
+    while !heard.contains("peer_disconnected") {
+        heard = ws.next().await.unwrap().unwrap().to_string();
+        assert!(!heard.contains("cert_fingerprint"), "{heard}");
+    }
 }
 
 /// The person cancels. `None` if the command then ends, says so and forgets the transfer.
 /// Each wait that is tested here would go on for longer or end in another error.
-async fn stuck_after_cancel(stage: &str, relay: &mut Relay, id: String) -> Option<String> {
+async fn stuck_after_cancel(
+    stage: &str,
+    relay: &mut Relay,
+    id: String,
+    late_answer: Option<(&str, &mut WebSocketStream<MaybeTlsStream<TcpStream>>)>,
+) -> Option<String> {
     let app = relay.app.handle().clone();
     cancel_transfer(app.clone(), id.clone()).await.unwrap();
+    if let Some((code, ws)) = late_answer {
+        soon(answer(code, ws)).await;
+    }
     let ended = async {
         let told = relay.connection_or_error().await;
         while app.state::<SessionStore>().lock().await.contains_key(&id) {
@@ -795,11 +821,11 @@ async fn stuck_after_cancel(stage: &str, relay: &mut Relay, id: String) -> Optio
 /// In the log of a start with "Try direct connections between homes" here, and of no other.
 const NOBODY_TOLD: &str = "homes: the server told no outside address";
 
-/// Each step without and with "Try direct connections between homes". Nobody answers the question
+/// Each case without and with "Try direct connections between homes". Nobody answers the question
 /// for the outside address here, so with it the command first waits for that as well.
-fn with_and_without_homes<'a>(steps: &'a [&'a str]) -> impl Iterator<Item = (&'a str, bool)> {
-    let both = |&step| [(step, false), (step, true)];
-    steps.iter().flat_map(both)
+fn with_and_without_homes<T: Clone>(cases: &[T]) -> std::vec::IntoIter<(T, bool)> {
+    let both = |case: &T| [(case.clone(), false), (case.clone(), true)];
+    cases.iter().flat_map(both).collect::<Vec<_>>().into_iter()
 }
 
 /// The receiver has joined and then says nothing more, at each step before the transfer.
@@ -807,9 +833,9 @@ fn with_and_without_homes<'a>(steps: &'a [&'a str]) -> impl Iterator<Item = (&'a
 async fn start_send_ends_when_a_person_cancels_and_the_other_side_is_silent() {
     let (logs, _guard) = capture_logs();
     let server = TestServer::start();
-    let steps = ["spake2", "cert_fingerprint", "relay_request"];
+    let steps = ["spake2", ANSWERED, "cert_fingerprint", "relay_request"];
     let stages = with_and_without_homes(&steps).map(async |(stage, homes)| {
-        let mut relay = Relay::between_homes(homes).await;
+        let mut relay = Relay::with_stored_rule(false).await.homes(homes).await;
         let photo = relay.folder.path().join("photo.jpg");
         std::fs::write(&photo, photo_bytes(1024)).unwrap();
         let app = relay.app.handle().clone();
@@ -823,8 +849,10 @@ async fn start_send_ends_when_a_person_cancels_and_the_other_side_is_silent() {
         signaling.register("receiver", None).await.unwrap();
         // It never connects, so the sender asks for the relay after ten seconds.
         let quic = QuicEndpoint::new(0).await.unwrap();
-        let _silent = soon(silent_from(stage, signaling, &started.code, &quic)).await;
-        stuck_after_cancel(&format!("{stage} {homes}"), &mut relay, started.session_id).await
+        let mut silent = soon(silent_from(stage, signaling, &started.code, &quic)).await;
+        let name = format!("{stage} {homes}");
+        let late = (stage == ANSWERED).then_some((started.code.as_str(), &mut silent));
+        stuck_after_cancel(&name, &mut relay, started.session_id, late).await
     });
     let stuck: Vec<String> = join_all(stages).await.into_iter().flatten().collect();
     assert!(stuck.is_empty(), "{stuck:#?}");
@@ -838,13 +866,14 @@ async fn start_receive_ends_when_a_person_cancels_and_the_other_side_is_silent()
     let server = TestServer::start();
     let steps = [
         "spake2",
+        ANSWERED,
         "cert_fingerprint",
         "connection",
         "relay_request",
         "stream",
     ];
     let stages = with_and_without_homes(&steps).map(async |(stage, homes)| {
-        let mut relay = Relay::between_homes(homes).await;
+        let mut relay = Relay::with_stored_rule(false).await.homes(homes).await;
         let quic = QuicEndpoint::new(0).await.unwrap();
         // An address that takes everything and never answers, but for the last step.
         let nobody = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -862,7 +891,7 @@ async fn start_receive_ends_when_a_person_cancels_and_the_other_side_is_silent()
         let into = relay.folder.path().join("received").display().to_string();
         let url = Some(server.url.clone());
         let id = start_receive(app, code.clone(), into, url).await.unwrap();
-        let _silent = soon(silent_from(stage, signaling, &code, &quic)).await;
+        let mut silent = soon(silent_from(stage, signaling, &code, &quic)).await;
         let mut _connection = None;
         if stage == "connection" {
             soon(nobody.recv_from(&mut [0; 2048])).await.unwrap();
@@ -871,7 +900,9 @@ async fn start_receive_ends_when_a_person_cancels_and_the_other_side_is_silent()
             let connected = relay.connection_or_error().await;
             assert!(connected.contains("direct"), "{connected}");
         }
-        stuck_after_cancel(&format!("{stage} {homes}"), &mut relay, id).await
+        let name = format!("{stage} {homes}");
+        let late = (stage == ANSWERED).then_some((code.as_str(), &mut silent));
+        stuck_after_cancel(&name, &mut relay, id, late).await
     });
     let stuck: Vec<String> = join_all(stages).await.into_iter().flatten().collect();
     assert!(stuck.is_empty(), "{stuck:#?}");
@@ -890,5 +921,8 @@ async fn start_receive_ends_when_a_person_cancels_and_the_server_is_silent() {
         .await
         .unwrap();
     let _silent = soon(listener.accept()).await.unwrap();
-    assert_eq!(stuck_after_cancel("server", &mut relay, id).await, None);
+    assert_eq!(
+        stuck_after_cancel("server", &mut relay, id, None).await,
+        None
+    );
 }

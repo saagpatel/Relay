@@ -27,12 +27,13 @@ export default function ConnectHomes() {
         <input
           type="checkbox"
           checked={on()}
-          disabled={busy()}
+          aria-disabled={busy()}
           aria-describedby="connect-homes-text"
           onChange={(e) => {
             const wanted = e.currentTarget.checked;
             e.currentTarget.checked = on();
-            void change(wanted);
+            // Not "disabled" meanwhile: that would take the focus away.
+            if (!busy()) void change(wanted);
           }}
         />
         Try direct connections between homes
