@@ -4,6 +4,8 @@
 // Build with: cd server && go build -o relay-server .
 // Or run: RELAY_SERVER_BIN=/path/to/relay-server cargo test --test signaling_e2e
 
+mod common;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::{Child, Command};
@@ -23,54 +25,6 @@ use relay_lib::transfer::progress::ProgressEvent;
 
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
-
-/// Find or build the Go signaling server binary.
-fn find_server_binary() -> Option<PathBuf> {
-    // Always rebuild first so e2e tests exercise current server source.
-    let server_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("server");
-    let rebuilt_path = server_dir.join("relay-server");
-
-    if let Ok(status) = Command::new("go")
-        .arg("build")
-        .arg("-o")
-        .arg("relay-server")
-        .arg(".")
-        .current_dir(&server_dir)
-        .status()
-    {
-        if status.success() && rebuilt_path.exists() {
-            return Some(rebuilt_path);
-        }
-    }
-
-    // Check env var first
-    if let Ok(path) = std::env::var("RELAY_SERVER_BIN") {
-        let p = PathBuf::from(path);
-        if p.exists() {
-            return Some(p);
-        }
-    }
-
-    // Try the default build location
-    let default_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("server")
-        .join("relay-server");
-
-    if default_path.exists() {
-        return Some(default_path);
-    }
-
-    None
-}
 
 /// Start the Go signaling server on a random port.
 struct TestServer {
@@ -121,8 +75,7 @@ impl Drop for TestServer {
 /// Test: Two clients connect through signaling, exchange SPAKE2 keys, get the same key.
 #[tokio::test]
 async fn test_signaling_spake2_exchange() {
-    let binary =
-        find_server_binary().expect("Go signaling server binary could not be built or found");
+    let binary = common::server_binary();
 
     let server = TestServer::start(&binary);
     // The sender gets its nameplate from the server and hands the full code
@@ -228,8 +181,7 @@ async fn test_full_file_transfer() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("relay=debug,quinn=info")
         .try_init();
-    let binary =
-        find_server_binary().expect("Go signaling server binary could not be built or found");
+    let binary = common::server_binary();
 
     let server = TestServer::start(&binary);
     // The sender gets its nameplate from the server and hands the full code
@@ -376,8 +328,7 @@ async fn test_relay_transport_transfer() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("relay=debug,quinn=info")
         .try_init();
-    let binary =
-        find_server_binary().expect("Go signaling server binary could not be built or found");
+    let binary = common::server_binary();
 
     let server = TestServer::start(&binary);
     // The sender gets its nameplate from the server and hands the full code
@@ -508,8 +459,7 @@ async fn test_folder_transfer() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("relay=debug,quinn=info")
         .try_init();
-    let binary =
-        find_server_binary().expect("Go signaling server binary could not be built or found");
+    let binary = common::server_binary();
 
     let server = TestServer::start(&binary);
     // The sender gets its nameplate from the server and hands the full code

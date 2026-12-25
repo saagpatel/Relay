@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock};
 
 use quinn::{Connection, Endpoint, ServerConfig};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -33,8 +33,8 @@ pub struct QuicEndpoint {
     cert_der: CertificateDer<'static>,
     key_der: PrivatePkcs8KeyDer<'static>,
     cert_fingerprint: [u8; 32],
-    /// The client fingerprint the server side accepts; None rejects everyone.
-    expected_client: Arc<RwLock<Option<[u8; 32]>>>,
+    /// The client fingerprint the server side accepts; without one it rejects everyone.
+    expected_client: Arc<OnceLock<[u8; 32]>>,
     /// Which key-exchange groups this endpoint offers and accepts.
     policy: KxPolicy,
     /// Set when a handshake failed because no key-exchange group was shared.
@@ -74,6 +74,23 @@ impl QuicEndpoint {
 
     /// Like `new`, with an explicit key-exchange policy.
     pub async fn with_policy(port: u16, policy: KxPolicy) -> AppResult<Self> {
+        let addr = SocketAddr::from(([0, 0, 0, 0], port));
+        Self::open(policy, |config| Endpoint::server(config, addr))
+    }
+
+    /// An endpoint on a pretend network.
+    #[cfg(test)]
+    pub(crate) fn on_pretend_socket(socket: Arc<dyn quinn::AsyncUdpSocket>) -> AppResult<Self> {
+        Self::open(KxPolicy::Preferred, |config| {
+            let runtime = Arc::new(quinn::TokioRuntime);
+            Endpoint::new_with_abstract_socket(Default::default(), Some(config), socket, runtime)
+        })
+    }
+
+    fn open(
+        policy: KxPolicy,
+        bind: impl FnOnce(ServerConfig) -> std::io::Result<Endpoint>,
+    ) -> AppResult<Self> {
         let subject_alt_names = vec!["relay.local".to_string()];
         let cert_params = rcgen::CertificateParams::new(subject_alt_names)
             .map_err(|e| AppError::Crypto(format!("cert params: {e}")))?;
@@ -87,7 +104,7 @@ impl QuicEndpoint {
         let key_der = PrivatePkcs8KeyDer::from(key_pair.serialize_der());
         let cert_fingerprint = fingerprint(&cert_der);
 
-        let expected_client = Arc::new(RwLock::new(None));
+        let expected_client = Arc::new(OnceLock::new());
         let provider = Arc::new(recording_provider(policy));
         let server_crypto = rustls::ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -105,10 +122,7 @@ impl QuicEndpoint {
         );
         server_config.transport_config(keep_alive());
 
-        let addr: SocketAddr = format!("0.0.0.0:{port}")
-            .parse()
-            .map_err(|e| AppError::Network(format!("bad bind address: {e}")))?;
-        let endpoint = Endpoint::server(server_config, addr)
+        let endpoint = bind(server_config)
             .map_err(|e| AppError::Network(format!("failed to bind QUIC endpoint: {e}")))?;
 
         let port = endpoint
@@ -129,14 +143,13 @@ impl QuicEndpoint {
     }
 
     /// Accept connections only from the client whose certificate has this
-    /// fingerprint (the peer's, from key confirmation).
+    /// fingerprint (the peer's, from key confirmation). It stays for the life of the
+    /// endpoint, so nothing that waits can be given another peer. Another one is an error.
     pub fn pin_peer(&self, peer_fingerprint: [u8; 32]) -> AppResult<()> {
-        let mut expected = self
-            .expected_client
-            .write()
-            .map_err(|_| AppError::Crypto("pinned fingerprint lock poisoned".into()))?;
-        *expected = Some(peer_fingerprint);
-        Ok(())
+        match *self.expected_client.get_or_init(|| peer_fingerprint) == peer_fingerprint {
+            true => Ok(()),
+            false => Err(AppError::Crypto("another peer is pinned already".into())),
+        }
     }
 
     /// Accept the next connection from the pinned peer. Handshakes that fail
@@ -150,6 +163,32 @@ impl QuicEndpoint {
     pub async fn accept_peer_with_lock(&self) -> AppResult<(Connection, KeyLock)> {
         let (conn, group) = self.accept_peer_with_group().await?;
         Ok((conn, KeyLock::from_group(group)))
+    }
+
+    /// Like `accept_peer_with_lock`, for a peer in another home. This home's
+    /// router lets the peer's packets in only once something was sent to it. So
+    /// this side connects to the peer as well. The peer never accepts that
+    /// connection: only its packets matter, and that they open the router.
+    ///
+    /// The pinned peer counts for both directions, so `pin_peer` comes before this.
+    ///
+    /// The caller checks `peer` first, because packets go there whoever that is. It also limits
+    /// the time: this goes on until the peer comes or the future is dropped.
+    pub async fn accept_peer_behind_router(
+        &self,
+        peer: SocketAddr,
+    ) -> AppResult<(Connection, KeyLock)> {
+        let pinned = self.expected_client.get().copied();
+        let pinned = pinned.ok_or_else(|| AppError::Crypto("no peer is pinned".into()))?;
+        let open_router = async {
+            info!("sending to the peer to open the router; a failed connection here is expected");
+            self.connect(peer, pinned).await.ok();
+            std::future::pending().await
+        };
+        tokio::select! {
+            accepted = self.accept_peer_with_lock() => accepted,
+            never = open_router => never,
+        }
     }
 
     /// Like `accept_peer`, and names the key-exchange group that secured the
@@ -342,7 +381,7 @@ fn check_pin(cert: &CertificateDer<'_>, expected: Option<[u8; 32]>) -> Result<()
 /// Server side: the receiver's certificate, by fingerprint.
 #[derive(Debug)]
 struct PinnedClientVerifier {
-    expected: Arc<RwLock<Option<[u8; 32]>>>,
+    expected: Arc<OnceLock<[u8; 32]>>,
     algorithms: WebPkiSupportedAlgorithms,
 }
 
@@ -365,11 +404,7 @@ impl ClientCertVerifier for PinnedClientVerifier {
         _intermediates: &[CertificateDer<'_>],
         _now: UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
-        let expected = *self
-            .expected
-            .read()
-            .map_err(|_| rustls::Error::General("pinned fingerprint lock poisoned".into()))?;
-        check_pin(end_entity, expected)?;
+        check_pin(end_entity, self.expected.get().copied())?;
         Ok(ClientCertVerified::assertion())
     }
 
