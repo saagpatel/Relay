@@ -240,11 +240,16 @@ async fn accepted_group(
     group.expect("no group recorded")
 }
 
-/// Connect and wait for the refusal: the client's own side may finish first.
+/// Connect and wait for the refusal: the client's own side may finish first. A
+/// server that does not answer fails the test, as it would stay silent for long.
 async fn be_refused(client: &quinn::Endpoint, addr: SocketAddr) {
-    if let Ok(conn) = client.connect(addr, "relay.local").unwrap().await {
-        conn.closed().await;
-    }
+    let refusal = async {
+        if let Ok(conn) = client.connect(addr, "relay.local").unwrap().await {
+            conn.closed().await;
+        }
+    };
+    let refused = tokio::time::timeout(Duration::from_secs(5), refusal).await;
+    refused.expect("the server neither accepted nor refused");
 }
 
 /// Failed attempts use nothing up: after many strangers who fail the pin, the
@@ -278,37 +283,44 @@ async fn stall(client: &quinn::Endpoint, addr: SocketAddr) -> tokio::net::UdpSoc
     socket
 }
 
-/// Handshakes that stall do not hold up the pinned peer. It gets in beside a
-/// few at once, and when every place is taken, as soon as their limit is over.
+/// Every place is taken by a stalled handshake, and a hundred more arrive each
+/// second. The pinned peer still connects directly, without waiting for them.
 #[tokio::test]
-async fn stalled_handshakes_do_not_shut_out_the_pinned_peer() {
-    let at_once = HANDSHAKE_LIMIT / 2;
-    for (stalled, limit) in [(16, at_once), (MAX_HANDSHAKES, HANDSHAKE_LIMIT + at_once)] {
-        let sender = QuicEndpoint::new(0).await.unwrap();
-        let peer = self_signed();
-        sender.pin_peer(fingerprint(&peer.0)).unwrap();
-        let addr = loopback(sender.local_addr().unwrap());
-        let accept = tokio::spawn(async move { sender.accept_peer_with_group().await.unwrap() });
+async fn a_stream_of_stalled_handshakes_does_not_shut_out_the_pinned_peer() {
+    let sender = QuicEndpoint::new(0).await.unwrap();
+    let peer = self_signed();
+    sender.pin_peer(fingerprint(&peer.0)).unwrap();
+    let addr = loopback(sender.local_addr().unwrap());
+    let accept = tokio::spawn(async move { sender.accept_peer_with_group().await.unwrap() });
 
-        let stranger = client_with(X25519, &peer);
-        let mut sockets = Vec::new();
-        for _ in 0..stalled {
-            let socket = stall(&stranger, addr).await;
-            // The server has answered, so this handshake has its place.
-            let answer = tokio::time::timeout(Duration::from_secs(5), async {
-                while socket.recv_from(&mut [0; 2048]).await.unwrap().1 != addr {}
-            });
-            answer
-                .await
-                .expect("the server did not start the handshake");
-            sockets.push(socket);
-        }
-        let started = std::time::Instant::now();
-        let right = client_with(X25519MLKEM768, &peer);
-        let group = accepted_group(&right, addr, accept).await;
-        assert_eq!(group, NamedGroup::X25519MLKEM768);
-        assert!(started.elapsed() < limit, "took {:?}", started.elapsed());
+    let stranger = client_with(X25519, &peer);
+    let mut sockets = Vec::new();
+    for _ in 0..MAX_HANDSHAKES {
+        let socket = stall(&stranger, addr).await;
+        // The server has answered, so this handshake is running.
+        let answer = tokio::time::timeout(Duration::from_secs(5), async {
+            while socket.recv_from(&mut [0; 2048]).await.unwrap().1 != addr {}
+        });
+        answer
+            .await
+            .expect("the server did not start the handshake");
+        sockets.push(socket);
     }
+    let stream = tokio::spawn(async move {
+        loop {
+            sockets.push(stall(&stranger, addr).await);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    let started = std::time::Instant::now();
+    let right = client_with(X25519MLKEM768, &peer);
+    let group = accepted_group(&right, addr, accept).await;
+    assert!(!stream.is_finished(), "the stream had stopped");
+    stream.abort();
+    assert_eq!(group, NamedGroup::X25519MLKEM768);
+    // Well before the first stalled one reaches its limit.
+    let took = started.elapsed();
+    assert!(took < HANDSHAKE_LIMIT / 2, "took {took:?}");
 }
 
 /// On the connecting side: a server that fails the pin leaves nothing behind
