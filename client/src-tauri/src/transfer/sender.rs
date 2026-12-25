@@ -12,7 +12,7 @@ use crate::crypto::aes_gcm::ChunkEncryptor;
 use crate::crypto::session_keys::{Role, SessionKeys};
 use crate::error::{AppError, AppResult};
 use crate::network::secure::{
-    idle_limit, verify_wait, SecureChannel, SecureRecv, SecureSend, ACCEPT_WAIT,
+    accept_wait, idle_limit, verify_wait, SecureChannel, SecureRecv, SecureSend,
 };
 use crate::network::transport::Transport;
 use crate::protocol::chunker::FileChunker;
@@ -71,6 +71,15 @@ async fn last_word(channel: &mut SecureChannel<'_>) -> AppError {
         .unwrap_or(AppError::ConnectionLost)
 }
 
+/// Tell the receiver that this side stops because of an error of its own, and
+/// wait a moment for it to close, so that closing here does not cut that off.
+async fn tell_stopped(channel: &mut SecureChannel<'_>) {
+    let reason = "the sender stopped because of an error, shown on its screen".into();
+    if channel.send(&PeerMessage::Cancel { reason }).await.is_ok() {
+        channel.linger(Duration::from_millis(1500)).await;
+    }
+}
+
 fn peer_cancelled(reason: &str) -> AppError {
     AppError::Transfer(format!("peer cancelled: {}", short_reason(reason)))
 }
@@ -115,7 +124,11 @@ async fn send_session(
         .await?;
 
     // Wait for accept/decline: a person decides, so this wait is long.
-    let response = channel.recv_within(ACCEPT_WAIT).await?;
+    let response = channel.recv_within(accept_wait()).await;
+    let response = response.map_err(|e| match e {
+        AppError::IdleTimeout(_) => AppError::NoAnswer,
+        e => e,
+    })?;
     match response {
         PeerMessage::FileAccept => {
             info!("sender: peer accepted transfer");
@@ -152,6 +165,9 @@ async fn send_session(
     // One half sends files, the other reads the confirmations. The transfer is
     // done when every file is confirmed, so only the reader can end it well.
     let flow = Flow::new();
+    // An error on this computer, for example a file that cannot be read. Files
+    // that are already on their way still arrive and are confirmed.
+    let mut own_error = None;
     {
         let (mut to_receiver, mut from_receiver) = channel.split();
         let send_files = send_files(
@@ -176,21 +192,37 @@ async fn send_session(
         let mut sending = true;
         loop {
             tokio::select! {
-                confirmed = &mut confirmations => {
-                    confirmed?;
-                    break;
-                }
+                confirmed = &mut confirmations => match confirmed {
+                    // What this side has to say comes first.
+                    Err(_) if own_error.is_some() => break,
+                    confirmed => {
+                        confirmed?;
+                        break;
+                    }
+                },
+                _ = flow.all_confirmed(), if own_error.is_some() => break,
                 sent = &mut send_files, if sending => {
                     sending = false;
                     match sent {
                         // The receiver may have said why it stopped before it
                         // closed. The reader finds that, or the same loss.
                         Err(AppError::ConnectionLost) => {}
-                        other => other?,
+                        Err(AppError::Cancelled) => return Err(AppError::Cancelled),
+                        Err(e) => {
+                            // The file that failed will never be confirmed.
+                            flow.places.add_permits(1);
+                            own_error = Some(e);
+                        }
+                        Ok(()) => {}
                     }
                 }
             }
         }
+    }
+
+    if let Some(e) = own_error {
+        tell_stopped(channel).await;
+        return Err(e);
     }
 
     // The receiver has confirmed that it verified and saved every file, so the

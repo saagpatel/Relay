@@ -1,10 +1,11 @@
 import { Show, createSignal } from "solid-js";
 import { open } from "@tauri-apps/plugin-dialog";
-import { transfer, setTransfer, resetTransfer } from "../stores/transfer";
+import { transfer, setTransfer } from "../stores/transfer";
 import { settings } from "../stores/settings";
 import { startSend } from "../lib/tauri-bridge";
-import { cancelTransfer } from "../lib/tauri-bridge";
+import { cancelAbandoned, leaveTransfer } from "../lib/leave-transfer";
 import { useStartGuard } from "../lib/start-guard.mjs";
+import { startSession } from "../lib/start-session.mjs";
 import CodeDisplay from "./CodeDisplay";
 import FileList from "./FileList";
 
@@ -39,31 +40,36 @@ export default function SendView() {
 
   async function handleSend() {
     if (transfer.selectedFiles.length === 0) return;
-    const token = guard.begin();
-    if (token === null) return;
+    // One start at a time; `starting` stays true until this one ends.
+    if (starting()) return;
     setStarting(true);
-    try {
-      const result = await startSend(
-        transfer.selectedFiles,
-        settings.signalServerUrl || undefined
-      );
-      if (!guard.isCurrent(token)) {
-        // The user left or restarted while the nameplate was being allocated.
-        await cancelTransfer(result.session_id).catch(() => undefined);
-        return;
+    // If the user leaves or restarts while the nameplate is being allocated,
+    // startSession cancels that session and calls neither apply nor fail.
+    await startSession(
+      guard,
+      () =>
+        startSend(
+          transfer.selectedFiles,
+          settings.signalServerUrl || undefined
+        ),
+      {
+        apply: (session, answer) => {
+          setTransfer({
+            ...session,
+            code: answer.code,
+            senderPort: answer.port,
+            phase: "waiting",
+          });
+          setStarting(false);
+        },
+        cancel: cancelAbandoned,
+        fail: (e) => {
+          setTransfer("phase", "error");
+          setTransfer("error", String(e));
+          setStarting(false);
+        },
       }
-      setTransfer("code", result.code);
-      setTransfer("sessionId", result.session_id);
-      setTransfer("senderPort", result.port);
-      setTransfer("phase", "waiting");
-    } catch (e) {
-      if (!guard.isCurrent(token)) return;
-      setTransfer("phase", "error");
-      setTransfer("error", String(e));
-    } finally {
-      guard.end(token);
-      if (guard.isCurrent(token)) setStarting(false);
-    }
+    );
   }
 
   function abandonStart() {
@@ -117,10 +123,9 @@ export default function SendView() {
 
           <button
             class="text-sm text-[#a0a0a0] hover:text-white transition-colors"
-            onClick={async () => {
+            onClick={() => {
               abandonStart();
-              if (transfer.sessionId) await cancelTransfer(transfer.sessionId).catch(() => undefined);
-              resetTransfer();
+              void leaveTransfer();
             }}
           >
             Back
@@ -142,11 +147,9 @@ export default function SendView() {
           </Show>
           <button
             class="text-sm text-[#a0a0a0] hover:text-white transition-colors"
-            onClick={async () => {
+            onClick={() => {
               abandonStart();
-              // Release the session (and its nameplate) on the backend too.
-              if (transfer.sessionId) await cancelTransfer(transfer.sessionId).catch(() => undefined);
-              resetTransfer();
+              void leaveTransfer();
             }}
           >
             Cancel

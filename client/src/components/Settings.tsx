@@ -17,6 +17,12 @@ export default function Settings(props: Props) {
         </button>
       </div>
 
+      {settings.notSaved && (
+        <p role="alert" class="text-sm">
+          Relay could not save this. It holds until you close the app.
+        </p>
+      )}
+
       <div class="space-y-4">
         <div class="space-y-2">
           <label class="text-sm text-[#a0a0a0]">Signaling Server URL</label>
