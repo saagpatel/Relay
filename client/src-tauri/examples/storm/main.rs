@@ -26,7 +26,8 @@ use server::Server;
 const USAGE: &str = "usage: storm run|report|night|schedule
   run, report:     --seed FIRST --nights N --out DIR, and for run --parts P
   night, schedule: --seed N [--cut|--silence|--no-faults] [--files F] [--size-kib K]
-  run, night:      [--deadline-secs 60] [--idle-secs 3]";
+  run, night:      [--deadline-secs 120] [--idle-secs 3]
+Stop it with Ctrl-C. If it is killed, its signaling servers (relay-server) keep running.";
 
 /// The value after `name`, or `default` when it is absent.
 fn arg<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T {
@@ -62,7 +63,7 @@ async fn command(args: &[String]) -> Result<String, String> {
     let seed: u64 = arg(args, "--seed", 1);
     let nights: u64 = arg(args, "--nights", 1000);
     let out: PathBuf = arg(args, "--out", PathBuf::from("storm-out"));
-    let deadline = Duration::from_secs(arg(args, "--deadline-secs", 60));
+    let deadline = Duration::from_secs(arg(args, "--deadline-secs", 120));
     // Shorter than the app's 30 seconds, so a silent night is over sooner.
     let idle = Duration::from_secs(arg(args, "--idle-secs", 3));
     relay_lib::network::secure::set_idle_limit(idle);
