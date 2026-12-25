@@ -79,6 +79,7 @@ Relay is a peer-to-peer file transfer application with automatic connection fall
 - `commands/send.rs` — `start_send` handler
 - `commands/receive.rs` — `start_receive`, `accept_transfer` handlers
 - `commands/transfer.rs` — `cancel_transfer` handler
+- `commands/lock_rule.rs` — `get_require_post_quantum`, `set_require_post_quantum`: the stored rule that every start asks for
 
 ### 3. Signaling Server (Go)
 **Location**: `server/`
