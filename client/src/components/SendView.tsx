@@ -45,7 +45,8 @@ export default function SendView() {
     try {
       const result = await startSend(
         transfer.selectedFiles,
-        settings.signalServerUrl || undefined
+        settings.signalServerUrl || undefined,
+        settings.requirePostQuantum
       );
       if (!guard.isCurrent(token)) {
         // The user left or restarted while the nameplate was being allocated.

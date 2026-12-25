@@ -61,6 +61,8 @@ export interface ConnectionTypeChangedEvent {
   type: "connectionTypeChanged";
   session_id: string;
   connection_type: "direct" | "relay";
+  /** Key exchange that secured the connection; relayed transfers are "classical". */
+  lock: "post_quantum" | "classical";
 }
 
 export type ProgressEvent =
@@ -74,23 +76,27 @@ export type ProgressEvent =
 
 export async function startSend(
   filePaths: string[],
-  signalServerUrl?: string
+  signalServerUrl?: string,
+  requirePostQuantum?: boolean
 ): Promise<SendStarted> {
   return invoke<SendStarted>("start_send", {
     filePaths,
     signalServerUrl,
+    requirePostQuantum,
   });
 }
 
 export async function startReceive(
   code: string,
   saveDir: string,
-  signalServerUrl?: string
+  signalServerUrl?: string,
+  requirePostQuantum?: boolean
 ): Promise<string> {
   return invoke<string>("start_receive", {
     code,
     saveDir,
     signalServerUrl,
+    requirePostQuantum,
   });
 }
 
