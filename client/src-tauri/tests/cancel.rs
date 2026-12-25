@@ -11,7 +11,6 @@ use relay_lib::commands::receive::run_receive_with_signaling;
 use relay_lib::commands::send::run_send_with_signaling;
 use relay_lib::crypto::session_keys::Role;
 use relay_lib::error::{AppError, AppResult};
-use relay_lib::network::lock::KxPolicy;
 use relay_lib::network::quic::QuicEndpoint;
 use relay_lib::network::secure::SecureChannel;
 use relay_lib::network::signaling::SignalingClient;
@@ -231,18 +230,9 @@ async fn cancelling_alone_leaves_the_server_at_once() {
             } else {
                 let (_accept, accepted) = oneshot::channel();
                 let into = work.path().to_path_buf();
-                let policy = KxPolicy::Preferred;
-                run_receive_with_signaling(
-                    "r".into(),
-                    into,
-                    code,
-                    &url,
-                    tx,
-                    accepted,
-                    cancel,
-                    policy,
-                )
-                .await
+                let quic = QuicEndpoint::new(0).await.unwrap();
+                run_receive_with_signaling("r".into(), into, code, &url, tx, accepted, cancel, quic)
+                    .await
             }
         };
         let ended = within(10, alone).await;

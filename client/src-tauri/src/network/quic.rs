@@ -1,6 +1,7 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use quinn::{Connection, Endpoint, ServerConfig};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -12,6 +13,7 @@ use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 use crate::error::{AppError, AppResult};
+use crate::network::homes::is_inside_a_home;
 use crate::network::lock::{self, negotiated_group, recording_provider, KeyLock, KxPolicy};
 
 /// SHA-256 of a DER certificate: what peers exchange during key confirmation.
@@ -57,6 +59,11 @@ pub(crate) fn kind(error: &quinn::ConnectionError) -> String {
     }
 }
 
+/// How long one handshake may take that comes from where only the way between homes lets it in.
+/// QUIC sends a lost first packet again after one second, as RFC 9002 has it for an unknown round
+/// trip (three times 333 ms). That leaves half a second for the round trip and the computing.
+const STRANGER_LIMIT: Duration = Duration::from_millis(1500);
+
 impl QuicEndpoint {
     /// Create a new QUIC endpoint bound to `0.0.0.0:{port}`.
     /// Use port 0 for OS-assigned. It rejects every incoming connection until
@@ -78,10 +85,21 @@ impl QuicEndpoint {
         Self::open(policy, |config| Endpoint::server(config, addr))
     }
 
+    /// An endpoint on a socket that was in use before.
+    pub fn on_socket(socket: std::net::UdpSocket, policy: KxPolicy) -> AppResult<Self> {
+        Self::open(policy, |config| {
+            let runtime = Arc::new(quinn::TokioRuntime);
+            Endpoint::new(Default::default(), Some(config), socket, runtime)
+        })
+    }
+
     /// An endpoint on a pretend network.
     #[cfg(test)]
-    pub(crate) fn on_pretend_socket(socket: Arc<dyn quinn::AsyncUdpSocket>) -> AppResult<Self> {
-        Self::open(KxPolicy::Preferred, |config| {
+    pub(crate) fn on_pretend_socket(
+        socket: Arc<dyn quinn::AsyncUdpSocket>,
+        policy: KxPolicy,
+    ) -> AppResult<Self> {
+        Self::open(policy, |config| {
             let runtime = Arc::new(quinn::TokioRuntime);
             Endpoint::new_with_abstract_socket(Default::default(), Some(config), socket, runtime)
         })
@@ -174,6 +192,12 @@ impl QuicEndpoint {
     ///
     /// The caller checks `peer` first, because packets go there whoever that is. It also limits
     /// the time: this goes on until the peer comes or the future is dropped.
+    ///
+    /// `peer` may be a lie, and then the router is open for a stranger. Handshakes are taken one
+    /// after another, or both sides could keep different connections. So one that stalls must not
+    /// take the time of the right one: one from the internet has a limit, and after one that failed
+    /// none from there gets another. That may be the peer's own address: somebody on the way can
+    /// stall there as well. From inside a home everything is as without all this.
     pub async fn accept_peer_behind_router(
         &self,
         peer: SocketAddr,
@@ -185,23 +209,44 @@ impl QuicEndpoint {
             self.connect(peer, pinned).await.ok();
             std::future::pending().await
         };
-        tokio::select! {
-            accepted = self.accept_peer_with_lock() => accepted,
+        let is_stranger = |from: IpAddr| !is_inside_a_home(from);
+        let (conn, group) = tokio::select! {
+            accepted = self.accept_peer_among(is_stranger) => accepted?,
             never = open_router => never,
-        }
+        };
+        Ok((conn, KeyLock::from_group(group)))
     }
 
     /// Like `accept_peer`, and names the key-exchange group that secured the
     /// connection. The record is part of the connection, so a rejected or
     /// overlapping handshake cannot be mistaken for this one.
     pub async fn accept_peer_with_group(&self) -> AppResult<(Connection, Option<NamedGroup>)> {
+        self.accept_peer_among(|_| false).await
+    }
+
+    async fn accept_peer_among(
+        &self,
+        is_stranger: impl Fn(IpAddr) -> bool,
+    ) -> AppResult<(Connection, Option<NamedGroup>)> {
+        let mut no_more_strangers = false;
         loop {
             let incoming = self
                 .endpoint
                 .accept()
                 .await
                 .ok_or_else(|| AppError::Network("endpoint closed".into()))?;
-            match incoming.await {
+            let stranger = is_stranger(incoming.remote_address().ip());
+            if stranger && no_more_strangers {
+                incoming.ignore();
+                continue;
+            }
+            let done = if stranger {
+                let done = tokio::time::timeout(STRANGER_LIMIT, incoming).await;
+                done.unwrap_or(Err(quinn::ConnectionError::TimedOut))
+            } else {
+                incoming.await
+            };
+            match done {
                 Ok(conn) => {
                     let group = negotiated_group(&conn);
                     if self.lacks_required_lock(group) {
@@ -213,6 +258,7 @@ impl QuicEndpoint {
                     return Ok((conn, group));
                 }
                 Err(e) => {
+                    no_more_strangers |= stranger;
                     // A network interruption says nothing about what the
                     // other side supports; only this error does.
                     if e.to_string().contains("NoKxGroupsInCommon") {

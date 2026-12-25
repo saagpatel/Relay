@@ -6,6 +6,7 @@ use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
 use crate::crypto::spake::KeyExchange;
+use crate::network::homes::{in_another_home, OwnEnd};
 use crate::network::lock::KeyLock;
 use crate::network::quic::QuicEndpoint;
 use crate::network::relay::RelayStream;
@@ -163,7 +164,7 @@ enum RaceOutcome {
 #[doc(hidden)]
 pub async fn run_send_with_signaling(
     input_paths: Vec<PathBuf>,
-    quic: QuicEndpoint,
+    own_end: impl Into<OwnEnd>,
     code: &str,
     signaling: SignalingClient,
     progress: (String, mpsc::UnboundedSender<ProgressEvent>),
@@ -171,7 +172,7 @@ pub async fn run_send_with_signaling(
 ) -> Result<(), crate::error::AppError> {
     run_send_with_route(
         input_paths,
-        quic,
+        own_end,
         code,
         signaling,
         progress,
@@ -186,7 +187,7 @@ pub async fn run_send_with_signaling(
 #[doc(hidden)]
 pub async fn run_send_with_route(
     input_paths: Vec<PathBuf>,
-    quic: QuicEndpoint,
+    own_end: impl Into<OwnEnd>,
     code: &str,
     mut signaling: SignalingClient,
     progress: (String, mpsc::UnboundedSender<ProgressEvent>),
@@ -215,14 +216,25 @@ pub async fn run_send_with_route(
     // silent network ends the attempt.
     let key_exchange = KeyExchange::new(code);
     let outbound = key_exchange.outbound_message().to_vec();
-    let peer_spake2 = within_idle_limit(signaling.exchange_spake2(&outbound)).await?;
+    let (peer_spake2, endpoint) = tokio::join!(
+        within_idle_limit(signaling.exchange_spake2(&outbound)),
+        own_end.into().into_endpoint()
+    );
+    let (peer_spake2, (quic, our_address)) = (peer_spake2?, endpoint?);
     let encryption_key = key_exchange.finish(&peer_spake2)?;
     info!("send: SPAKE2 key exchange complete");
 
-    // 5. Exchange cert fingerprints (encrypted with SPAKE2 key)
-    let peer_fingerprint = within_idle_limit(
-        signaling.exchange_cert_fingerprint(&quic.cert_fingerprint(), &encryption_key),
-    )
+    // 5. Exchange cert fingerprints (encrypted with SPAKE2 key), and the outside
+    // addresses if this side has one to tell
+    if cancel.is_cancelled() {
+        // The other side is told no address any more.
+        return Err(crate::error::AppError::Cancelled);
+    }
+    let (peer_fingerprint, their_address) = within_idle_limit(signaling.confirm(
+        &quic.cert_fingerprint(),
+        &encryption_key,
+        our_address,
+    ))
     .await?;
     // Only the receiver whose certificate we just confirmed may connect.
     quic.pin_peer(peer_fingerprint)?;
@@ -238,8 +250,15 @@ pub async fn run_send_with_route(
         Route::Auto => SENDER_QUIC_TIMEOUT,
         Route::RelayOnly => std::time::Duration::ZERO,
     };
-    let accept = tokio::time::timeout(direct_wait, quic.accept_peer_with_lock());
-    tokio::pin!(accept);
+    let mut accept = Box::pin(tokio::time::timeout(direct_wait, async {
+        match in_another_home(their_address, our_address) {
+            Some(peer) => {
+                info!("send: the receiver may be in another home");
+                quic.accept_peer_behind_router(peer).await
+            }
+            None => quic.accept_peer_with_lock().await,
+        }
+    }));
     // Once the signaling connection ends (the receiver disconnects as soon as
     // its direct connection is up) only the QUIC accept can still decide the
     // race; a departure is not a request for the relay.
@@ -298,6 +317,9 @@ pub async fn run_send_with_route(
             }
         }
     };
+
+    // Nothing more goes to the receiver's outside address.
+    drop(accept);
 
     // "Require post-quantum lock" means no older lock and no relay: refuse
     // before anything is sent.

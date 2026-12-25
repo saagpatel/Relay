@@ -15,8 +15,9 @@ use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::prelude::*;
 use futures_util::future::join_all;
-use futures_util::{Stream, StreamExt};
+use futures_util::{SinkExt, StreamExt};
 use relay_lib::commands::lock_rule::{
     get_require_post_quantum, set_require_post_quantum, RuleFolder,
 };
@@ -27,16 +28,20 @@ use relay_lib::crypto::spake::KeyExchange;
 use relay_lib::error::AppError;
 use relay_lib::network::lock::{KeyLock, KxPolicy};
 use relay_lib::network::quic::QuicEndpoint;
+use relay_lib::network::relay::RelayStream;
 use relay_lib::network::signaling::SignalingClient;
 use relay_lib::network::transport::Transport;
+use relay_lib::protocol::messages::FileInfo;
 use relay_lib::transfer::code::TransferCode;
 use relay_lib::transfer::progress::ProgressEvent;
 use relay_lib::transfer::receiver::run_receive;
+use relay_lib::transfer::sender::run_send;
 use sha2::{Digest, Sha256};
 use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime};
 use tauri::{Listener, Manager};
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
-use tokio_tungstenite::tungstenite;
+use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
 use tokio_util::sync::CancellationToken;
 
 struct TestServer {
@@ -180,6 +185,7 @@ async fn run_flow(
     unreachable_sender: bool,
 ) -> Outcome {
     let started = std::time::Instant::now();
+    let receiver_quic = QuicEndpoint::with_policy(0, receiver_policy).await.unwrap();
     let server = TestServer::start();
     let work = tempfile::tempdir().unwrap();
     let photo = work.path().join("photo.jpg");
@@ -242,7 +248,7 @@ async fn run_flow(
                 recv_tx,
                 accept_rx,
                 CancellationToken::new(),
-                receiver_policy,
+                receiver_quic,
             ),
         )
         .await
@@ -538,6 +544,75 @@ async fn receiver_leaves_signaling_before_it_connects() {
     );
 }
 
+/// The sender gives the connection up just as the receiver has made it. The receiver never calls
+/// it direct then, and still has the server to ask for the relay.
+#[tokio::test]
+async fn a_connection_that_ends_before_its_stream_is_not_the_end() {
+    for policy in [KxPolicy::Preferred, KxPolicy::PostQuantumOnly] {
+        let server = TestServer::start();
+        let (work, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let photo = work.path().join("photo.jpg");
+        std::fs::write(&photo, photo_bytes(1024)).unwrap();
+        let quic = QuicEndpoint::new(0).await.unwrap();
+        let address = SocketAddr::from(([127, 0, 0, 1], quic.local_addr().unwrap().port()));
+        let mut signaling = SignalingClient::allocate(&server.url).await.unwrap();
+        signaling.register("sender", Some(address)).await.unwrap();
+        let nameplate = signaling.wait_for_allocation().await.unwrap();
+        let code = TransferCode::generate(nameplate).to_code_string();
+        let (events, mut shown) = mpsc::unbounded_channel::<ProgressEvent>();
+        let (accept, accepted) = oneshot::channel();
+        accept.send(true).unwrap();
+
+        let (cancel, into) = (CancellationToken::new(), out.path().to_path_buf());
+        let end = QuicEndpoint::with_policy(0, policy).await.unwrap();
+        let (id, url, heard) = ("r".into(), &server.url, cancel.clone());
+        let receive =
+            run_receive_with_signaling(id, into, &code, url, events, accepted, heard, end);
+        let by_hand = async {
+            signaling.wait_for_peer().await.unwrap();
+            let kx = KeyExchange::new(&code);
+            let outbound = kx.outbound_message().to_vec();
+            let theirs = signaling.exchange_spake2(&outbound).await.unwrap();
+            let key = kx.finish(&theirs).unwrap();
+            let ours = quic.cert_fingerprint();
+            let theirs = signaling.exchange_cert_fingerprint(&ours, &key).await;
+            quic.pin_peer(theirs.unwrap()).unwrap();
+            let (connection, _) = quic.accept_peer_with_lock().await.unwrap();
+            connection.close(0u32.into(), b"");
+            // One that requires the lock leaves instead.
+            signaling.request_relay().await.ok()?;
+            let ws = Box::new(RelayStream::new(signaling.into_ws()));
+            let mut way = Transport::Relayed { ws };
+            let (id, tx) = ("s".into(), mpsc::unbounded_channel().0);
+            let (name, size, relative_path) = ("photo.jpg".into(), 1024, None);
+            #[rustfmt::skip]
+            let info = FileInfo { name, size, relative_path };
+            let (files, infos) = (vec![photo.clone()], vec![info]);
+            let sent = run_send(id, files, infos, &mut way, key, tx, cancel).await;
+            sent.ok()
+        };
+        let both = async { tokio::join!(receive, by_hand) };
+        let both = tokio::time::timeout(Duration::from_secs(60), both).await;
+        let (received, sent) = both.expect("it hangs");
+        let mut said = String::new();
+        while let Ok(event) = shown.try_recv() {
+            said += &format!("{event:?}");
+        }
+        assert!(!said.contains(r#""direct""#), "{said}");
+        let strict = policy == KxPolicy::PostQuantumOnly;
+        assert_eq!(said.contains(r#""relay""#), !strict, "{said}");
+        if strict {
+            assert!(sent.is_none() && matches!(received, Err(AppError::PostQuantumRequired)));
+        } else {
+            received.unwrap();
+            assert_eq!(
+                sha256_hex(&out.path().join("photo.jpg")),
+                sha256_hex(&photo)
+            );
+        }
+    }
+}
+
 /// Relay without its window: the real commands, with a temporary folder in place of the home folder.
 struct Relay {
     app: tauri::App<MockRuntime>,
@@ -745,7 +820,8 @@ async fn silent_from(
     mut signaling: SignalingClient,
     code: &str,
     quic: &QuicEndpoint,
-) -> impl Stream<Item = tungstenite::Result<tungstenite::Message>> {
+) -> WebSocketStream<MaybeTlsStream<TcpStream>> {
+    let last = if last == ANSWERED { "spake2" } else { last };
     if last != "spake2" {
         let kx = KeyExchange::new(code);
         let outbound = kx.outbound_message().to_vec();
@@ -769,11 +845,34 @@ async fn silent_from(
     ws
 }
 
+/// A step at which the other side does answer, but only after the cancel.
+const ANSWERED: &str = "answered";
+
+/// Then the command must not go on to tell the other side who and where it is.
+async fn answer(code: &str, ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>) {
+    let first = BASE64_STANDARD.encode(KeyExchange::new(code).outbound_message());
+    let first = serde_json::json!({"type": "spake2", "message": first});
+    ws.send(Message::text(first.to_string())).await.unwrap();
+    let mut heard = String::new();
+    while !heard.contains("peer_disconnected") {
+        heard = ws.next().await.unwrap().unwrap().to_string();
+        assert!(!heard.contains("cert_fingerprint"), "{heard}");
+    }
+}
+
 /// The person cancels. `None` if the command then ends, says so and forgets the transfer.
 /// Each wait that is tested here would go on for longer or end in another error.
-async fn stuck_after_cancel(stage: &str, relay: &mut Relay, id: String) -> Option<String> {
+async fn stuck_after_cancel(
+    stage: &str,
+    relay: &mut Relay,
+    id: String,
+    late_answer: Option<(&str, &mut WebSocketStream<MaybeTlsStream<TcpStream>>)>,
+) -> Option<String> {
     let app = relay.app.handle().clone();
     cancel_transfer(app.clone(), id.clone()).await.unwrap();
+    if let Some((code, ws)) = late_answer {
+        answer(code, ws).await;
+    }
     let ended = async {
         let told = relay.connection_or_error(&id).await;
         while app.state::<SessionStore>().lock().await.contains_key(&id) {
@@ -791,7 +890,7 @@ async fn stuck_after_cancel(stage: &str, relay: &mut Relay, id: String) -> Optio
 #[tokio::test]
 async fn start_send_ends_when_a_person_cancels_and_the_other_side_is_silent() {
     let server = TestServer::start();
-    let stages = ["spake2", "cert_fingerprint", "relay_request"].map(async |stage| {
+    let stages = ["spake2", ANSWERED, "cert_fingerprint", "relay_request"].map(async |stage| {
         let mut relay = Relay::with_stored_rule(false).await;
         let photo = relay.folder.path().join("photo.jpg");
         std::fs::write(&photo, photo_bytes(1024)).unwrap();
@@ -807,8 +906,9 @@ async fn start_send_ends_when_a_person_cancels_and_the_other_side_is_silent() {
         signaling.wait_for_peer().await.unwrap();
         // It never connects, so the sender asks for the relay after ten seconds.
         let quic = QuicEndpoint::new(0).await.unwrap();
-        let _silent = silent_from(stage, signaling, &started.code, &quic).await;
-        stuck_after_cancel(stage, &mut relay, started.session_id).await
+        let mut silent = silent_from(stage, signaling, &started.code, &quic).await;
+        let late = (stage == ANSWERED).then_some((started.code.as_str(), &mut silent));
+        stuck_after_cancel(stage, &mut relay, started.session_id, late).await
     });
     let stuck: Vec<String> = join_all(stages).await.into_iter().flatten().collect();
     assert!(stuck.is_empty(), "{stuck:#?}");
@@ -820,6 +920,7 @@ async fn start_receive_ends_when_a_person_cancels_and_the_other_side_is_silent()
     let server = TestServer::start();
     let steps = [
         "spake2",
+        ANSWERED,
         "cert_fingerprint",
         "connection",
         "relay_request",
@@ -845,16 +946,15 @@ async fn start_receive_ends_when_a_person_cancels_and_the_other_side_is_silent()
         let url = Some(server.url.clone());
         let id = start_receive(app, code.clone(), into, url).await.unwrap();
         signaling.wait_for_peer().await.unwrap();
-        let _silent = silent_from(stage, signaling, &code, &quic).await;
+        let mut silent = silent_from(stage, signaling, &code, &quic).await;
         let mut _connection = None;
         if stage == "connection" {
             nobody.recv_from(&mut [0; 2048]).await.unwrap();
         } else if stage == "stream" {
             _connection = Some(quic.accept_peer_with_lock().await.unwrap());
-            let connected = relay.connection_or_error(&id).await;
-            assert!(connected.contains("direct"), "{connected}");
         }
-        stuck_after_cancel(stage, &mut relay, id).await
+        let late = (stage == ANSWERED).then_some((code.as_str(), &mut silent));
+        stuck_after_cancel(stage, &mut relay, id, late).await
     });
     let stuck: Vec<String> = join_all(stages).await.into_iter().flatten().collect();
     assert!(stuck.is_empty(), "{stuck:#?}");
@@ -872,5 +972,8 @@ async fn start_receive_ends_when_a_person_cancels_and_the_server_is_silent() {
         .await
         .unwrap();
     let _silent = listener.accept().await.unwrap();
-    assert_eq!(stuck_after_cancel("server", &mut relay, id).await, None);
+    assert_eq!(
+        stuck_after_cancel("server", &mut relay, id, None).await,
+        None
+    );
 }

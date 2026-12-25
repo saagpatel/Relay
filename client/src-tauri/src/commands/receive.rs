@@ -1,13 +1,15 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info, warn};
 
 use crate::crypto::spake::KeyExchange;
-use crate::network::lock::{KeyLock, KxPolicy};
+use crate::network::homes::{in_another_home, OwnEnd};
+use crate::network::lock::KeyLock;
 use crate::network::quic::QuicEndpoint;
 use crate::network::relay::RelayStream;
 use crate::network::secure::{source_wait, within, within_idle_limit};
@@ -24,7 +26,7 @@ use super::transfer::{announce_connection, AcceptChannelStore, SessionStore};
 const DEFAULT_SIGNAL_URL: &str = "ws://localhost:8080";
 
 /// Timeout for the receiver trying to connect to sender via QUIC.
-const RECEIVER_QUIC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const RECEIVER_QUIC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Start receiving: parse code, connect to signaling server, discover sender, transfer.
 #[tauri::command]
@@ -37,6 +39,9 @@ pub async fn start_receive<R: Runtime>(
     // Read once: this transfer keeps the rule it starts with.
     let require_post_quantum = get_require_post_quantum(app.clone()).await;
     let _parsed_code = TransferCode::parse(&code).map_err(|e| e.to_string())?;
+    let quic = QuicEndpoint::new_with(0, require_post_quantum)
+        .await
+        .map_err(|e| e.to_string())?;
     let save_path = PathBuf::from(&save_dir);
 
     if !save_path.is_dir() {
@@ -83,7 +88,6 @@ pub async fn start_receive<R: Runtime>(
         }
     });
 
-    let policy = KxPolicy::require_post_quantum(require_post_quantum);
     let code_clone = code.clone();
     let receive_session_id = session_id.clone();
     let cleanup_id = session_id.clone();
@@ -107,7 +111,7 @@ pub async fn start_receive<R: Runtime>(
             progress_tx.clone(),
             accept_rx,
             cancel_token,
-            policy,
+            quic,
         );
         let result = crate::commands::transfer::until_cancelled(cancel_wait, transfer).await;
 
@@ -148,7 +152,7 @@ pub async fn run_receive_with_signaling(
     progress_tx: mpsc::UnboundedSender<ProgressEvent>,
     accept_rx: oneshot::Receiver<bool>,
     cancel: tokio_util::sync::CancellationToken,
-    policy: KxPolicy,
+    own_end: impl Into<OwnEnd>,
 ) -> Result<(), crate::error::AppError> {
     run_receive_with_route(
         session_id,
@@ -158,7 +162,7 @@ pub async fn run_receive_with_signaling(
         progress_tx,
         accept_rx,
         cancel,
-        policy,
+        own_end,
         Route::Auto,
     )
     .await
@@ -176,7 +180,7 @@ pub async fn run_receive_with_route(
     progress_tx: mpsc::UnboundedSender<ProgressEvent>,
     accept_rx: oneshot::Receiver<bool>,
     cancel: tokio_util::sync::CancellationToken,
-    policy: KxPolicy,
+    own_end: impl Into<OwnEnd>,
     route: Route,
 ) -> Result<(), crate::error::AppError> {
     progress_tx
@@ -204,83 +208,73 @@ pub async fn run_receive_with_route(
     // silent network ends the attempt.
     let key_exchange = KeyExchange::new(code);
     let outbound = key_exchange.outbound_message().to_vec();
-    let peer_spake2 = within_idle_limit(signaling.exchange_spake2(&outbound)).await?;
+    let (peer_spake2, endpoint) = tokio::join!(
+        within_idle_limit(signaling.exchange_spake2(&outbound)),
+        own_end.into().into_endpoint()
+    );
+    let (peer_spake2, (quic, our_address)) = (peer_spake2?, endpoint?);
     let encryption_key = key_exchange.finish(&peer_spake2)?;
     info!("receive: SPAKE2 key exchange complete");
 
-    // 5. Exchange cert fingerprints
-    let quic = QuicEndpoint::with_policy(0, policy).await?;
-    // The sender's certificate fingerprint, authenticated by key confirmation;
+    // 5. Exchange cert fingerprints, and the outside addresses if this side has
+    // one to tell. The sender's certificate fingerprint, authenticated by key confirmation;
     // the QUIC connection below accepts only that certificate.
-    let peer_fingerprint = within_idle_limit(
-        signaling.exchange_cert_fingerprint(&quic.cert_fingerprint(), &encryption_key),
-    )
+    if cancel.is_cancelled() {
+        // The other side is told no address any more.
+        return Err(crate::error::AppError::Cancelled);
+    }
+    let (peer_fingerprint, their_address) = within_idle_limit(signaling.confirm(
+        &quic.cert_fingerprint(),
+        &encryption_key,
+        our_address,
+    ))
     .await?;
     info!("receive: cert fingerprint exchange complete");
 
     // 6. Try QUIC connection to sender, fall back to relay on timeout/failure.
-    let peer_addr = match route {
-        Route::Auto => resolve_peer_addr(&peer_info),
-        Route::RelayOnly => Err(crate::error::AppError::Network("relay-only route".into())),
+    let (peer_addr, outside) = match route {
+        Route::Auto => (
+            resolve_peer_addr(&peer_info).ok(),
+            in_another_home(their_address, our_address),
+        ),
+        Route::RelayOnly => (None, None),
     };
 
-    let mut transport = match peer_addr {
-        Ok(addr) => {
+    let to = (&progress_tx, session_id.as_str());
+    let mut transport = match peer_addr.or(outside) {
+        Some(_) => {
             info!(
-                "receive: attempting QUIC connect (timeout {}s)",
-                RECEIVER_QUIC_TIMEOUT.as_secs()
+                "receive: attempting QUIC connect (timeout {}s, also to another home: {})",
+                RECEIVER_QUIC_TIMEOUT.as_secs(),
+                outside.is_some()
             );
             match tokio::time::timeout(
                 RECEIVER_QUIC_TIMEOUT,
-                quic.connect_with_lock(addr, peer_fingerprint),
+                connect_to_either(&quic, peer_addr, outside, peer_fingerprint),
             )
             .await
             {
                 Ok(Ok((conn, lock))) => {
-                    info!("receive: direct QUIC connection established");
-                    signaling.disconnect().await.ok();
-
-                    announce_connection(&progress_tx, &session_id, "receive", false, lock);
-
-                    let (send, recv) = within(source_wait(), async {
-                        conn.accept_bi().await.map_err(|e| {
-                            crate::error::AppError::Network(format!("failed to accept stream: {e}"))
-                        })
-                    })
-                    .await?;
-                    Transport::Direct { send, recv }
-                }
-                Ok(Err(_)) => {
-                    if policy.requires_post_quantum() {
-                        warn!("receive: QUIC connect failed; post-quantum lock required, no relay");
-                        signaling.disconnect().await.ok();
-                        return Err(crate::error::AppError::PostQuantumRequired);
+                    // The sender may just have given this connection up. It counts once the sender
+                    // has opened the stream, and until then the server is still needed.
+                    let stream = async { Ok(conn.accept_bi().await) };
+                    match within(source_wait(), stream).await? {
+                        Ok((send, recv)) => {
+                            info!("receive: direct QUIC connection established");
+                            signaling.disconnect().await.ok();
+                            announce_connection(&progress_tx, &session_id, "receive", false, lock);
+                            Transport::Direct { send, recv }
+                        }
+                        Err(_) => {
+                            relay_instead("QUIC connection ended", &quic, signaling, &to).await?
+                        }
                     }
-                    warn!("receive: QUIC connect failed, falling back to relay");
-                    activate_relay(signaling, &progress_tx, &session_id).await?
                 }
-                Err(_) => {
-                    if policy.requires_post_quantum() {
-                        warn!(
-                            "receive: QUIC connect timed out; post-quantum lock required, no relay"
-                        );
-                        signaling.disconnect().await.ok();
-                        return Err(crate::error::AppError::PostQuantumRequired);
-                    }
-                    warn!("receive: QUIC connect timed out, falling back to relay");
-                    activate_relay(signaling, &progress_tx, &session_id).await?
-                }
+                Ok(Err(_)) => relay_instead("QUIC connect failed", &quic, signaling, &to).await?,
+                Err(_) => relay_instead("QUIC connect timed out", &quic, signaling, &to).await?,
             }
         }
-        Err(_) => {
-            if policy.requires_post_quantum() {
-                warn!("receive: no usable peer address; post-quantum lock required, no relay");
-                signaling.disconnect().await.ok();
-                return Err(crate::error::AppError::PostQuantumRequired);
-            }
-            warn!("receive: no usable peer address, going direct to relay");
-            activate_relay(signaling, &progress_tx, &session_id).await?
-        }
+        None => relay_instead("no usable peer address", &quic, signaling, &to).await?,
     };
 
     // 7. Run transfer over the established transport
@@ -294,6 +288,44 @@ pub async fn run_receive_with_route(
         cancel,
     )
     .await
+}
+
+/// The first connection with the sender that comes about. The address that the server passes on is
+/// tried as without an outside one, and a moment earlier: the outside one can be wrong, and nothing
+/// may end worse because of it. The sender takes one connection only.
+async fn connect_to_either(
+    quic: &QuicEndpoint,
+    passed_on: Option<SocketAddr>,
+    outside: Option<SocketAddr>,
+    pin: [u8; 32],
+) -> Result<(quinn::Connection, KeyLock), crate::error::AppError> {
+    let attempt = |address: Option<SocketAddr>, wait: Duration| async move {
+        // Without an address there is nothing to wait for.
+        let address = address.ok_or(crate::error::AppError::ConnectionTimeout)?;
+        tokio::time::sleep(wait).await;
+        quic.connect_with_lock(address, pin).await
+    };
+    tokio::select! {
+        Ok(connected) = attempt(passed_on, Duration::ZERO) => Ok(connected),
+        Ok(connected) = attempt(outside, Duration::from_millis(300)) => Ok(connected),
+        else => Err(crate::error::AppError::ConnectionTimeout),
+    }
+}
+
+/// No direct connection: the relay, unless the post-quantum lock is required.
+async fn relay_instead(
+    why: &str,
+    quic: &QuicEndpoint,
+    signaling: SignalingClient,
+    (progress_tx, session_id): &(&mpsc::UnboundedSender<ProgressEvent>, &str),
+) -> Result<Transport, crate::error::AppError> {
+    if quic.requires_post_quantum() {
+        warn!("receive: {why}; post-quantum lock required, no relay");
+        signaling.disconnect().await.ok();
+        return Err(crate::error::AppError::PostQuantumRequired);
+    }
+    warn!("receive: {why}, falling back to relay");
+    activate_relay(signaling, progress_tx, session_id).await
 }
 
 /// Request relay mode from the signaling server, then convert the WebSocket
@@ -349,5 +381,22 @@ pub async fn accept_transfer(
         tx.send(accept).map_err(|_| "channel closed".to_string())
     } else {
         Err(format!("no pending accept for session {session_id}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The relay is asked at once then, not after a wait for an address that nobody has.
+    #[tokio::test]
+    async fn without_an_outside_address_a_failure_ends_the_attempt_at_once() {
+        let quic = QuicEndpoint::new(0).await.unwrap();
+        // The socket does IPv4 only.
+        let useless = Some("[2001:db8::1]:50000".parse().unwrap());
+        let started = std::time::Instant::now();
+        let connected = connect_to_either(&quic, useless, None, [0; 32]).await;
+        assert!(connected.is_err());
+        assert!(started.elapsed() < Duration::from_millis(250));
     }
 }

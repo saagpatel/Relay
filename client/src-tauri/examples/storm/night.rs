@@ -183,16 +183,18 @@ pub async fn relayed_transfer(
         .await
         .map_err(|e| format!("middleman: {e}"))?;
 
-    // Set up the sender as start_send does, through the middleman.
+    // Set up the sender as start_send does, through the middleman, and the socket of the receiver.
     let setup = async {
         let quic = QuicEndpoint::with_policy(0, KxPolicy::Preferred).await?;
         let nowhere = SocketAddr::from(([127, 0, 0, 1], 1));
         let mut signaling = SignalingClient::allocate(&mid.url()).await?;
         signaling.register("sender", Some(nowhere)).await?;
         let nameplate = signaling.wait_for_allocation().await?;
-        Ok::<_, relay_lib::error::AppError>((quic, signaling, nameplate))
+        let receiver_quic = QuicEndpoint::with_policy(0, KxPolicy::Preferred).await?;
+        Ok::<_, relay_lib::error::AppError>((quic, receiver_quic, signaling, nameplate))
     };
-    let (quic, signaling, nameplate) = setup.await.map_err(|e| format!("sender setup: {e}"))?;
+    let (quic, receiver_quic, signaling, nameplate) =
+        setup.await.map_err(|e| format!("setup: {e}"))?;
     let code = TransferCode::generate(nameplate).to_code_string();
 
     let (send_tx, _send_rx) = mpsc::unbounded_channel::<ProgressEvent>();
@@ -224,7 +226,7 @@ pub async fn relayed_transfer(
             recv_tx,
             accept_rx,
             CancellationToken::new(),
-            KxPolicy::Preferred,
+            receiver_quic,
             Route::RelayOnly,
         )
         .await
@@ -563,6 +565,7 @@ mod tests {
         }
         let (policy, route) = (KxPolicy::Preferred, Route::RelayOnly);
         let quic = QuicEndpoint::with_policy(0, policy).await.unwrap();
+        let receiver_quic = QuicEndpoint::with_policy(0, policy).await.unwrap();
         let mut signaling = SignalingClient::allocate(&server.url).await.unwrap();
         let nowhere = SocketAddr::from(([127, 0, 0, 1], 1));
         signaling.register("sender", Some(nowhere)).await.unwrap();
@@ -577,7 +580,15 @@ mod tests {
             run_send_with_route(files, quic, &code, signaling, screen, cancel.clone(), route);
         let (id, url) = ("r".into(), &server.url);
         let receive = run_receive_with_route(
-            id, into, &code, url, events, accepted, cancel, policy, route,
+            id,
+            into,
+            &code,
+            url,
+            events,
+            accepted,
+            cancel,
+            receiver_quic,
+            route,
         );
         let started = Instant::now();
         let both = async { tokio::join!(send, receive) };
