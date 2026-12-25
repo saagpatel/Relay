@@ -50,25 +50,33 @@ fn make(file: &Path) -> io::Result<()> {
 
 fn switch(folder: &Path, on: bool) -> io::Result<()> {
     // A name lasts once its folder is on the disk.
-    switch_and(folder, on, || match cfg!(unix) {
+    let flush = || match cfg!(unix) {
         true => File::open(folder)?.sync_all(),
         false => Ok(()),
-    })
+    };
+    switch_with(folder, on, |file| fs::remove_file(file), flush)
 }
 
-fn switch_and(folder: &Path, on: bool, flush: impl Fn() -> io::Result<()>) -> io::Result<()> {
+fn switch_with(
+    folder: &Path,
+    on: bool,
+    remove: impl Fn(&Path) -> io::Result<()>,
+    flush: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
     let file = folder.join(FILE);
-    let mut removed = false;
+    // What a delete answers does not tell whether there was a file: a network disk that lost its
+    // first answer says "not found" to the second try.
+    let mut may_be_removed = !on && is_on(folder);
     let mut change = || {
         if on {
             make(&file)?;
         } else {
-            match fs::remove_file(&file) {
+            match remove(&file) {
                 // It was off already, maybe since a try whose flush failed. So flush it now.
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
                 done => {
-                    // Also after an error: a network disk can lose the answer, not the delete.
-                    removed = true;
+                    // Another copy of Relay may have switched it on since the look above.
+                    may_be_removed = true;
                     done?;
                 }
             }
@@ -82,7 +90,7 @@ fn switch_and(folder: &Path, on: bool, flush: impl Fn() -> io::Result<()>) -> io
     let Err(error) = change() else { return Ok(()) };
     // The lock stays required until switching it off has worked to the end. The person has to
     // know where to look, and whether the rule still holds.
-    let lost = match removed && make(&file).and_then(|()| flush()).is_err() {
+    let lost = match may_be_removed && make(&file).and_then(|()| flush()).is_err() {
         true => ". The lock may no longer be required",
         false => "",
     };
@@ -212,7 +220,7 @@ mod tests {
         let fails = || Err(io::Error::other("no flush"));
         switch(dir.path(), true).unwrap();
         let off = |flush: &dyn Fn() -> io::Result<()>| {
-            switch_and(dir.path(), false, flush)
+            switch_with(dir.path(), false, |file| fs::remove_file(file), flush)
                 .unwrap_err()
                 .to_string()
         };
@@ -230,6 +238,16 @@ mod tests {
         // None works, so nobody knows whether it lasts.
         assert!(off(&fails).contains("may no longer be required"));
         assert!(is_on(dir.path()));
+        // The same when the disk removes the file, but says that there was none.
+        let lost_answer = |file: &Path| {
+            fs::remove_file(file)?;
+            Err(ErrorKind::NotFound.into())
+        };
+        first.set(true);
+        let error = switch_with(dir.path(), false, lost_answer, once).unwrap_err();
+        assert!(!error.to_string().contains("no longer") && is_on(dir.path()));
+        let error = switch_with(dir.path(), false, lost_answer, fails).unwrap_err();
+        assert!(error.to_string().contains("no longer") && is_on(dir.path()));
         // What was off stays off, and is an error all the same.
         fs::remove_file(&file).unwrap();
         assert!(!off(&fails).contains("no longer") && !is_on(dir.path()));
