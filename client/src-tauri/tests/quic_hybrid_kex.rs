@@ -78,11 +78,6 @@ async fn relay_client_connects_to_with(
     result.ok().map(|(_, lock)| lock)
 }
 
-async fn relay_client_connects_to(group: &'static dyn SupportedKxGroup) -> Option<KeyLock> {
-    let endpoint = QuicEndpoint::new(0).await.unwrap();
-    relay_client_connects_to_with(&endpoint, group).await
-}
-
 /// Two connects overlapping on one endpoint, one to a hybrid server and one to
 /// a classical-only server, each report their own lock.
 #[tokio::test]

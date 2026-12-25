@@ -146,11 +146,6 @@ pub fn lease_provider(policy: KxPolicy) -> Leased {
     }
 }
 
-/// How many provider sets exist (for tests).
-pub fn pool_size() -> usize {
-    POOL.lock().map(|p| p.len()).unwrap_or(0)
-}
-
 /// aws-lc-rs with every key-exchange group wrapped to report to `recorder`.
 ///
 /// Prefer `lease_provider`: the wrappers are leaked (see there).
@@ -269,9 +264,17 @@ impl ActiveKeyExchange for RecordingExchange {
 mod tests {
     use super::*;
 
+    /// How many classical-only sets exist. No other unit test lends one, so
+    /// tests running at the same time cannot change the count.
+    fn sets_made() -> usize {
+        let pool = POOL.lock().unwrap();
+        pool.iter()
+            .filter(|e| e.policy == KxPolicy::ClassicalOnly)
+            .count()
+    }
+
     #[test]
     fn live_loans_never_share_a_set_and_returned_ones_are_reused() {
-        let before = pool_size();
         let first = lease_provider(KxPolicy::ClassicalOnly);
         let second = lease_provider(KxPolicy::ClassicalOnly);
         assert!(
@@ -283,8 +286,7 @@ mod tests {
         drop((first, second));
 
         // Fifty more endpoints' worth of loans, one at a time: no new sets.
-        let after_two = pool_size();
-        assert!(after_two <= before + 2);
+        assert_eq!(sets_made(), 2);
         for _ in 0..50 {
             let loan = lease_provider(KxPolicy::ClassicalOnly);
             assert_eq!(
@@ -294,11 +296,9 @@ mod tests {
             );
             drop(loan);
         }
-        assert_eq!(pool_size(), after_two, "the pool grew for sequential loans");
-    }
+        assert_eq!(sets_made(), 2, "the pool grew for sequential loans");
 
-    #[test]
-    fn different_policies_do_not_share_a_set() {
+        // Another policy never gets one of them.
         let a = lease_provider(KxPolicy::Preferred);
         let b = lease_provider(KxPolicy::ClassicalOnly);
         assert!(!Arc::ptr_eq(&a.lease, &b.lease));
