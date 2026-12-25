@@ -81,7 +81,7 @@ export default function SendView() {
     <div class="w-full max-w-md space-y-6">
       <Show when={transfer.phase === "selecting"}>
         <div class="text-center space-y-6">
-          <h2 class="text-2xl font-semibold">Send Files</h2>
+          <h2 tabindex="-1" data-screen-title class="text-2xl font-semibold">Send Files</h2>
 
           <div class="flex gap-3">
             <button
@@ -109,7 +109,6 @@ export default function SendView() {
             <FileList
               files={transfer.selectedFiles.map((path) => ({
                 name: path.split("/").pop() || path,
-                size: 0,
               }))}
             />
             <button
