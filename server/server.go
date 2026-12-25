@@ -17,6 +17,9 @@ type Server struct {
 	sessionTTL   time.Duration
 	relayLimiter *RateLimiter
 	testPause    func(where string) // nil outside tests, see pauseForTest
+
+	proxies     trustedProxies
+	noForwarded sync.Once // see forwardedInfo
 }
 
 // NewServer creates a Server with the given capacity, TTL, and relay rate limit.
