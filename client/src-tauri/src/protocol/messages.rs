@@ -17,6 +17,13 @@ pub enum PeerMessage {
     /// Receiver → Sender: I accept the transfer.
     FileAccept,
 
+    /// Receiver → Sender: I accept the transfer. Only for a sender whose offer
+    /// said 3.0.1 or later; `body` is an `AcceptBody`.
+    Accepted {
+        #[serde(with = "serde_bytes")]
+        body: Vec<u8>,
+    },
+
     /// Receiver → Sender: I decline the transfer.
     FileDecline,
 
@@ -42,6 +49,29 @@ pub enum PeerMessage {
     Cancel { reason: String },
 }
 
+/// What a receiver says when it accepts. Peer messages are arrays, and a peer
+/// refuses an array that is longer than it knows. This is a map with names
+/// instead: a field that is missing has its default, and one that is unknown is
+/// ignored, so fields can be added without another message.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AcceptBody {
+    pub protocol_version: String,
+}
+
+impl AcceptBody {
+    pub fn to_message(&self) -> AppResult<PeerMessage> {
+        let body = rmp_serde::to_vec_named(self)
+            .map_err(|e| AppError::Serialization(format!("encode accept: {e}")))?;
+        Ok(PeerMessage::Accepted { body })
+    }
+
+    pub fn from_bytes(body: &[u8]) -> AppResult<Self> {
+        rmp_serde::from_slice(body)
+            .map_err(|e| AppError::Serialization(format!("decode accept: {e}")))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileInfo {
     pub name: String,
@@ -57,13 +87,18 @@ pub struct FileInfo {
 /// well under 4 MiB.
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
+/// The reason in a peer's `Cancel`, cut to a length that fits on the screen.
+pub fn short_reason(reason: &str) -> String {
+    reason.chars().take(200).collect()
+}
+
 /// Read one length-prefixed frame (a sealed PeerMessage) from a QUIC stream.
 pub async fn read_frame(stream: &mut RecvStream) -> AppResult<Vec<u8>> {
     let mut len_buf = [0u8; 4];
     stream
         .read_exact(&mut len_buf)
         .await
-        .map_err(|e| AppError::Network(format!("failed to read message length: {e}")))?;
+        .map_err(|e| lost("read message length", e))?;
 
     let len = u32::from_be_bytes(len_buf) as usize;
     if len > MAX_FRAME_BYTES {
@@ -76,7 +111,7 @@ pub async fn read_frame(stream: &mut RecvStream) -> AppResult<Vec<u8>> {
     stream
         .read_exact(&mut payload)
         .await
-        .map_err(|e| AppError::Network(format!("failed to read message payload: {e}")))?;
+        .map_err(|e| lost("read message payload", e))?;
     Ok(payload)
 }
 
@@ -87,17 +122,44 @@ pub async fn write_frame(stream: &mut SendStream, frame: &[u8]) -> AppResult<()>
     stream
         .write_all(&len.to_be_bytes())
         .await
-        .map_err(|e| AppError::Network(format!("failed to write message length: {e}")))?;
+        .map_err(|e| lost("write message length", e))?;
     stream
         .write_all(frame)
         .await
-        .map_err(|e| AppError::Network(format!("failed to write message payload: {e}")))?;
+        .map_err(|e| lost("write message payload", e))?;
     Ok(())
+}
+
+/// The connection is gone. The log keeps the detail; people get one clear line.
+fn lost(step: &str, e: impl std::fmt::Display) -> AppError {
+    tracing::debug!("failed to {step}: {e}");
+    AppError::ConnectionLost
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_accept_takes_fields_it_does_not_know_and_misses_none() {
+        #[derive(Serialize)]
+        struct Later {
+            something_new: Vec<u32>,
+            protocol_version: String,
+        }
+        let later = Later {
+            something_new: vec![1, 2],
+            protocol_version: "3.0.7".into(),
+        };
+        let read = AcceptBody::from_bytes(&rmp_serde::to_vec_named(&later).unwrap()).unwrap();
+        assert_eq!(read.protocol_version, "3.0.7");
+        // An empty map: every field has its default.
+        assert_eq!(
+            AcceptBody::from_bytes(&[0x80]).unwrap(),
+            AcceptBody::default()
+        );
+        assert!(AcceptBody::from_bytes(b"\xc1").is_err());
+    }
 
     #[test]
     fn test_serialize_deserialize_all_variants() {
@@ -111,6 +173,7 @@ mod tests {
                 }],
             },
             PeerMessage::FileAccept,
+            AcceptBody::default().to_message().unwrap(),
             PeerMessage::FileDecline,
             PeerMessage::FileChunk {
                 file_index: 0,

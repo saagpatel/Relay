@@ -303,7 +303,8 @@ impl Drop for QuicEndpoint {
 }
 
 /// QUIC drops a connection after 30 quiet seconds. A person may take longer to
-/// press Accept, so an open connection sends a small packet now and then.
+/// press Accept, so an open connection sends a small packet now and then. The
+/// limits on a silent transfer are in `network/secure.rs`.
 fn keep_alive() -> Arc<quinn::TransportConfig> {
     let mut transport = quinn::TransportConfig::default();
     transport.keep_alive_interval(Some(std::time::Duration::from_secs(10)));

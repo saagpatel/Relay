@@ -9,8 +9,9 @@ use crate::crypto::spake::KeyExchange;
 use crate::network::lock::KeyLock;
 use crate::network::quic::QuicEndpoint;
 use crate::network::relay::RelayStream;
+use crate::network::secure::within_idle_limit;
 use crate::network::signaling::{RelaySignal, SignalingClient};
-use crate::network::transport::Transport;
+use crate::network::transport::{Route, Transport};
 use crate::protocol::messages::FileInfo;
 use crate::transfer::code::TransferCode;
 use crate::transfer::progress::ProgressEvent;
@@ -110,13 +111,15 @@ pub async fn start_send<R: Runtime>(
         let _cleanup_guard =
             crate::commands::transfer::SessionCleanupGuard::new(store, None, cleanup_id.clone());
         let cancel_wait = cancel_token.clone();
-        let result = tokio::select! {
-            _ = cancel_wait.cancelled() => Err(crate::error::AppError::Cancelled),
-            result = run_send_with_signaling(
-                input_paths, quic, &code_clone,
-                signaling, (cleanup_id.clone(), progress_tx.clone()), cancel_token,
-            ) => result,
-        };
+        let transfer = run_send_with_signaling(
+            input_paths,
+            quic,
+            &code_clone,
+            signaling,
+            (cleanup_id.clone(), progress_tx.clone()),
+            cancel_token,
+        );
+        let result = crate::commands::transfer::until_cancelled(cancel_wait, transfer).await;
 
         match result {
             Ok(()) => {
@@ -162,9 +165,33 @@ pub async fn run_send_with_signaling(
     input_paths: Vec<PathBuf>,
     quic: QuicEndpoint,
     code: &str,
+    signaling: SignalingClient,
+    progress: (String, mpsc::UnboundedSender<ProgressEvent>),
+    cancel: tokio_util::sync::CancellationToken,
+) -> Result<(), crate::error::AppError> {
+    run_send_with_route(
+        input_paths,
+        quic,
+        code,
+        signaling,
+        progress,
+        cancel,
+        Route::Auto,
+    )
+    .await
+}
+
+/// `run_send_with_signaling` with an explicit route; `Route::RelayOnly`
+/// goes to the relay without waiting for a direct connection.
+#[doc(hidden)]
+pub async fn run_send_with_route(
+    input_paths: Vec<PathBuf>,
+    quic: QuicEndpoint,
+    code: &str,
     mut signaling: SignalingClient,
     progress: (String, mpsc::UnboundedSender<ProgressEvent>),
     cancel: tokio_util::sync::CancellationToken,
+    route: Route,
 ) -> Result<(), crate::error::AppError> {
     let (session_id, progress_tx) = progress;
     progress_tx
@@ -177,20 +204,26 @@ pub async fn run_send_with_signaling(
     // 1-2. Already connected and registered by start_send (nameplate allocated).
 
     // 3. Wait for receiver to join
-    let _peer_info = signaling.wait_for_peer().await?;
+    let _peer_info = tokio::select! {
+        peer = signaling.wait_for_peer() => peer?,
+        // Nobody to tell. Leave at once, so that the code is free again.
+        _ = cancel.cancelled() => return Err(crate::error::AppError::Cancelled),
+    };
     info!("send: peer discovered via signaling server");
 
-    // 4. SPAKE2 key exchange
+    // 4. SPAKE2 key exchange. Both programs are there now, so from here on a
+    // silent network ends the attempt.
     let key_exchange = KeyExchange::new(code);
     let outbound = key_exchange.outbound_message().to_vec();
-    let peer_spake2 = signaling.exchange_spake2(&outbound).await?;
+    let peer_spake2 = within_idle_limit(signaling.exchange_spake2(&outbound)).await?;
     let encryption_key = key_exchange.finish(&peer_spake2)?;
     info!("send: SPAKE2 key exchange complete");
 
     // 5. Exchange cert fingerprints (encrypted with SPAKE2 key)
-    let peer_fingerprint = signaling
-        .exchange_cert_fingerprint(&quic.cert_fingerprint(), &encryption_key)
-        .await?;
+    let peer_fingerprint = within_idle_limit(
+        signaling.exchange_cert_fingerprint(&quic.cert_fingerprint(), &encryption_key),
+    )
+    .await?;
     // Only the receiver whose certificate we just confirmed may connect.
     quic.pin_peer(peer_fingerprint)?;
     info!("send: cert fingerprint exchange complete");
@@ -201,7 +234,11 @@ pub async fn run_send_with_signaling(
         SENDER_QUIC_TIMEOUT.as_secs()
     );
 
-    let accept = tokio::time::timeout(SENDER_QUIC_TIMEOUT, quic.accept_peer_with_lock());
+    let direct_wait = match route {
+        Route::Auto => SENDER_QUIC_TIMEOUT,
+        Route::RelayOnly => std::time::Duration::ZERO,
+    };
+    let accept = tokio::time::timeout(direct_wait, quic.accept_peer_with_lock());
     tokio::pin!(accept);
     // Once the signaling connection ends (the receiver disconnects as soon as
     // its direct connection is up) only the QUIC accept can still decide the

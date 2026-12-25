@@ -32,6 +32,9 @@ pub enum AppError {
     #[error("Checksum mismatch for file: {0}")]
     ChecksumMismatch(String),
 
+    #[error("'{name}' was not saved: {why}")]
+    FileNotSaved { name: String, why: String },
+
     #[error("Code already in use")]
     CodeInUse,
 
@@ -44,6 +47,18 @@ pub enum AppError {
          lock\" in Settings."
     )]
     PostQuantumRequired,
+
+    #[error("The other side went silent for {0} seconds, so the transfer stopped.")]
+    IdleTimeout(u64),
+
+    #[error("No answer came from the other side in time, so the transfer stopped.")]
+    NoAnswer,
+
+    #[error("The sender stopped: {0}")]
+    SenderStopped(String),
+
+    #[error("The connection was lost before the transfer finished.")]
+    ConnectionLost,
 
     #[error("Connection timeout")]
     ConnectionTimeout,
@@ -67,8 +82,13 @@ impl AppError {
             Self::Cancelled => "cancelled",
             Self::PeerRejected => "rejected by the other side",
             Self::ChecksumMismatch(_) => "checksum mismatch",
+            Self::FileNotSaved { .. } => "a file was not saved",
             Self::CodeInUse => "code already in use",
             Self::PostQuantumRequired => "post-quantum lock required",
+            Self::IdleTimeout(_) => "the other side went silent",
+            Self::NoAnswer => "no answer from the other side",
+            Self::SenderStopped(_) => "stopped by the sender",
+            Self::ConnectionLost => "connection lost",
             Self::ConnectionTimeout => "timed out",
             Self::InvalidCode(_) => "invalid code",
         }
