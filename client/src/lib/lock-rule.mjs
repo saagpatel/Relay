@@ -1,35 +1,38 @@
+import { createSignal } from "solid-js";
+
 /**
- * Keeps the box of "Require post-quantum lock" at what is saved. Another open copy of Relay
- * may change it at any time, so it is read again after each change and whenever asked.
- * @param {{ get: () => Promise<boolean>, set: (required: boolean) => Promise<void> }} saved
- * @param {(required: boolean) => void} show
+ * What the window knows of the rule "Require post-quantum lock". The backend keeps the
+ * rule. This only asks and repeats the answer, one question or change after the other,
+ * so no answer is older than the one before it.
+ * @param {{ get: () => Promise<boolean>, set: (required: boolean) => Promise<void> }} backend
  */
-export function lockRule(saved, show) {
-  let latest = 0;
-  /** The save before this one. They go one after the other, so the last click wins. */
-  let before = Promise.resolve(true);
+export function createLockRule(backend) {
+  // Told again when the answer is the same: a click has moved the box in the meantime.
+  const [required, setRequired] = createSignal(undefined, { equals: false });
+  const [saving, setSaving] = createSignal(0);
+  const [failed, setFailed] = createSignal(false);
+  let last = Promise.resolve();
+  const next = (step) => (last = last.then(step));
 
-  /** An answer that something newer has overtaken is not shown. */
-  async function refresh() {
-    const mine = ++latest;
-    // What cannot be read counts as required, as it does at the start of a transfer.
-    const required = await saved.get().catch(() => true);
-    if (mine === latest) show(required);
+  async function read() {
+    setRequired(await backend.get().catch(() => undefined));
   }
 
-  /** Returns false when the change could not be saved. */
-  async function change(required) {
-    const mine = ++latest;
-    before = before.then(() =>
-      saved.set(required).then(
-        () => true,
-        () => false
-      )
-    );
-    const done = await before;
-    if (mine === latest) await refresh();
-    return done;
-  }
-
-  return { refresh, change };
+  return {
+    /** What the backend said last, or undefined when it is not known. */
+    required,
+    /** The last change was answered with an error. It may have worked all the same. */
+    failed,
+    /** A change waits for its answer, or got an error. */
+    unconfirmed: () => saving() > 0 || failed(),
+    refresh: () => next(read),
+    change(on) {
+      setSaving((n) => n + 1);
+      return next(async () => {
+        setFailed(await backend.set(on).then(() => false, () => true));
+        await read();
+        setSaving((n) => n - 1);
+      });
+    },
+  };
 }

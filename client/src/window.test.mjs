@@ -392,30 +392,76 @@ test("a transfer that is done before the cancel arrives shows that it is done", 
   assert.notEqual(shown, "Relay");
 });
 
-test("open Settings show what another copy of Relay saved, and whether a change was saved", async () => {
+/** The box of "Require post-quantum lock", with what a person does to it and finds around it. */
+function lockBox(relay) {
+  const box = () => relay.find('input[type="checkbox"]');
+  return {
+    state: () => (box().indeterminate ? "unknown" : box().checked ? "on" : "off") + (box().disabled ? ", locked" : ""),
+    async click() {
+      box().click();
+      await settle();
+    },
+    /** Relay's window comes to the front. */
+    async front() {
+      relay.window.dispatchEvent(new relay.window.Event("focus"));
+      await settle();
+    },
+    warned: () => relay.has('The last change to "Require post-quantum lock" is not confirmed'),
+  };
+}
+
+test("the lock box shows what the backend says, also after another copy changed it", async () => {
   const relay = await openRelay();
   await relay.press("Settings");
-  const box = () => relay.find('input[type="checkbox"]');
-  const click = async () => {
-    box().click();
-    await settle();
-  };
-  assert.deepEqual([box().checked, box().disabled], [false, false]);
-  await click();
-  assert.deepEqual([relay.lock.required, box().checked], [true, true]);
+  const box = lockBox(relay);
+  assert.equal(box.state(), "off");
+  await box.click();
+  assert.deepEqual([relay.lock.required, box.state()], [true, "on"]);
   relay.lock.required = false;
-  relay.window.dispatchEvent(new relay.window.Event("focus"));
-  await settle();
-  assert.equal(box().checked, false, "the box follows");
-  relay.refused.add("set_require_post_quantum");
-  await click();
-  assert.equal(box().checked, false, "the box goes back");
-  assert.ok(relay.has("could not be saved"));
-  // Until it is known what is saved, there is nothing to change.
+  await box.front();
+  assert.equal(box.state(), "off");
   await relay.press("Close");
-  relay.late.set("get_require_post_quantum", new Promise(() => {}));
+  assert.ok(!box.warned());
+});
+
+test("without an answer the lock box is neither on nor off, and Relay asks again", async () => {
+  const relay = await openRelay();
+  relay.refused.add("get_require_post_quantum");
   await relay.press("Settings");
-  assert.equal(box().disabled, true);
+  const box = lockBox(relay);
+  assert.equal(box.state(), "unknown, locked");
+  assert.ok(relay.has("It is not known whether this is on."));
+  relay.refused.clear();
+  await box.front();
+  assert.equal(box.state(), "off");
+  assert.ok(!relay.has("It is not known whether this is on."));
+});
+
+test("a change of the lock that fails is told on every screen until one succeeds", async () => {
+  const relay = await openRelay();
+  await relay.press("Settings");
+  const box = lockBox(relay);
+  let answer;
+  relay.late.set("set_require_post_quantum", new Promise((resolve) => (answer = resolve)));
+  relay.refused.add("set_require_post_quantum");
+  await box.click();
+  await relay.press("Close");
+  assert.ok(box.warned(), "it has no answer yet");
+  answer();
+  await settle();
+  for (const name of ["Send", "Select Files", "Start Sending"]) await relay.press(name);
+  assert.ok(relay.has("Waiting for receiver...") && box.warned());
+  await relay.key(",", { metaKey: true, ctrlKey: true });
+  assert.equal(box.state(), "off", "what holds, not what was clicked");
+  assert.match(relay.find('[role="alert"]').textContent, /answered with an error/);
+  await box.click();
+  assert.equal(box.state(), "off", "the box goes back");
+  relay.refused.clear();
+  await box.click();
+  assert.equal(box.state(), "on");
+  await relay.key("Escape");
+  assert.ok(!box.warned());
+  assert.equal(relay.find('[role="alert"]'), null);
 });
 
 test("the focus stays on the warning's button when another screen comes up", async () => {
