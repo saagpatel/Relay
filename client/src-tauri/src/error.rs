@@ -52,6 +52,29 @@ pub enum AppError {
     InvalidCode(String),
 }
 
+impl AppError {
+    /// What the log says about an error. The full text can hold words of the server, of the other
+    /// side or of a library, and those can name an address. The window shows the full text.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Crypto(_) => "crypto error",
+            Self::Network(_) => "network error",
+            Self::Transfer(_) => "transfer error",
+            Self::Io(_) => "file error",
+            Self::Serialization(_) => "serialization error",
+            Self::WebSocket(_) => "signaling or relay error",
+            Self::SessionExpired => "session expired",
+            Self::Cancelled => "cancelled",
+            Self::PeerRejected => "rejected by the other side",
+            Self::ChecksumMismatch(_) => "checksum mismatch",
+            Self::CodeInUse => "code already in use",
+            Self::PostQuantumRequired => "post-quantum lock required",
+            Self::ConnectionTimeout => "timed out",
+            Self::InvalidCode(_) => "invalid code",
+        }
+    }
+}
+
 impl serde::Serialize for AppError {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where

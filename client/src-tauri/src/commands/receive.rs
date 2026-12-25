@@ -111,7 +111,7 @@ pub async fn start_receive<R: Runtime>(
                 info!("receive pipeline completed successfully");
             }
             Err(e) => {
-                error!("receive pipeline failed: {e}");
+                error!("receive pipeline failed: {}", e.kind());
                 app_handle2
                     .emit(
                         "transfer:progress",
@@ -204,13 +204,13 @@ pub async fn run_receive_with_signaling(
                     })?;
                     Transport::Direct { send, recv }
                 }
-                Ok(Err(e)) => {
+                Ok(Err(_)) => {
                     if policy.requires_post_quantum() {
-                        warn!("receive: QUIC connect failed: {e}; post-quantum lock required, no relay");
+                        warn!("receive: QUIC connect failed; post-quantum lock required, no relay");
                         signaling.disconnect().await.ok();
                         return Err(crate::error::AppError::PostQuantumRequired);
                     }
-                    warn!("receive: QUIC connect failed: {e}, falling back to relay");
+                    warn!("receive: QUIC connect failed, falling back to relay");
                     activate_relay(signaling, &progress_tx, &session_id).await?
                 }
                 Err(_) => {
@@ -226,15 +226,13 @@ pub async fn run_receive_with_signaling(
                 }
             }
         }
-        Err(e) => {
+        Err(_) => {
             if policy.requires_post_quantum() {
-                warn!(
-                    "receive: no usable peer address ({e}); post-quantum lock required, no relay"
-                );
+                warn!("receive: no usable peer address; post-quantum lock required, no relay");
                 signaling.disconnect().await.ok();
                 return Err(crate::error::AppError::PostQuantumRequired);
             }
-            warn!("receive: no usable peer address ({e}), going direct to relay");
+            warn!("receive: no usable peer address, going direct to relay");
             activate_relay(signaling, &progress_tx, &session_id).await?
         }
     };

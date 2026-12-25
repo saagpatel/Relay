@@ -86,9 +86,9 @@ impl RelayStream {
                 Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {
                     continue;
                 }
-                Message::Text(text) => {
+                Message::Text(_) => {
                     // During relay mode, we might get a JSON error from the server
-                    debug!("relay: ignoring text message: {text}");
+                    debug!("relay: ignoring text message");
                     continue;
                 }
             }

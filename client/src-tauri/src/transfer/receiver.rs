@@ -193,7 +193,7 @@ pub async fn run_receive(
                     .ok_or_else(|| AppError::Transfer("file already completed".into()))?;
                 reassembler.verify(&sha256, files[idx].size).await?;
                 verified[idx] = true;
-                info!("receiver: file '{}' verified", files[idx].name);
+                info!("receiver: file {} verified", idx + 1);
 
                 channel
                     .send(&PeerMessage::FileVerified { file_index })
@@ -212,7 +212,7 @@ pub async fn run_receive(
                 break;
             }
             PeerMessage::Cancel { reason } => {
-                warn!("receiver: sender cancelled: {reason}");
+                warn!("receiver: sender cancelled");
                 return Err(AppError::Transfer(format!("sender cancelled: {reason}")));
             }
             _ => {
