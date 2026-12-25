@@ -21,8 +21,9 @@ pub fn run() {
         .manage(session_store)
         .manage(accept_store)
         .setup(|app| {
-            // Without a home folder the post-quantum lock is always required.
-            if let Ok(home) = app.path().home_dir() {
+            // Without a home folder the post-quantum lock is always required. A relative one
+            // would depend on where the app was started.
+            if let Some(home) = app.path().home_dir().ok().filter(|home| home.is_absolute()) {
                 app.manage(lock_rule::RuleFolder(home));
             }
             Ok(())

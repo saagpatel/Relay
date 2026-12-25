@@ -16,23 +16,13 @@ const FILE: &str = ".relay-require-post-quantum";
 /// The folder of the rule, which the app is given once when it starts.
 pub struct RuleFolder(pub PathBuf);
 
-/// Off only when the folder was read to its end and the file is not in it.
+/// Off only when the folder was read to its end and the file is not in it. Any error means that
+/// nobody knows, and then the lock is required. The names are read in one go, because a disk can
+/// go away or come back between two looks.
 fn is_on(folder: &Path) -> bool {
-    !is_absent(&folder.join(FILE))
-}
-
-/// Whether there is certainly nothing at this path, not even a link that leads nowhere. The names
-/// of a folder are read in one go, because a disk can go away or come back between two looks. If
-/// the folder cannot be found, its own name has to be missing in the folder above, and so on.
-/// Any other error means that nobody knows.
-fn is_absent(path: &Path) -> bool {
-    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
-        return false;
-    };
     match fs::read_dir(folder) {
-        Ok(mut names) => names.all(|entry| entry.is_ok_and(|e| e.file_name() != name)),
-        Err(error) if error.kind() == ErrorKind::NotFound => is_absent(folder),
-        Err(_) => false,
+        Ok(mut names) => !names.all(|entry| entry.is_ok_and(|e| e.file_name() != FILE)),
+        Err(_) => true,
     }
 }
 
@@ -52,21 +42,27 @@ fn make(file: &Path) -> io::Result<()> {
 }
 
 fn switch(folder: &Path, on: bool) -> io::Result<()> {
-    let file = folder.join(FILE);
-    let was_on = is_on(folder);
     // A name lasts once its folder is on the disk.
-    let flush = || match cfg!(unix) {
+    switch_and(folder, on, || match cfg!(unix) {
         true => File::open(folder)?.sync_all(),
         false => Ok(()),
-    };
-    let change = || {
+    })
+}
+
+fn switch_and(folder: &Path, on: bool, flush: impl Fn() -> io::Result<()>) -> io::Result<()> {
+    let file = folder.join(FILE);
+    let mut removed = false;
+    let mut change = || {
         if on {
             make(&file)?;
         } else {
             match fs::remove_file(&file) {
                 // It was off already, maybe since a try whose flush failed. So flush it now.
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
-                removed => removed?,
+                done => {
+                    done?;
+                    removed = true;
+                }
             }
         }
         flush()?;
@@ -75,23 +71,26 @@ fn switch(folder: &Path, on: bool) -> io::Result<()> {
             false => Err(io::Error::other("the rule could not be changed")),
         }
     };
-    let changed = change();
-    if changed.is_err() && was_on && !on {
-        // The lock stays required until switching it off has worked to the end.
-        let _ = make(&file).and_then(|()| flush());
-    }
-    // The person has to know where to look.
-    changed.map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", file.display())))
+    let Err(error) = change() else { return Ok(()) };
+    // The lock stays required until switching it off has worked to the end. The person has to
+    // know where to look, and whether the rule still holds.
+    let lost = match removed && make(&file).and_then(|()| flush()).is_err() {
+        true => ". The lock may no longer be required",
+        false => "",
+    };
+    let told = format!("{}: {error}{lost}", file.display());
+    Err(io::Error::new(error.kind(), told))
 }
 
-/// The rule for a transfer that starts now.
-#[tauri::command]
+/// The rule for a transfer that starts now. Looking it up must not stop the window either.
+#[tauri::command(async)]
 pub fn get_require_post_quantum<R: Runtime>(app: AppHandle<R>) -> bool {
     app.try_state::<RuleFolder>()
         .is_none_or(|folder| is_on(&folder.0))
 }
 
-/// A slow disk must not stop the window, so this runs beside it.
+/// A slow disk must not stop the window, so this runs beside it. Two calls at once can end in
+/// either order, so a window has to wait for the answer to one before it makes the next.
 #[tauri::command]
 pub async fn set_require_post_quantum<R: Runtime>(
     app: AppHandle<R>,
@@ -119,8 +118,9 @@ mod tests {
             switch(dir.path(), on).unwrap();
             assert_eq!(is_on(dir.path()), on);
         }
+        // A home folder is always there. If not, nobody knows the rule.
         let missing = dir.path().join("not there");
-        assert!(!is_on(&missing) && switch(&missing, true).is_err());
+        assert!(is_on(&missing) && switch(&missing, true).is_err());
     }
 
     #[test]
@@ -172,6 +172,36 @@ mod tests {
         // The same when it was off before.
         switch(dir.path(), false).unwrap();
         assert!(!is_on(dir.path()));
+    }
+
+    #[test]
+    fn switching_off_that_fails_puts_the_rule_back_or_says_that_it_is_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FILE);
+        let fails = || Err(io::Error::other("no flush"));
+        switch(dir.path(), true).unwrap();
+        let off = |flush: &dyn Fn() -> io::Result<()>| {
+            switch_and(dir.path(), false, flush)
+                .unwrap_err()
+                .to_string()
+        };
+        // Only the first flush fails: the rule is back for good.
+        let first = std::cell::Cell::new(true);
+        let once = || {
+            if first.replace(false) {
+                fails()
+            } else {
+                Ok(())
+            }
+        };
+        assert!(!off(&once).contains("no longer"));
+        assert!(is_on(dir.path()));
+        // None works, so nobody knows whether it lasts.
+        assert!(off(&fails).contains("may no longer be required"));
+        assert!(is_on(dir.path()));
+        // What was off stays off, and is an error all the same.
+        fs::remove_file(&file).unwrap();
+        assert!(!off(&fails).contains("no longer") && !is_on(dir.path()));
     }
 
     const FOLDER: &str = "RELAY_TEST_LOCK_RULE_FOLDER";
