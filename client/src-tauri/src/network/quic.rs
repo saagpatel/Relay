@@ -59,6 +59,23 @@ impl QuicEndpoint {
 
     /// Like `new`, with an explicit key-exchange policy.
     pub async fn with_policy(port: u16, policy: KxPolicy) -> AppResult<Self> {
+        let addr = SocketAddr::from(([0, 0, 0, 0], port));
+        Self::open(policy, |config| Endpoint::server(config, addr))
+    }
+
+    /// An endpoint on a pretend network.
+    #[cfg(test)]
+    pub(crate) fn on_pretend_socket(socket: Arc<dyn quinn::AsyncUdpSocket>) -> AppResult<Self> {
+        Self::open(KxPolicy::Preferred, |config| {
+            let runtime = Arc::new(quinn::TokioRuntime);
+            Endpoint::new_with_abstract_socket(Default::default(), Some(config), socket, runtime)
+        })
+    }
+
+    fn open(
+        policy: KxPolicy,
+        bind: impl FnOnce(ServerConfig) -> std::io::Result<Endpoint>,
+    ) -> AppResult<Self> {
         let subject_alt_names = vec!["relay.local".to_string()];
         let cert_params = rcgen::CertificateParams::new(subject_alt_names)
             .map_err(|e| AppError::Crypto(format!("cert params: {e}")))?;
@@ -89,10 +106,7 @@ impl QuicEndpoint {
                 .map_err(|e| AppError::Crypto(format!("QUIC server config: {e}")))?,
         );
 
-        let addr: SocketAddr = format!("0.0.0.0:{port}")
-            .parse()
-            .map_err(|e| AppError::Network(format!("bad bind address: {e}")))?;
-        let endpoint = Endpoint::server(server_config, addr)
+        let endpoint = bind(server_config)
             .map_err(|e| AppError::Network(format!("failed to bind QUIC endpoint: {e}")))?;
 
         let port = endpoint
@@ -134,6 +148,25 @@ impl QuicEndpoint {
     pub async fn accept_peer_with_lock(&self) -> AppResult<(Connection, KeyLock)> {
         let (conn, group) = self.accept_peer_with_group().await?;
         Ok((conn, KeyLock::from_group(group)))
+    }
+
+    /// Like `accept_peer_with_lock`, for a peer in another home. This home's
+    /// router lets the peer's packets in only once something was sent to it. So
+    /// this side connects to the peer as well. The peer never accepts that
+    /// connection: only its packets matter, and that they open the router.
+    pub async fn accept_peer_behind_router(
+        &self,
+        peer: SocketAddr,
+        peer_fingerprint: [u8; 32],
+    ) -> AppResult<(Connection, KeyLock)> {
+        let open_router = async {
+            self.connect(peer, peer_fingerprint).await.ok();
+            std::future::pending().await
+        };
+        tokio::select! {
+            accepted = self.accept_peer_with_lock() => accepted,
+            never = open_router => never,
+        }
     }
 
     /// Like `accept_peer`, and names the key-exchange group that secured the
