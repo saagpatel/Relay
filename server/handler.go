@@ -223,32 +223,41 @@ func buildPeerInfo(p *Peer) *PeerInfo {
 	}
 }
 
+// pauseForTest lets a test stop inside the locked sections that decide about
+// the relay. It does nothing in the running server.
+func (s *Server) pauseForTest(where string) {
+	if s.testPause != nil {
+		s.testPause(where)
+	}
+}
+
 func (s *Server) forwardLoop(sess *Session, peer *Peer, code string) {
 	defer func() {
 		// Signal that this peer's forwardLoop has exited.
 		peer.signalDone()
 
+		// Look and leave in one locked section. A relay request takes the same
+		// lock, so it either sees this peer gone, or is seen here.
 		sess.mu.Lock()
-		relayActive := sess.RelayActive
+		if sess.RelayActive {
+			// The relay takes ownership of the connections and the session.
+			sess.mu.Unlock()
+			return
+		}
 		other := sess.OtherPeer(peer)
 		// Did the peer that stays behind ask for the relay? Released clients
 		// wait for it and ignore peer_disconnected, so they need an error.
 		otherWantsRelay := other != nil &&
 			((other.Role == "sender" && sess.SenderWantsRelay) ||
 				(other.Role == "receiver" && sess.ReceiverWantsRelay))
-		sess.mu.Unlock()
-
-		// Don't close connections or clear peers if relay will take ownership.
-		if relayActive {
-			return
-		}
-
-		// Normal exit: clean up.
-		sess.mu.Lock()
+		s.pauseForTest("leave")
+		// The request goes with the peer that made it.
 		if peer.Role == "sender" {
 			sess.Sender = nil
+			sess.SenderWantsRelay = false
 		} else {
 			sess.Receiver = nil
+			sess.ReceiverWantsRelay = false
 		}
 		empty := sess.Sender == nil && sess.Receiver == nil
 		sess.mu.Unlock()
@@ -310,14 +319,21 @@ func (s *Server) forwardLoop(sess *Session, peer *Peer, code string) {
 			if msg.ProtocolVersion == "" {
 				msg.ProtocolVersion = signalingProtocolVersion
 			}
+			// Decide in one locked section, so that a peer who is leaving
+			// cannot be counted as one who wants the relay.
 			sess.mu.Lock()
 			if peer.Role == "sender" {
 				sess.SenderWantsRelay = true
 			} else {
 				sess.ReceiverWantsRelay = true
 			}
-			bothWant := sess.SenderWantsRelay && sess.ReceiverWantsRelay
 			other := sess.OtherPeer(peer)
+			bothWant := other != nil && sess.SenderWantsRelay && sess.ReceiverWantsRelay
+			s.pauseForTest("request")
+			if bothWant {
+				sess.RelayActive = true
+			}
+			sender, receiver := sess.Sender, sess.Receiver
 			sess.mu.Unlock()
 
 			if other == nil {
@@ -328,12 +344,6 @@ func (s *Server) forwardLoop(sess *Session, peer *Peer, code string) {
 			}
 
 			if bothWant {
-				sess.mu.Lock()
-				sess.RelayActive = true
-				sender := sess.Sender
-				receiver := sess.Receiver
-				sess.mu.Unlock()
-
 				log.Printf("relay: both peers requested relay for session %s", code)
 
 				if sender != nil {
