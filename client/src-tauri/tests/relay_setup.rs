@@ -10,6 +10,7 @@ use relay_lib::network::signaling::SignalingClient;
 use relay_lib::transfer::code::TransferCode;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::MaybeTlsStream;
 
 /// A stand-in that reads the relay request, then sends `reply` every 50 ms
 /// without ever saying the relay is active.
@@ -59,4 +60,14 @@ async fn a_peer_that_leaves_ends_the_relay_wait_at_once() {
     let mut client = stand_in(r#"{"type":"peer_disconnected"}"#).await;
     let result = within_3_seconds(client.request_relay_within(Duration::from_secs(30))).await;
     assert!(matches!(result, Err(AppError::WebSocket(_))), "{result:?}");
+}
+
+/// Small messages leave at once instead of waiting for an acknowledgement.
+#[tokio::test]
+async fn the_connection_does_not_hold_small_messages_back() {
+    let ws = stand_in(r#"{"type":"relay_request"}"#).await.into_ws();
+    let MaybeTlsStream::Plain(tcp) = ws.get_ref() else {
+        panic!("a plain connection was expected");
+    };
+    assert!(tcp.nodelay().unwrap());
 }
