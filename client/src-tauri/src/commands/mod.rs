@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod homes_flow;
 pub mod lock_rule;
 pub mod receive;
 pub mod send;

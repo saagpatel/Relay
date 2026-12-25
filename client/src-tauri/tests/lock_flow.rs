@@ -194,6 +194,7 @@ async fn run_flow(
     unreachable_sender: bool,
 ) -> Outcome {
     let started = std::time::Instant::now();
+    let receiver_quic = QuicEndpoint::with_policy(0, receiver_policy).await.unwrap();
     let server = TestServer::start();
     let work = tempfile::tempdir().unwrap();
     let photo = work.path().join("photo.jpg");
@@ -256,7 +257,7 @@ async fn run_flow(
                 recv_tx,
                 accept_rx,
                 CancellationToken::new(),
-                receiver_policy,
+                receiver_quic,
             ),
         )
         .await

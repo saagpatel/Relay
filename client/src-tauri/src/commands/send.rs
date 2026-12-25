@@ -6,6 +6,7 @@ use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
 use crate::crypto::spake::KeyExchange;
+use crate::network::homes::{in_another_home, OwnEnd};
 use crate::network::lock::KeyLock;
 use crate::network::quic::QuicEndpoint;
 use crate::network::relay::RelayStream;
@@ -160,7 +161,7 @@ enum RaceOutcome {
 #[doc(hidden)]
 pub async fn run_send_with_signaling(
     input_paths: Vec<PathBuf>,
-    quic: QuicEndpoint,
+    own_end: impl Into<OwnEnd>,
     code: &str,
     mut signaling: SignalingClient,
     progress: (String, mpsc::UnboundedSender<ProgressEvent>),
@@ -183,13 +184,18 @@ pub async fn run_send_with_signaling(
     // 4. SPAKE2 key exchange
     let key_exchange = KeyExchange::new(code);
     let outbound = key_exchange.outbound_message().to_vec();
-    let peer_spake2 = signaling.exchange_spake2(&outbound).await?;
+    let (peer_spake2, endpoint) = tokio::join!(
+        signaling.exchange_spake2(&outbound),
+        own_end.into().into_endpoint()
+    );
+    let (peer_spake2, (quic, our_address)) = (peer_spake2?, endpoint?);
     let encryption_key = key_exchange.finish(&peer_spake2)?;
     info!("send: SPAKE2 key exchange complete");
 
-    // 5. Exchange cert fingerprints (encrypted with SPAKE2 key)
-    let peer_fingerprint = signaling
-        .exchange_cert_fingerprint(&quic.cert_fingerprint(), &encryption_key)
+    // 5. Exchange cert fingerprints (encrypted with SPAKE2 key), and the outside
+    // addresses if this side has one to tell
+    let (peer_fingerprint, their_address) = signaling
+        .confirm(&quic.cert_fingerprint(), &encryption_key, our_address)
         .await?;
     // Only the receiver whose certificate we just confirmed may connect.
     quic.pin_peer(peer_fingerprint)?;
@@ -201,7 +207,15 @@ pub async fn run_send_with_signaling(
         SENDER_QUIC_TIMEOUT.as_secs()
     );
 
-    let accept = tokio::time::timeout(SENDER_QUIC_TIMEOUT, quic.accept_peer_with_lock());
+    let accept = tokio::time::timeout(SENDER_QUIC_TIMEOUT, async {
+        match in_another_home(their_address, our_address) {
+            Some(peer) => {
+                info!("send: the receiver is in another home");
+                quic.accept_peer_behind_router(peer, peer_fingerprint).await
+            }
+            None => quic.accept_peer_with_lock().await,
+        }
+    });
     tokio::pin!(accept);
     // Once the signaling connection ends (the receiver disconnects as soon as
     // its direct connection is up) only the QUIC accept can still decide the

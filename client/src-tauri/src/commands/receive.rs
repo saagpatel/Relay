@@ -7,7 +7,8 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info, warn};
 
 use crate::crypto::spake::KeyExchange;
-use crate::network::lock::{KeyLock, KxPolicy};
+use crate::network::homes::{in_another_home, OwnEnd};
+use crate::network::lock::KeyLock;
 use crate::network::quic::QuicEndpoint;
 use crate::network::relay::RelayStream;
 use crate::network::signaling::{PeerInfo, SignalingClient};
@@ -36,6 +37,9 @@ pub async fn start_receive(
     // Read once: this transfer keeps the rule it starts with.
     let require_post_quantum = get_require_post_quantum(app.clone());
     let _parsed_code = TransferCode::parse(&code).map_err(|e| e.to_string())?;
+    let quic = QuicEndpoint::new_with(0, require_post_quantum)
+        .await
+        .map_err(|e| e.to_string())?;
     let save_path = PathBuf::from(&save_dir);
 
     if !save_path.is_dir() {
@@ -82,7 +86,6 @@ pub async fn start_receive(
         }
     });
 
-    let policy = KxPolicy::require_post_quantum(require_post_quantum);
     let code_clone = code.clone();
     let receive_session_id = session_id.clone();
     let cleanup_id = session_id.clone();
@@ -102,7 +105,7 @@ pub async fn start_receive(
             _ = cancel_wait.cancelled() => Err(crate::error::AppError::Cancelled),
             result = run_receive_with_signaling(
                 receive_session_id, save_path, &code_clone, &server_url,
-                progress_tx.clone(), accept_rx, cancel_token, policy,
+                progress_tx.clone(), accept_rx, cancel_token, quic,
             ) => result,
         };
 
@@ -143,7 +146,7 @@ pub async fn run_receive_with_signaling(
     progress_tx: mpsc::UnboundedSender<ProgressEvent>,
     accept_rx: oneshot::Receiver<bool>,
     cancel: tokio_util::sync::CancellationToken,
-    policy: KxPolicy,
+    own_end: impl Into<OwnEnd>,
 ) -> Result<(), crate::error::AppError> {
     progress_tx
         .send(ProgressEvent::StateChanged {
@@ -165,21 +168,30 @@ pub async fn run_receive_with_signaling(
     // 4. SPAKE2 key exchange
     let key_exchange = KeyExchange::new(code);
     let outbound = key_exchange.outbound_message().to_vec();
-    let peer_spake2 = signaling.exchange_spake2(&outbound).await?;
+    let (peer_spake2, endpoint) = tokio::join!(
+        signaling.exchange_spake2(&outbound),
+        own_end.into().into_endpoint()
+    );
+    let (peer_spake2, (quic, our_address)) = (peer_spake2?, endpoint?);
     let encryption_key = key_exchange.finish(&peer_spake2)?;
     info!("receive: SPAKE2 key exchange complete");
 
-    // 5. Exchange cert fingerprints
-    let quic = QuicEndpoint::with_policy(0, policy).await?;
-    // The sender's certificate fingerprint, authenticated by key confirmation;
+    // 5. Exchange cert fingerprints, and the outside addresses if this side has
+    // one to tell. The sender's certificate fingerprint, authenticated by key confirmation;
     // the QUIC connection below accepts only that certificate.
-    let peer_fingerprint = signaling
-        .exchange_cert_fingerprint(&quic.cert_fingerprint(), &encryption_key)
+    let (peer_fingerprint, their_address) = signaling
+        .confirm(&quic.cert_fingerprint(), &encryption_key, our_address)
         .await?;
     info!("receive: cert fingerprint exchange complete");
 
     // 6. Try QUIC connection to sender, fall back to relay on timeout/failure.
-    let peer_addr = resolve_peer_addr(&peer_info);
+    let peer_addr = match in_another_home(their_address, our_address) {
+        Some(address) => {
+            info!("receive: the sender is in another home");
+            Ok(address)
+        }
+        None => resolve_peer_addr(&peer_info),
+    };
 
     let mut transport = match peer_addr {
         Ok(addr) => {
@@ -205,7 +217,7 @@ pub async fn run_receive_with_signaling(
                     Transport::Direct { send, recv }
                 }
                 Ok(Err(e)) => {
-                    if policy.requires_post_quantum() {
+                    if quic.requires_post_quantum() {
                         warn!("receive: QUIC connect failed: {e}; post-quantum lock required, no relay");
                         signaling.disconnect().await.ok();
                         return Err(crate::error::AppError::PostQuantumRequired);
@@ -214,7 +226,7 @@ pub async fn run_receive_with_signaling(
                     activate_relay(signaling, &progress_tx, &session_id).await?
                 }
                 Err(_) => {
-                    if policy.requires_post_quantum() {
+                    if quic.requires_post_quantum() {
                         warn!(
                             "receive: QUIC connect timed out; post-quantum lock required, no relay"
                         );
@@ -227,7 +239,7 @@ pub async fn run_receive_with_signaling(
             }
         }
         Err(e) => {
-            if policy.requires_post_quantum() {
+            if quic.requires_post_quantum() {
                 warn!(
                     "receive: no usable peer address ({e}); post-quantum lock required, no relay"
                 );

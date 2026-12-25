@@ -63,6 +63,14 @@ impl QuicEndpoint {
         Self::open(policy, |config| Endpoint::server(config, addr))
     }
 
+    /// An endpoint on a socket that was in use before.
+    pub fn on_socket(socket: std::net::UdpSocket, policy: KxPolicy) -> AppResult<Self> {
+        Self::open(policy, |config| {
+            let runtime = Arc::new(quinn::TokioRuntime);
+            Endpoint::new(Default::default(), Some(config), socket, runtime)
+        })
+    }
+
     /// An endpoint on a pretend network.
     #[cfg(test)]
     pub(crate) fn on_pretend_socket(socket: Arc<dyn quinn::AsyncUdpSocket>) -> AppResult<Self> {
