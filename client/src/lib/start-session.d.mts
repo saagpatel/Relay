@@ -20,6 +20,7 @@ export declare function startSession<T extends string | { session_id: string }>(
   guard: StartGuard,
   start: () => Promise<T>,
   on: {
+    ready: () => Promise<void>;
     apply: (session: NewSession, answer: T) => void;
     cancel: (sessionId: string) => Promise<unknown>;
     fail: (error: unknown) => void;
