@@ -370,6 +370,7 @@ test("the warning goes when the backend says that the transfer has ended", async
   answer();
   await triedThrice();
   assert.ok(relay.find('[role="alert"]'));
+  assert.equal(relay.calls.filter(([command]) => command === "cancel_transfer").length, 3);
   await relay.emit("error", { message: "it broke" });
   assert.equal(relay.find('[role="alert"]'), null);
 });
