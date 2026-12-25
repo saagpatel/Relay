@@ -28,11 +28,16 @@ async function stop(sessionId: string, decline = false) {
   return ended;
 }
 
+/** Unless another transfer is on screen by now, or this one was done before it could be stopped. */
+function goHome(sessionId: string) {
+  if (transfer.sessionId === sessionId && transfer.phase !== "completed") resetTransfer();
+}
+
 /** Go home, and end the session first. The screen stays while it may still be running. */
 export async function leaveTransfer(how: "cancel" | "decline" = "cancel") {
   const sessionId = transfer.sessionId;
   const ended = !sessionId || (await stop(sessionId, how === "decline"));
-  if (ended && transfer.sessionId === sessionId) resetTransfer();
+  if (ended) goHome(sessionId);
 }
 
 /**
@@ -48,7 +53,6 @@ export async function cancelAbandoned(sessionId: string) {
 /** Once more for each that could not be stopped. */
 export async function stopAgain() {
   for (const sessionId of unstopped()) {
-    const ended = await stop(sessionId);
-    if (ended && transfer.sessionId === sessionId) resetTransfer();
+    if (await stop(sessionId)) goHome(sessionId);
   }
 }
