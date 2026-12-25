@@ -20,7 +20,7 @@ check:
 	cargo clippy --manifest-path client/src-tauri/Cargo.toml --locked --all-targets -- -D warnings
 	cargo test --manifest-path client/src-tauri/Cargo.toml --locked -- --test-threads=1
 	cd client && pnpm install --frozen-lockfile
-	node --conditions=browser --test client/src/lib/phase-transition.test.mjs client/src/lib/start-guard.test.mjs client/src/lib/fixed-colors.test.mjs client/src/lib/contrast.test.mjs client/src/lib/connection-line.test.mjs client/src/lib/lock-rule.test.mjs client/src/lib/start-session.test.mjs client/src/lib/escape-action.test.mjs client/src/lib/end-session.test.mjs
+	node --conditions=browser --test client/src/lib/*.test.mjs
 	cd client && pnpm typecheck
 	cd client && pnpm build
 
