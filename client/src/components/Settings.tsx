@@ -1,5 +1,6 @@
 import { Show, createEffect, onCleanup, onMount } from "solid-js";
-import { lockRule, settings, updateSetting } from "../stores/settings";
+import { lockRule } from "../stores/lock-rule";
+import { settings, updateSetting } from "../stores/settings";
 
 interface Props {
   onClose: () => void;

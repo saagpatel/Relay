@@ -1,6 +1,6 @@
 import { createSignal, onMount, onCleanup, Switch, Match, Show } from "solid-js";
 import { transfer, setTransfer, resetTransfer, addSpeedDataPoint } from "./stores/transfer";
-import { lockRule, settings, applyTheme } from "./stores/settings";
+import { settings, applyTheme } from "./stores/settings";
 import { onTransferProgress, cancelTransfer, type ProgressEvent } from "./lib/tauri-bridge";
 import { open } from "@tauri-apps/plugin-dialog";
 import { phaseForState } from "./lib/phase-transition.mjs";
@@ -10,6 +10,7 @@ import TransferProgress from "./components/TransferProgress";
 import CompletionView from "./components/CompletionView";
 import ConnectionStatus from "./components/ConnectionStatus";
 import Settings from "./components/Settings";
+import { lockRule } from "./stores/lock-rule";
 import "./styles/app.css";
 
 export default function App() {
@@ -232,6 +233,12 @@ export default function App() {
 
   return (
     <div class="flex flex-col h-screen bg-[#0a0a0a] text-[#f5f5f5]">
+      <Show when={lockRule.unconfirmed() && !showSettings()}>
+        <p role="alert" class="px-6 py-3 text-sm text-center">
+          The last change to "Require post-quantum lock" is not confirmed. Check
+          it in Settings before you start a transfer.
+        </p>
+      </Show>
       <main class="flex-1 flex items-center justify-center p-6 overflow-auto">
         <Switch>
           <Match when={showSettings()}>
@@ -267,12 +274,6 @@ export default function App() {
           </Match>
         </Switch>
       </main>
-      <Show when={lockRule.unconfirmed() && !showSettings()}>
-        <p role="alert" class="px-6 py-3 text-sm text-center">
-          The last change to "Require post-quantum lock" is not confirmed. Check
-          it in Settings before you start a transfer.
-        </p>
-      </Show>
       <ConnectionStatus />
 
       {/* Drag-and-drop overlay */}
