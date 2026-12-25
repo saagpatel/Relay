@@ -21,28 +21,30 @@ export function createLockRule(backend) {
   /** The changes without an answer, and the end of the last one. */
   let waiting = 0;
   let last = Promise.resolve();
-  /** The newest question or change, and the newest question that was answered. */
+  /** The newest question. A change makes the questions before it old, too. */
   let asked = 0;
-  let answered = 0;
 
-  /** From now on older answers do not count, and what is known does not stand for long. */
-  function begin() {
-    const mine = ++asked;
-    setTimeout(() => {
-      if (answered >= mine) return;
+  /** Runs while the backend owes an answer. A new change, and each step of it, starts it anew. */
+  let limit;
+  function owed() {
+    clearTimeout(limit);
+    limit = setTimeout(() => {
+      limit = undefined;
       setRequired(undefined);
       if (waiting === 0) setSaving(false);
     }, PATIENCE_MS);
-    return mine;
   }
 
   async function read() {
     // The last change asks when it is done.
     if (waiting > 0) return;
-    const mine = begin();
+    const mine = ++asked;
+    // Not anew: asking often must not make an old answer stand for longer.
+    if (limit === undefined) owed();
     const answer = await backend.get().catch(() => undefined);
     if (mine !== asked) return;
-    answered = mine;
+    clearTimeout(limit);
+    limit = undefined;
     setRequired(answer);
     setSaving(false);
   }
@@ -58,14 +60,19 @@ export function createLockRule(backend) {
     unconfirmed: () => saving() || error() !== undefined,
     refresh: read,
     change(on) {
-      begin();
+      asked += 1;
+      if (waiting === 0) owed();
       waiting += 1;
       setSaving(true);
       last = last.then(async () => {
         // Gone in between, so that the same error is announced again.
         setError(undefined);
-        setError(await backend.set(on).then(() => undefined, String));
+        const reason = await backend.set(on).then(() => undefined, String);
         waiting -= 1;
+        owed();
+        setError(reason);
+        // Nobody knows what holds now, and the click has moved the box already.
+        if (reason !== undefined && waiting === 0) setRequired(undefined);
       });
       return last.then(read);
     },
