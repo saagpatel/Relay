@@ -11,7 +11,9 @@ export default function ConnectionStatus() {
   const isActive = () =>
     transfer.phase === "transferring" ||
     transfer.phase === "connecting" ||
-    transfer.phase === "waiting";
+    transfer.phase === "waiting" ||
+    // The receiver sees the lock before pressing Accept.
+    transfer.phase === "offer";
 
   const tone = () => connectionTone(transfer.connectionType, transfer.connectionLock);
 

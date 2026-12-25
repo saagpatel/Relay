@@ -4,6 +4,7 @@ import { settings, applyTheme } from "./stores/settings";
 import { onTransferProgress, cancelTransfer, type ProgressEvent } from "./lib/tauri-bridge";
 import { open } from "@tauri-apps/plugin-dialog";
 import { phaseForState } from "./lib/phase-transition.mjs";
+import { lockForEvent } from "./lib/connection-line.mjs";
 import SendView from "./components/SendView";
 import ReceiveView from "./components/ReceiveView";
 import TransferProgress from "./components/TransferProgress";
@@ -222,9 +223,7 @@ export default function App() {
         );
         setTransfer(
           "connectionLock",
-          event.connection_type !== "relay" && event.lock === "post_quantum"
-            ? "post_quantum"
-            : "classical"
+          lockForEvent(event.connection_type, event.lock)
         );
         break;
     }
@@ -232,7 +231,10 @@ export default function App() {
 
   return (
     <div class="flex flex-col h-screen bg-app text-fg">
-      <main class="flex-1 flex items-center justify-center p-6 overflow-auto">
+      <main class="flex-1 flex p-6 overflow-auto">
+        {/* m-auto centers short screens and lets tall ones scroll from the top;
+            items-center on the scrolling box would push the top out of reach. */}
+        <div class="m-auto flex w-full justify-center">
         <Switch>
           <Match when={showSettings()}>
             <Settings onClose={() => setShowSettings(false)} />
@@ -266,6 +268,7 @@ export default function App() {
             <ErrorScreen />
           </Match>
         </Switch>
+        </div>
       </main>
       <ConnectionStatus />
 

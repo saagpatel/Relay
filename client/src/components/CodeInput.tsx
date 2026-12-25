@@ -74,6 +74,7 @@ export default function CodeInput(props: Props) {
             onFocus={() => setSuggestions1(getSuggestions(word1()))}
             onBlur={() => setTimeout(() => setSuggestions1([]), 200)}
             class="w-36 h-14 px-3 text-lg font-mono bg-raised border border-line rounded-lg focus:border-focus focus:outline-none transition-colors"
+            aria-label="First word of the transfer code"
             placeholder="word"
             disabled={props.disabled}
           />
@@ -82,7 +83,7 @@ export default function CodeInput(props: Props) {
               <For each={suggestions1()}>
                 {(word) => (
                   <button
-                    class="w-full px-3 py-2 text-left text-sm font-mono hover:bg-raised-hover transition-colors"
+                    class="suggestion w-full px-3 py-2 text-left text-sm font-mono hover:bg-raised-hover transition-colors"
                     onMouseDown={() => {
                       setWord1(word);
                       setSuggestions1([]);
@@ -112,6 +113,7 @@ export default function CodeInput(props: Props) {
               if (e.key === "Enter" && isValid()) handleSubmit();
             }}
             class="w-36 h-14 px-3 text-lg font-mono bg-raised border border-line rounded-lg focus:border-focus focus:outline-none transition-colors"
+            aria-label="Second word of the transfer code"
             placeholder="word"
             disabled={props.disabled}
           />
@@ -120,7 +122,7 @@ export default function CodeInput(props: Props) {
               <For each={suggestions2()}>
                 {(word) => (
                   <button
-                    class="w-full px-3 py-2 text-left text-sm font-mono hover:bg-raised-hover transition-colors"
+                    class="suggestion w-full px-3 py-2 text-left text-sm font-mono hover:bg-raised-hover transition-colors"
                     onMouseDown={() => {
                       setWord2(word);
                       setSuggestions2([]);

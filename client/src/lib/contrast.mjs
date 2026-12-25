@@ -41,7 +41,7 @@ const SURFACES = ["bg-primary", "bg-secondary", "bg-tertiary", "bg-hover", "bg-b
 export const REQUIRED = [
   ...SURFACES.map((bg) => ["text-primary", bg, 4.5]),
   ...SURFACES.map((bg) => ["text-secondary", bg, 4.5]),
-  ...["bg-primary", "bg-secondary", "bg-tertiary"].flatMap((bg) => [
+  ...SURFACES.flatMap((bg) => [
     ["success", bg, 4.5],
     ["warning", bg, 4.5],
     ["error", bg, 4.5],

@@ -31,3 +31,14 @@ test("a low-contrast text color is caught", () => {
   const faint = { ...themes.dark, "text-secondary": "#555555" };
   assert.ok(checkTheme(faint).some((row) => !row.ok));
 });
+
+test("status colors are checked on every surface, including the hover and bar ones", () => {
+  // Light error text was #b91c1c: 4.36 to 1 on the hover surface.
+  const old = { ...themes.light, error: "#b91c1c" };
+  const failing = checkTheme(old).filter((row) => !row.ok);
+  assert.ok(
+    failing.some((row) => row.fg === "error" && row.bg === "bg-hover"),
+    "the hover surface was not checked"
+  );
+  assert.ok(checkTheme(themes.light).some((row) => row.fg === "success" && row.bg === "bg-bar"));
+});

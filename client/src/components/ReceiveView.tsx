@@ -50,6 +50,7 @@ export default function ReceiveView() {
               value={saveDir()}
               onInput={(e) => setSaveDir(e.currentTarget.value)}
               class="w-full px-3 py-2 text-sm bg-raised border border-line rounded-lg focus:border-focus focus:outline-none"
+              aria-label="Folder to save received files in"
               placeholder="Save to (default: /tmp/relay-received)"
             />
           </div>

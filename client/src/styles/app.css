@@ -47,7 +47,7 @@
   --accent-line: #2563eb;
   --success: #166534;
   --warning: #854d0e;
-  --error: #b91c1c;
+  --error: #a31919;
 }
 
 /* Text on the drag-and-drop scrim, which is dark in both themes. */
@@ -142,6 +142,11 @@ body,
 :focus-visible {
   outline: 2px solid var(--accent-line);
   outline-offset: 2px;
+}
+
+/* The suggestion list clips its children, so its focus ring draws inside. */
+.suggestion:focus-visible {
+  outline-offset: -2px;
 }
 
 /* When the Mac asks for reduced motion, nothing moves: the connecting spinner

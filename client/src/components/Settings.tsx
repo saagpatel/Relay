@@ -30,8 +30,11 @@ export default function Settings(props: Props) {
 
       <div class="space-y-4">
         <div class="space-y-2">
-          <label class="text-sm text-muted">Signaling Server URL</label>
+          <label for="setting-signal-url" class="text-sm text-muted">
+            Signaling Server URL
+          </label>
           <input
+            id="setting-signal-url"
             type="text"
             value={settings.signalServerUrl}
             onInput={(e) =>
@@ -42,8 +45,11 @@ export default function Settings(props: Props) {
         </div>
 
         <div class="space-y-2">
-          <label class="text-sm text-muted">Default Save Directory</label>
+          <label for="setting-save-dir" class="text-sm text-muted">
+            Default Save Directory
+          </label>
           <input
+            id="setting-save-dir"
             type="text"
             value={settings.defaultSaveDir}
             onInput={(e) =>
@@ -89,8 +95,11 @@ export default function Settings(props: Props) {
         </div>
 
         <div class="space-y-2">
-          <label class="text-sm text-muted">Theme</label>
+          <label for="setting-theme" class="text-sm text-muted">
+            Theme
+          </label>
           <select
+            id="setting-theme"
             value={settings.theme}
             onChange={(e) =>
               updateSetting(
