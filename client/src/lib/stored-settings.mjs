@@ -1,4 +1,4 @@
-import { parseRequirePostQuantum, REQUIRE_POST_QUANTUM_KEY } from "./require-post-quantum.mjs";
+import { readRequirePostQuantum } from "./require-post-quantum.mjs";
 
 /**
  * The settings at the start. Storage can be blocked, and then already asking for it
@@ -13,16 +13,10 @@ export function loadSettings(storage) {
       return null;
     }
   };
-  let requirePostQuantum = true;
-  try {
-    requirePostQuantum = parseRequirePostQuantum(storage().getItem(REQUIRE_POST_QUANTUM_KEY));
-  } catch {
-    // Not known counts as required.
-  }
   return {
     signalServerUrl: read("relay:signalServerUrl") || "ws://localhost:8080",
     defaultSaveDir: read("relay:defaultSaveDir") || "",
     theme: read("relay:theme") || "system",
-    requirePostQuantum,
+    requirePostQuantum: readRequirePostQuantum(storage),
   };
 }
