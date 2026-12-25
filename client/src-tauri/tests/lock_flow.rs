@@ -1,0 +1,404 @@
+// The whole send and receive flow, over the real signaling server and real
+// QUIC, checking which lock each side reports and that "Require post-quantum
+// lock" refuses an older peer without falling back to the relay.
+//
+// A peer on the older lock is Relay's own endpoint restricted to X25519
+// (`KxPolicy::ClassicalOnly`), which offers exactly what a build from before
+// the hybrid group offers.
+//
+// Needs the Go signaling server, like signaling_e2e.rs.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use relay_lib::commands::receive::run_receive_with_signaling;
+use relay_lib::commands::send::run_send_with_signaling;
+use relay_lib::error::AppError;
+use relay_lib::network::lock::{KeyLock, KxPolicy};
+use relay_lib::network::quic::QuicEndpoint;
+use relay_lib::network::signaling::SignalingClient;
+use relay_lib::transfer::code::TransferCode;
+use relay_lib::transfer::progress::ProgressEvent;
+use sha2::{Digest, Sha256};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+fn server_binary() -> PathBuf {
+    let server_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("server");
+    let built = server_dir.join("relay-server");
+    let ok = Command::new("go")
+        .args(["build", "-o", "relay-server", "."])
+        .current_dir(&server_dir)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if ok && built.exists() {
+        return built;
+    }
+    if let Ok(path) = std::env::var("RELAY_SERVER_BIN") {
+        let p = PathBuf::from(path);
+        if p.exists() {
+            return p;
+        }
+    }
+    assert!(built.exists(), "Go signaling server could not be built");
+    built
+}
+
+struct TestServer {
+    child: Child,
+    url: String,
+}
+
+impl TestServer {
+    fn start() -> Self {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("127.0.0.1:{}", probe.local_addr().unwrap().port());
+        drop(probe);
+        let child = Command::new(server_binary())
+            .args(["-addr", &addr, "-session-ttl", "30s"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("failed to start signaling server");
+        std::thread::sleep(Duration::from_millis(500));
+        Self {
+            child,
+            url: format!("ws://{addr}"),
+        }
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Collects log lines so a test can check what Relay wrote.
+#[derive(Clone, Default)]
+struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogCapture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl LogCapture {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+/// Route Relay's logs into a buffer (and stderr, for `--nocapture`) for the
+/// length of one test. Tests run on a current-thread runtime, so the
+/// thread-local default covers every task they spawn.
+fn capture_logs() -> (LogCapture, tracing::subscriber::DefaultGuard) {
+    let capture = LogCapture::default();
+    let writer = capture.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter("relay=debug")
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    (capture, tracing::subscriber::set_default(subscriber))
+}
+
+/// Deterministic stand-in for a photo: a JPEG header, then pseudo-random bytes.
+fn photo_bytes(len: usize) -> Vec<u8> {
+    let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xE0];
+    let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+    while bytes.len() < len {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        bytes.extend_from_slice(&state.to_le_bytes());
+    }
+    bytes.truncate(len);
+    bytes
+}
+
+fn sha256_hex(path: &Path) -> String {
+    let digest = Sha256::digest(std::fs::read(path).unwrap());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+struct Outcome {
+    sender: Result<(), AppError>,
+    receiver: Result<(), AppError>,
+    sender_events: Vec<ProgressEvent>,
+    receiver_events: Vec<ProgressEvent>,
+    sent_sha256: String,
+    /// SHA-256 of the received copy, when one arrived.
+    received_sha256: Option<String>,
+}
+
+impl Outcome {
+    fn connection(events: &[ProgressEvent]) -> Option<(String, KeyLock)> {
+        events.iter().find_map(|e| match e {
+            ProgressEvent::ConnectionTypeChanged {
+                connection_type,
+                lock,
+                ..
+            } => Some((connection_type.clone(), *lock)),
+            _ => None,
+        })
+    }
+
+    fn sender_connection(&self) -> Option<(String, KeyLock)> {
+        Self::connection(&self.sender_events)
+    }
+
+    fn receiver_connection(&self) -> Option<(String, KeyLock)> {
+        Self::connection(&self.receiver_events)
+    }
+
+    fn completed(events: &[ProgressEvent]) -> bool {
+        events
+            .iter()
+            .any(|e| matches!(e, ProgressEvent::TransferComplete { .. }))
+    }
+}
+
+/// Send a 2 MiB "photo" through the real flow. The sender registers
+/// `register_port` instead of its real port when given, so a direct
+/// connection cannot succeed.
+async fn run_flow(
+    sender_policy: KxPolicy,
+    receiver_policy: KxPolicy,
+    unreachable_sender: bool,
+) -> Outcome {
+    let server = TestServer::start();
+    let work = tempfile::tempdir().unwrap();
+    let photo = work.path().join("photo.jpg");
+    std::fs::write(&photo, photo_bytes(2 * 1024 * 1024)).unwrap();
+    let recv_dir = tempfile::tempdir().unwrap();
+
+    // Set up the sender as start_send does.
+    let quic = QuicEndpoint::with_policy(0, sender_policy).await.unwrap();
+    let port = if unreachable_sender {
+        1
+    } else {
+        quic.local_addr().unwrap().port()
+    };
+    let register_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let mut signaling = SignalingClient::allocate(&server.url).await.unwrap();
+    signaling
+        .register("sender", Some(register_addr))
+        .await
+        .unwrap();
+    let nameplate = signaling.wait_for_allocation().await.unwrap();
+    let code = TransferCode::generate(nameplate).to_code_string();
+
+    let (send_tx, mut send_rx) = mpsc::unbounded_channel::<ProgressEvent>();
+    let (recv_tx, mut recv_rx) = mpsc::unbounded_channel::<ProgressEvent>();
+    let (accept_tx, accept_rx) = oneshot::channel::<bool>();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let _ = accept_tx.send(true);
+    });
+
+    let send_code = code.clone();
+    let send_photo = photo.clone();
+    let sender = tokio::spawn(async move {
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            run_send_with_signaling(
+                vec![send_photo],
+                quic,
+                &send_code,
+                signaling,
+                ("send-session".into(), send_tx),
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .unwrap_or(Err(AppError::ConnectionTimeout))
+    });
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let url = server.url.clone();
+    let recv_path = recv_dir.path().to_path_buf();
+    let receiver = tokio::spawn(async move {
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            run_receive_with_signaling(
+                "receive-session".into(),
+                recv_path,
+                &code,
+                &url,
+                recv_tx,
+                accept_rx,
+                CancellationToken::new(),
+                receiver_policy,
+            ),
+        )
+        .await
+        .unwrap_or(Err(AppError::ConnectionTimeout))
+    });
+
+    let (sender, receiver) = tokio::join!(sender, receiver);
+    let mut sender_events = Vec::new();
+    while let Ok(e) = send_rx.try_recv() {
+        sender_events.push(e);
+    }
+    let mut receiver_events = Vec::new();
+    while let Ok(e) = recv_rx.try_recv() {
+        receiver_events.push(e);
+    }
+    let received = recv_dir.path().join("photo.jpg");
+    Outcome {
+        sender: sender.unwrap(),
+        receiver: receiver.unwrap(),
+        sender_events,
+        receiver_events,
+        sent_sha256: sha256_hex(&photo),
+        received_sha256: received.exists().then(|| sha256_hex(&received)),
+    }
+}
+
+fn direct(lock: KeyLock) -> Option<(String, KeyLock)> {
+    Some(("direct".to_string(), lock))
+}
+
+/// Two current copies: the photo arrives byte for byte, both screens are told
+/// "Direct, post-quantum lock", and the log says the same.
+#[tokio::test]
+async fn photo_over_the_new_lock_matches_and_is_named() {
+    let (logs, _guard) = capture_logs();
+    let out = run_flow(KxPolicy::Preferred, KxPolicy::Preferred, false).await;
+    out.sender.as_ref().unwrap();
+    out.receiver.as_ref().unwrap();
+    assert_eq!(out.sender_connection(), direct(KeyLock::PostQuantum));
+    assert_eq!(out.receiver_connection(), direct(KeyLock::PostQuantum));
+    assert_eq!(
+        out.received_sha256.as_deref(),
+        Some(out.sent_sha256.as_str())
+    );
+    let text = logs.text();
+    assert!(
+        text.contains("send: connection lock: Direct, post-quantum lock"),
+        "{text}"
+    );
+    assert!(
+        text.contains("receive: connection lock: Direct, post-quantum lock"),
+        "{text}"
+    );
+    eprintln!("photo sha256 {} (sent and received)", out.sent_sha256);
+}
+
+/// With "Require post-quantum lock" on at both ends the same transfer works.
+#[tokio::test]
+async fn photo_with_both_ends_requiring_the_new_lock() {
+    let out = run_flow(KxPolicy::PostQuantumOnly, KxPolicy::PostQuantumOnly, false).await;
+    out.sender.as_ref().unwrap();
+    out.receiver.as_ref().unwrap();
+    assert_eq!(out.sender_connection(), direct(KeyLock::PostQuantum));
+    assert_eq!(out.receiver_connection(), direct(KeyLock::PostQuantum));
+    assert_eq!(
+        out.received_sha256.as_deref(),
+        Some(out.sent_sha256.as_str())
+    );
+}
+
+/// An older sender: connects, says "Direct, older lock", and never claims the
+/// new one.
+#[tokio::test]
+async fn older_sender_is_named_the_older_lock() {
+    let (logs, _guard) = capture_logs();
+    let out = run_flow(KxPolicy::ClassicalOnly, KxPolicy::Preferred, false).await;
+    out.sender.as_ref().unwrap();
+    out.receiver.as_ref().unwrap();
+    assert_eq!(out.sender_connection(), direct(KeyLock::Classical));
+    assert_eq!(out.receiver_connection(), direct(KeyLock::Classical));
+    assert_eq!(
+        out.received_sha256.as_deref(),
+        Some(out.sent_sha256.as_str())
+    );
+    assert!(logs.text().contains("connection lock: Direct, older lock"));
+    assert!(!logs.text().contains("post-quantum lock"));
+}
+
+/// An older receiver paired with a current sender connects the older way.
+#[tokio::test]
+async fn older_receiver_is_named_the_older_lock() {
+    let out = run_flow(KxPolicy::Preferred, KxPolicy::ClassicalOnly, false).await;
+    out.sender.as_ref().unwrap();
+    out.receiver.as_ref().unwrap();
+    assert_eq!(out.sender_connection(), direct(KeyLock::Classical));
+    assert_eq!(out.receiver_connection(), direct(KeyLock::Classical));
+    assert_eq!(
+        out.received_sha256.as_deref(),
+        Some(out.sent_sha256.as_str())
+    );
+}
+
+/// When no direct connection is possible the transfer is relayed and says so.
+#[tokio::test]
+async fn relayed_transfer_is_named_relayed_older_lock() {
+    let (logs, _guard) = capture_logs();
+    let out = run_flow(KxPolicy::Preferred, KxPolicy::Preferred, true).await;
+    out.sender.as_ref().unwrap();
+    out.receiver.as_ref().unwrap();
+    let relayed = Some(("relay".to_string(), KeyLock::Classical));
+    assert_eq!(out.sender_connection(), relayed);
+    assert_eq!(out.receiver_connection(), relayed);
+    assert_eq!(
+        out.received_sha256.as_deref(),
+        Some(out.sent_sha256.as_str())
+    );
+    assert!(logs.text().contains("connection lock: Relayed, older lock"));
+}
+
+/// "Require post-quantum lock" on the receiving side, sender on the older
+/// lock: refused, nothing sent, and no fallback to the relay.
+#[tokio::test]
+async fn strict_receiver_refuses_an_older_sender_without_the_relay() {
+    let out = run_flow(KxPolicy::ClassicalOnly, KxPolicy::PostQuantumOnly, false).await;
+    assert!(matches!(out.receiver, Err(AppError::PostQuantumRequired)));
+    assert_eq!(
+        out.receiver_connection(),
+        None,
+        "no connection event at all"
+    );
+    assert!(!Outcome::completed(&out.receiver_events));
+    assert!(!Outcome::completed(&out.sender_events));
+    assert_eq!(out.received_sha256, None);
+}
+
+/// "Require post-quantum lock" on the sending side, receiver on the older
+/// lock (it falls back to asking for the relay): refused, nothing sent.
+#[tokio::test]
+async fn strict_sender_refuses_an_older_receiver_and_the_relay() {
+    let out = run_flow(KxPolicy::PostQuantumOnly, KxPolicy::ClassicalOnly, false).await;
+    assert!(matches!(out.sender, Err(AppError::PostQuantumRequired)));
+    assert_eq!(out.sender_connection(), None, "no connection event at all");
+    assert!(!Outcome::completed(&out.sender_events));
+    assert!(!Outcome::completed(&out.receiver_events));
+    assert_eq!(out.received_sha256, None);
+}
+
+/// "Require post-quantum lock" with no direct path: the receiver stops
+/// instead of asking for the relay.
+#[tokio::test]
+async fn strict_receiver_refuses_the_relay_when_direct_is_impossible() {
+    let out = run_flow(KxPolicy::Preferred, KxPolicy::PostQuantumOnly, true).await;
+    assert!(matches!(out.receiver, Err(AppError::PostQuantumRequired)));
+    assert_eq!(out.receiver_connection(), None);
+    assert!(!Outcome::completed(&out.sender_events));
+    assert_eq!(out.received_sha256, None);
+}
