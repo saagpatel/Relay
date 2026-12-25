@@ -48,11 +48,13 @@ export default function App() {
     const handleDragOver = (e: DragEvent) => {
       e.preventDefault();
       e.stopPropagation();
+      const taken = !transfer.starting && !showSettings();
       if (e.dataTransfer) {
-        e.dataTransfer.dropEffect = transfer.starting ? "none" : "copy";
+        e.dataTransfer.dropEffect = taken ? "copy" : "none";
+        // After "none" no drop follows, so a start has to say here why it takes no files.
+        if (e.dataTransfer.types.includes("Files")) refuseFiles();
       }
-      if (transfer.starting) return;
-      setIsDragActive(true);
+      setIsDragActive(taken);
     };
 
     const handleDragLeave = (e: DragEvent) => {
@@ -65,6 +67,9 @@ export default function App() {
       e.preventDefault();
       e.stopPropagation();
       setIsDragActive(false);
+
+      // The send screen may be behind Settings, where nobody sees its files change.
+      if (showSettings()) return;
 
       // Only handle drops when in idle or selecting phase
       if (transfer.phase !== "idle" && transfer.phase !== "selecting") {

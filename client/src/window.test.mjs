@@ -596,11 +596,11 @@ for (const [command, startFiles, shown] of [
   });
 }
 
-/** Drops one file on the window. */
-async function drop(relay, path) {
-  for (const type of ["dragover", "drop"]) {
+/** Drops one file on the window, or only drags it there. */
+async function drop(relay, path, types = ["dragover", "drop"]) {
+  for (const type of types) {
     const event = new relay.window.Event(type, { bubbles: true, cancelable: true });
-    event.dataTransfer = { files: [{ path }] };
+    event.dataTransfer = { types: ["Files"], files: [{ path }] };
     relay.document.body.dispatchEvent(event);
     await settle();
     if (type === "dragover") assert.equal(relay.has("Drop files to send"), event.dataTransfer.dropEffect === "copy");
@@ -1011,4 +1011,71 @@ test("a lock change that is refused leaves the box unknown until the window has 
   await settle();
   assert.equal(box.state(), "off");
   assert.ok(relay.find('[role="alert"]'), "the error stays");
+});
+
+test("a file that is dragged over a start is refused with a word, a dragged text is not", async () => {
+  const relay = await openRelay();
+  relay.late.set("start_send", new Promise(() => {}));
+  await sendFiles(relay);
+  const said = () => relay.has("The files of this transfer are fixed.");
+  const event = new relay.window.Event("dragover", { bubbles: true, cancelable: true });
+  event.dataTransfer = { types: ["text/plain"], files: [] };
+  relay.document.body.dispatchEvent(event);
+  await settle();
+  assert.ok(!said());
+  // A browser sends no drop after this one.
+  await drop(relay, "/pretend/late.jpg", ["dragover"]);
+  assert.ok(said());
+  const line = relay.find('[role="status"]').lastChild;
+  await drop(relay, "/pretend/late.jpg", ["dragover"]);
+  assert.equal(relay.find('[role="status"]').lastChild, line, "said once");
+});
+
+test("a drop while Settings are open changes no files behind them", async () => {
+  const relay = await openRelay();
+  await relay.press("Send");
+  await drop(relay, "/pretend/first.jpg");
+  await relay.key(",", { metaKey: true, ctrlKey: true });
+  await drop(relay, "/pretend/second.jpg", ["dragover"]);
+  assert.ok(!relay.has("Drop files to send"));
+  await drop(relay, "/pretend/second.jpg");
+  await relay.key("Escape");
+  assert.ok(relay.has("first.jpg") && !relay.has("second.jpg"));
+});
+
+test("a start waits with the server and the folder of the click, also when both change", async () => {
+  for (const command of ["start_send", "start_receive"]) {
+    const relay = await openRelay();
+    const fields = [];
+    /** Keeps a field that leaves the screen, so that it can still change its value later. */
+    const keep = (selector) => fields.push(relay.find(selector));
+    await relay.press("Settings");
+    keep("#setting-signal-url");
+    await relay.press("Close");
+    const answer = await startDuringAChange(relay, async () => {
+      if (command === "start_send") return sendFiles(relay);
+      await relay.press("Receive");
+      keep('input[placeholder^="Save to"]');
+      await relay.type(fields[1], "/pretend/folder");
+      keep(`input[aria-label="${NUMBER}"]`);
+      await relay.type(fields[2], "7");
+      await relay.type(relay.field(FIRST), "cabin");
+      await relay.type(relay.field(SECOND), "crane");
+      await relay.press("Connect");
+    });
+    for (const [i, value] of ["ws://another", "/another/folder", "8"].slice(0, fields.length).entries()) {
+      relay.document.body.append(fields[i]);
+      await relay.type(fields[i], value);
+    }
+    await answer();
+    const [, asked] = relay.calls.find(([name]) => name === command);
+    assert.equal(asked.signalServerUrl, "ws://localhost:8080");
+    if (command === "start_receive") {
+      assert.deepEqual([asked.code, asked.saveDir], ["7-cabin-crane", "/pretend/folder"]);
+    }
+    fields.forEach((field) => field.remove());
+    await relay.press("Cancel");
+    await relay.press("Settings");
+    assert.equal(relay.find("#setting-signal-url").value, "ws://another", "the change did arrive");
+  }
 });
