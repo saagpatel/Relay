@@ -5,7 +5,7 @@ pub mod network;
 pub mod protocol;
 pub mod transfer;
 
-use commands::{receive, send, transfer as transfer_cmds};
+use commands::{lock_rule, receive, send, transfer as transfer_cmds};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -24,6 +24,8 @@ pub fn run() {
             receive::start_receive,
             receive::accept_transfer,
             transfer_cmds::cancel_transfer,
+            lock_rule::get_require_post_quantum,
+            lock_rule::set_require_post_quantum,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
