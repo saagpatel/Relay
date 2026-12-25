@@ -42,6 +42,8 @@ export interface TransferStore {
   sessionId: string;
   senderPort: number;
   selectedFiles: string[];
+  /** A start of sending is on its way, with the files that were selected then. */
+  starting: boolean;
   offerFiles: FileOfferInfo[];
   progress: TransferProgress;
   summary: TransferSummary;
@@ -76,6 +78,7 @@ export const [transfer, setTransfer] = createStore<TransferStore>({
   sessionId: "",
   senderPort: 0,
   selectedFiles: [],
+  starting: false,
   offerFiles: [],
   progress: { ...defaultProgress },
   summary: { ...defaultSummary },
@@ -92,6 +95,7 @@ export function resetTransfer() {
     sessionId: "",
     senderPort: 0,
     selectedFiles: [],
+    starting: false,
     offerFiles: [],
     progress: { ...defaultProgress },
     summary: { ...defaultSummary },

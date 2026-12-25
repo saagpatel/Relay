@@ -30,13 +30,9 @@ export default function ReceiveView() {
     const dir = saveDir() || settings.defaultSaveDir || "/tmp/relay-received";
     await startSession(
       guard,
-      () =>
-        startReceive(
-          code,
-          dir,
-          settings.signalServerUrl || undefined
-        ),
+      startReceive,
       {
+        values: [code, dir, settings.signalServerUrl || undefined],
         ready: lockRule.settled,
         apply: (session) => setTransfer(session),
         cancel: cancelAbandoned,

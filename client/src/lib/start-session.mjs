@@ -47,19 +47,23 @@ export const earlyEvents = createEarlyEvents();
  * Every start of a transfer goes through here. It waits for `ready` first, and when that
  * fails, nothing is started.
  *
+ * `start` gets `values`, as they are now: whatever changes on the screen during the wait
+ * belongs to a later start. So it must read nothing else.
+ *
  * Run `start` under `guard` and hand the new session, and the backend's whole
  * answer, to `apply`. The answer is the session id, or has it in `session_id`. If the start
  * was abandoned meanwhile, the session is cancelled instead, and a late error
  * is dropped.
  */
-export async function startSession(guard, start, { ready, apply, cancel, fail, early = earlyEvents }) {
+export async function startSession(guard, start, { values, ready, apply, cancel, fail, early = earlyEvents }) {
+  const now = values.map((value) => (Array.isArray(value) ? [...value] : value));
   const token = guard.begin();
   if (token === null) return;
   early.begin();
   try {
     await ready();
     if (!guard.isCurrent(token)) return;
-    const answer = await start();
+    const answer = await start(...now);
     const sessionId = typeof answer === "string" ? answer : answer.session_id;
     if (guard.isCurrent(token)) {
       apply(newSession(sessionId), answer);
