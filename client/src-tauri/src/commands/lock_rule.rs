@@ -1,10 +1,15 @@
 //! "Require post-quantum lock". The rule is a file: while it is there, the lock is required.
 //! Every start of a transfer looks for it, so the rule holds for all open copies of Relay
 //! from their next transfer on, and no window can pass on an old one.
+//!
+//! The file is in the app's data folder and in its settings folder, which are one on a Mac. On
+//! Linux either can be on a disk of its own, and when that is away, an empty folder is in its
+//! place. One of the two files is enough.
 
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tauri::{AppHandle, Manager};
 
@@ -25,7 +30,11 @@ fn is_absent(path: &Path) -> bool {
     };
     match fs::read_dir(folder) {
         Ok(mut names) => {
-            names.all(|entry| entry.is_ok_and(|e| !e.file_name().eq_ignore_ascii_case(name)))
+            // A name in other letters counts if this disk takes it for the same one.
+            let found =
+                || !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == ErrorKind::NotFound);
+            let is_it = |e: &OsStr| e == name || (e.eq_ignore_ascii_case(name) && found());
+            names.all(|entry| entry.is_ok_and(|e| !is_it(&e.file_name())))
         }
         Err(error) if error.kind() == ErrorKind::NotFound => is_absent(folder),
         Err(_) => false,
@@ -65,19 +74,28 @@ fn switch(folder: &Path, on: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// Changes the rule in every folder, also after an error in one of them.
+fn switch_all(folders: &[PathBuf], on: bool) -> io::Result<()> {
+    let done: Vec<_> = folders.iter().map(|folder| switch(folder, on)).collect();
+    done.into_iter().collect()
+}
+
+fn folders(app: &AppHandle) -> tauri::Result<Vec<PathBuf>> {
+    let mut folders = vec![app.path().app_data_dir()?, app.path().app_config_dir()?];
+    folders.dedup();
+    Ok(folders)
+}
+
 /// The rule for a transfer that starts now.
 #[tauri::command]
 pub fn get_require_post_quantum(app: AppHandle) -> bool {
-    match app.path().app_data_dir() {
-        Ok(folder) => is_on(&folder),
-        Err(_) => true,
-    }
+    folders(&app).map_or(true, |all| all.iter().any(|folder| is_on(folder)))
 }
 
 #[tauri::command]
 pub fn set_require_post_quantum(app: AppHandle, required: bool) -> Result<(), String> {
-    let folder = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    switch(&folder, required).map_err(|e| e.to_string())
+    let folders = folders(&app).map_err(|e| e.to_string())?;
+    switch_all(&folders, required).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -158,6 +176,38 @@ mod tests {
             assert_eq!(is_on(dir.path()), on);
             switch(dir.path(), on).unwrap();
         }
+    }
+
+    #[test]
+    fn an_empty_folder_in_place_of_a_disk_does_not_switch_it_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let folders = ["data", "settings"].map(|name| dir.path().join(name));
+        let on = || folders.iter().any(|folder| is_on(folder));
+        for away in &folders {
+            switch_all(&folders, true).unwrap();
+            fs::remove_dir_all(away).unwrap();
+            assert!(on());
+            fs::create_dir(away).unwrap();
+            assert!(on());
+            switch_all(&folders, false).unwrap();
+            assert!(!on());
+        }
+        // An error in the first does not keep the second as it was.
+        fs::create_dir(folders[0].join(FILE)).unwrap();
+        fs::write(folders[1].join(FILE), "").unwrap();
+        assert!(switch_all(&folders, false).is_err());
+        assert!(!is_on(&folders[1]) && on());
+    }
+
+    #[test]
+    fn a_name_in_other_letters_counts_only_where_the_disk_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join(FILE.to_uppercase());
+        fs::write(&other, "").unwrap();
+        let same = dir.path().join(FILE).exists();
+        assert_eq!(is_on(dir.path()), same);
+        switch(dir.path(), false).unwrap();
+        assert_eq!(other.exists(), !same);
     }
 
     const FOLDER: &str = "RELAY_TEST_LOCK_RULE_FOLDER";
