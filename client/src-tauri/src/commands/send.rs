@@ -40,6 +40,7 @@ pub async fn start_send(
     app: AppHandle,
     file_paths: Vec<String>,
     signal_server_url: Option<String>,
+    require_post_quantum: Option<bool>,
 ) -> Result<SendStarted, String> {
     let input_paths: Vec<PathBuf> = file_paths.into_iter().map(PathBuf::from).collect();
 
@@ -51,7 +52,9 @@ pub async fn start_send(
     }
 
     // Set up QUIC endpoint (OS-assigned port)
-    let quic = QuicEndpoint::new(0).await.map_err(|e| e.to_string())?;
+    let quic = QuicEndpoint::new_with(0, require_post_quantum.unwrap_or(false))
+        .await
+        .map_err(|e| e.to_string())?;
     let port = quic.local_addr().map_err(|e| e.to_string())?.port();
     let local_addr = quic.local_addr().map_err(|e| e.to_string())?;
 
@@ -227,9 +230,13 @@ pub async fn run_send_with_signaling(
                 // The receiver left and no direct connection came: there is
                 // nobody to relay to.
                 signaling.disconnect().await.ok();
-                return Err(crate::error::AppError::Network(
-                    "the other side left before a connection was made".into(),
-                ));
+                return Err(if quic.requires_post_quantum() {
+                    crate::error::AppError::PostQuantumRequired
+                } else {
+                    crate::error::AppError::Network(
+                        "the other side left before a connection was made".into(),
+                    )
+                });
             }
 
             signal = signaling.watch_for_relay_request(), if signaling_open => {
@@ -252,6 +259,17 @@ pub async fn run_send_with_signaling(
             }
         }
     };
+
+    // "Require post-quantum lock" means no older lock and no relay: refuse
+    // before anything is sent.
+    if quic.requires_post_quantum() && matches!(race_outcome, RaceOutcome::FallbackToRelay) {
+        warn!(
+            "send: post-quantum lock required; refusing the older lock and the relay (peer refused: {})",
+            quic.refused_older_lock()
+        );
+        signaling.disconnect().await.ok();
+        return Err(crate::error::AppError::PostQuantumRequired);
+    }
 
     // 7. Build transport based on race outcome.
     let mut transport = match race_outcome {

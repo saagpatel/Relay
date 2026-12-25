@@ -17,7 +17,8 @@ export default function ReceiveView() {
       const sessionId = await startReceive(
         code,
         dir,
-        settings.signalServerUrl || undefined
+        settings.signalServerUrl || undefined,
+        settings.requirePostQuantum
       );
       setTransfer("sessionId", sessionId);
     } catch (e) {

@@ -35,6 +35,13 @@ pub enum AppError {
     #[error("Code already in use")]
     CodeInUse,
 
+    #[error(
+        "Post-quantum lock required. The other copy could not connect with it, so \
+         nothing was sent and the relay was not used. Update the other copy, or turn \
+         off \"Require post-quantum lock\" in Settings."
+    )]
+    PostQuantumRequired,
+
     #[error("Connection timeout")]
     ConnectionTimeout,
 

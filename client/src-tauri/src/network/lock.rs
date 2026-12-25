@@ -11,7 +11,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use rustls::crypto::aws_lc_rs::kx_group::X25519;
+use rustls::crypto::aws_lc_rs::kx_group::{X25519, X25519MLKEM768};
 use rustls::crypto::{
     ActiveKeyExchange, CompletedKeyExchange, CryptoProvider, SharedSecret, SupportedKxGroup,
 };
@@ -54,9 +54,25 @@ pub enum KxPolicy {
     /// The hybrid post-quantum group first, X25519 as the fallback.
     #[default]
     Preferred,
+    /// The hybrid group only: "Require post-quantum lock".
+    PostQuantumOnly,
     /// X25519 only, like a build from before the hybrid group. For tests and
     /// for deliberately blocking the new lock.
     ClassicalOnly,
+}
+
+impl KxPolicy {
+    pub fn require_post_quantum(require: bool) -> Self {
+        if require {
+            KxPolicy::PostQuantumOnly
+        } else {
+            KxPolicy::Preferred
+        }
+    }
+
+    pub fn requires_post_quantum(self) -> bool {
+        self == KxPolicy::PostQuantumOnly
+    }
 }
 
 /// Holds the group the most recent handshake completed with.
@@ -91,12 +107,17 @@ impl KxRecorder {
 
 /// aws-lc-rs with every key-exchange group wrapped to report to `recorder`.
 ///
+/// With `KxPolicy::PostQuantumOnly` the provider offers and accepts the hybrid
+/// group only, so a peer without it fails the handshake instead of falling
+/// back to X25519.
+///
 /// rustls wants `&'static` groups, so each wrapper is leaked: a few dozen
 /// bytes per provider, and one provider per direction per endpoint.
 pub fn recording_provider(recorder: &KxRecorder, policy: KxPolicy) -> Arc<CryptoProvider> {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     match policy {
         KxPolicy::Preferred => {}
+        KxPolicy::PostQuantumOnly => provider.kx_groups = vec![X25519MLKEM768],
         KxPolicy::ClassicalOnly => provider.kx_groups = vec![X25519],
     }
     provider.kx_groups = provider

@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use quinn::{Connection, Endpoint, ServerConfig};
@@ -34,6 +35,8 @@ pub struct QuicEndpoint {
     cert_fingerprint: [u8; 32],
     /// The client fingerprint the server side accepts; None rejects everyone.
     expected_client: Arc<RwLock<Option<[u8; 32]>>>,
+    /// Which key-exchange groups this endpoint offers and accepts.
+    policy: KxPolicy,
     /// Key exchange of the last handshake this endpoint accepted.
     accepted_kx: KxRecorder,
     /// Key exchange of the last connection this endpoint made.
@@ -41,6 +44,8 @@ pub struct QuicEndpoint {
     /// Provider for connections this endpoint makes; built once so its
     /// recording wrappers are not rebuilt per connection.
     client_provider: Arc<rustls::crypto::CryptoProvider>,
+    /// Set when a peer was turned away for lacking the post-quantum lock.
+    refused_older_lock: Arc<AtomicBool>,
     /// One handshake at a time per direction: the recorded group belongs to
     /// the handshake in flight, so overlapping calls must not share the slot.
     accept_gate: tokio::sync::Mutex<()>,
@@ -53,6 +58,13 @@ impl QuicEndpoint {
     /// `pin_peer` names the client certificate to accept.
     pub async fn new(port: u16) -> AppResult<Self> {
         Self::with_policy(port, KxPolicy::Preferred).await
+    }
+
+    /// Like `new`. With `require_post_quantum` the endpoint offers and accepts
+    /// only the hybrid X25519MLKEM768 key exchange, so a peer that cannot use
+    /// it fails the handshake instead of connecting the older way.
+    pub async fn new_with(port: u16, require_post_quantum: bool) -> AppResult<Self> {
+        Self::with_policy(port, KxPolicy::require_post_quantum(require_post_quantum)).await
     }
 
     /// Like `new`, with an explicit key-exchange policy.
@@ -109,9 +121,11 @@ impl QuicEndpoint {
             key_der,
             cert_fingerprint,
             expected_client,
+            policy,
             accepted_kx,
             connected_kx,
             client_provider,
+            refused_older_lock: Arc::new(AtomicBool::new(false)),
             accept_gate: tokio::sync::Mutex::new(()),
             connect_gate: tokio::sync::Mutex::new(()),
         })
@@ -152,6 +166,12 @@ impl QuicEndpoint {
             match incoming.await {
                 Ok(conn) => {
                     let lock = self.accepted_kx.lock();
+                    if self.policy.requires_post_quantum() && lock != KeyLock::PostQuantum {
+                        warn!("refused QUIC connection from {remote}: not a post-quantum lock");
+                        self.refused_older_lock.store(true, Ordering::SeqCst);
+                        conn.close(1u32.into(), b"post-quantum lock required");
+                        continue;
+                    }
                     info!(
                         "accepted pinned QUIC connection from {} ({:?})",
                         conn.remote_address(),
@@ -160,10 +180,30 @@ impl QuicEndpoint {
                     return Ok((conn, lock));
                 }
                 Err(e) => {
+                    // Only a handshake that failed because no key-exchange group
+                    // was shared counts as turning away an older peer; a network
+                    // interruption says nothing about what the peer supports.
+                    if self.policy.requires_post_quantum()
+                        && self.accepted_kx.group().is_none()
+                        && e.to_string().contains("NoKxGroupsInCommon")
+                    {
+                        self.refused_older_lock.store(true, Ordering::SeqCst);
+                    }
                     warn!("rejected QUIC connection from {remote}: {e}");
                 }
             }
         }
+    }
+
+    /// True once a peer has been turned away for lacking the post-quantum
+    /// lock (only meaningful when the endpoint requires it).
+    pub fn refused_older_lock(&self) -> bool {
+        self.refused_older_lock.load(Ordering::SeqCst)
+    }
+
+    /// Whether this endpoint refuses anything but the post-quantum lock.
+    pub fn requires_post_quantum(&self) -> bool {
+        self.policy.requires_post_quantum()
     }
 
     /// Connect to the peer at `addr`, accepting only a server certificate with
