@@ -1,7 +1,7 @@
 export declare const REQUIRE_POST_QUANTUM_KEY: string;
 export declare function parseRequirePostQuantum(raw: string | null | undefined): boolean;
 export declare function saveRequirePostQuantum(
-  storage: { setItem(key: string, value: string): void },
+  storage: () => { setItem(key: string, value: string): void },
   value: boolean
 ): boolean;
 export declare function settingLocked(phase: string): boolean;

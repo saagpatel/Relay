@@ -30,7 +30,7 @@ export const [settings, setSettings] = createStore<SettingsStore>(stored);
  * setting; returns false (and changes nothing) if saving failed.
  */
 export function setRequirePostQuantum(value: boolean): boolean {
-  if (!saveRequirePostQuantum(localStorage, value)) return false;
+  if (!saveRequirePostQuantum(() => localStorage, value)) return false;
   setSettings("requirePostQuantum", value);
   return true;
 }

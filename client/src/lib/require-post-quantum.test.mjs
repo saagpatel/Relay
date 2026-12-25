@@ -24,7 +24,7 @@ test("saving writes the text the parser reads back", () => {
   const written = {};
   const storage = { setItem: (k, v) => (written[k] = v) };
   for (const value of [true, false]) {
-    assert.equal(saveRequirePostQuantum(storage, value), true);
+    assert.equal(saveRequirePostQuantum(() => storage, value), true);
     assert.equal(parseRequirePostQuantum(written[REQUIRE_POST_QUANTUM_KEY]), value);
   }
 });
@@ -35,7 +35,11 @@ test("a refused save says so and writes nothing", () => {
       throw new Error("QuotaExceededError");
     },
   };
-  assert.equal(saveRequirePostQuantum(storage, true), false);
+  assert.equal(saveRequirePostQuantum(() => storage, true), false);
+  const blocked = () => {
+    throw new Error("SecurityError");
+  };
+  assert.equal(saveRequirePostQuantum(blocked, true), false);
 });
 
 test("the setting is locked while a transfer or a code is active, and only then", () => {

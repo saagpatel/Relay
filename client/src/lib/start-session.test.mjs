@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createStartGuard } from "./start-guard.mjs";
-import { startSession } from "./start-session.mjs";
+import { createEarlyEvents, startSession } from "./start-session.mjs";
 
 /** A screen whose last session used the new lock, and the calls it received. */
 function screen() {
@@ -64,4 +64,39 @@ test("only the current start reports its error", async () => {
   assert.deepEqual(errors, []);
   await startSession(guard, () => Promise.reject(new Error("now")), on);
   assert.equal(errors.length, 1);
+});
+
+test("an error that comes before the answer is heard once the session is known", async () => {
+  const early = createEarlyEvents();
+  const { state, on } = screen();
+  early.listen((event) => {
+    assert.equal(event.session_id, state.sessionId);
+    state.phase = event.type;
+  });
+  early.keep({ type: "nothing was starting", session_id: "s3" });
+  const start = async () => {
+    early.keep({ type: "another session", session_id: "s2" });
+    early.keep({ type: "error", session_id: "s3" });
+    return "s3";
+  };
+  await startSession(createStartGuard(), start, { ...on, early });
+  assert.equal(state.phase, "error");
+  // Nothing is kept for later.
+  state.phase = "connecting";
+  await startSession(createStartGuard(), async () => "s3", { ...on, early });
+  assert.equal(state.phase, "connecting");
+});
+
+test("the events of an abandoned start are not heard", async () => {
+  const early = createEarlyEvents();
+  const guard = createStartGuard();
+  const { cancelled, on } = screen();
+  early.listen(() => assert.fail("nobody waits for this session"));
+  const start = async () => {
+    early.keep({ type: "error", session_id: "gone" });
+    guard.invalidate();
+    return "gone";
+  };
+  await startSession(guard, start, { ...on, early });
+  assert.deepEqual(cancelled, ["gone"]);
 });
