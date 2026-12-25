@@ -17,6 +17,7 @@ const COOKIE: u32 = 0x2112_a442;
 const HEADER_BYTES: usize = 20;
 const BINDING_REQUEST: [u8; 2] = [0x00, 0x01];
 const BINDING_SUCCESS: [u8; 2] = [0x01, 0x01];
+const MAPPED_ADDRESS: [u8; 2] = [0x00, 0x01];
 const XOR_MAPPED_ADDRESS: [u8; 2] = [0x00, 0x20];
 const IPV4: u8 = 1;
 /// A question or its answer may get lost, so it is asked again this often. The
@@ -44,22 +45,32 @@ fn read_reply(packet: &[u8], number: &Number) -> Option<SocketAddrV4> {
     {
         return None;
     }
-    while let [a, b, c, d, after @ ..] = rest {
+    let mut address = None;
+    while !rest.is_empty() {
+        let [a, b, c, d, after @ ..] = rest else {
+            return None;
+        };
         let length = usize::from(u16::from_be_bytes([*c, *d]));
         let value = after.get(..length)?;
-        if [*a, *b] == XOR_MAPPED_ADDRESS {
-            // The port and the address are mixed with the cookie.
-            let [_, IPV4, p0, p1, ip @ ..] = value else {
-                return None;
-            };
-            let port = u16::from_be_bytes([*p0, *p1]) ^ (COOKIE >> 16) as u16;
-            let ip = u32::from_be_bytes(ip.try_into().ok()?) ^ COOKIE;
-            return Some(SocketAddrV4::new(Ipv4Addr::from(ip), port));
+        match [*a, *b] {
+            // The first one counts.
+            XOR_MAPPED_ADDRESS if address.is_none() => {
+                // The port and the address are mixed with the cookie.
+                let [_, IPV4, p0, p1, ip @ ..] = value else {
+                    return None;
+                };
+                let port = u16::from_be_bytes([*p0, *p1]) ^ (COOKIE >> 16) as u16;
+                let ip = u32::from_be_bytes(ip.try_into().ok()?) ^ COOKIE;
+                address = Some(SocketAddrV4::new(Ipv4Addr::from(ip), port));
+            }
+            XOR_MAPPED_ADDRESS | MAPPED_ADDRESS | [0x80.., _] => {}
+            // It has to be understood, and is not.
+            _ => return None,
         }
         // Attributes are padded to four bytes.
         rest = after.get(length.next_multiple_of(4)..)?;
     }
-    None
+    address
 }
 
 /// Asks `server` from `socket`, for at most `limit`. Packets from anyone else
@@ -170,6 +181,8 @@ pub(crate) mod tests {
             &[0x00, 0x20, 0x00, 0x00],
             &[0x00, 0x20, 0x00, 0x04, 0, 1, 0, 0],
             &[0x80],
+            &[&V4[..], &[0x80]].concat(),
+            &[&V4[..], &[0x7f, 0xff, 0x00, 0x00]].concat(),
         ] {
             assert_eq!(read_reply(&packet(&NUMBER, &[body]), &NUMBER), None);
         }

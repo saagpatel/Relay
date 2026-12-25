@@ -27,6 +27,9 @@ impl Server {
     async fn start() -> Self {
         static BUILT: OnceLock<PathBuf> = OnceLock::new();
         let binary = BUILT.get_or_init(|| {
+            if let Some(ready) = std::env::var_os("RELAY_SERVER_BIN") {
+                return ready.into();
+            }
             let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../server");
             let built = Command::new("go")
                 .args(["build", "-o", "relay-server", "."])

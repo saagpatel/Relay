@@ -224,9 +224,7 @@ mod tests {
         let accept = async {
             if sender_knocks {
                 let peer = receiver_seen.into();
-                sender
-                    .accept_peer_behind_router(peer, receiver_pin, None)
-                    .await
+                sender.accept_peer_behind_router(peer, None).await
             } else {
                 sender.accept_peer_with_lock().await
             }
@@ -297,7 +295,7 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             });
-            let accept = sender.accept_peer_behind_router(wrong, receiver_pin, None);
+            let accept = sender.accept_peer_behind_router(wrong, None);
             let connect = async {
                 tokio::time::sleep(Duration::from_millis(700)).await;
                 let there = "192.168.1.20:50000".parse().unwrap();
@@ -308,5 +306,26 @@ mod tests {
             assert!(connected.is_ok_and(|c| c.is_ok()), "{policy:?}");
             assert!(accepted.is_ok_and(|a| a.is_ok()), "{policy:?}");
         }
+    }
+
+    /// Only the pinned peer, though the other one is where it is said to be.
+    #[tokio::test]
+    async fn the_pin_decides_who_is_accepted_and_has_to_be_there() {
+        let world = Arc::new(World::default());
+        let [sender, other] = [0, 1].map(|_| {
+            let socket = world.computer(world.home(Habit::Friendly), "192.168.1.20:50000");
+            let seen = SocketAddr::from(socket.seen_from_outside());
+            (
+                QuicEndpoint::on_pretend_socket(socket, KxPolicy::Preferred).unwrap(),
+                seen,
+            )
+        });
+        let unpinned = timeout(LIMIT, sender.0.accept_peer_behind_router(other.1, None)).await;
+        assert!(unpinned.expect("it waited").is_err());
+        sender.0.pin_peer([7; 32]).unwrap();
+        let accept = timeout(LIMIT, sender.0.accept_peer_behind_router(other.1, None));
+        let connect = other.0.connect(sender.1, sender.0.cert_fingerprint());
+        let (accepted, _) = tokio::join!(accept, timeout(LIMIT, connect));
+        assert!(accepted.is_err(), "it took another peer");
     }
 }

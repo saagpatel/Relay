@@ -314,7 +314,7 @@ impl SignalingClient {
             encryptor.encrypt_one(our_fingerprint, &confirmation_aad(role))?;
 
         let payload = our_address
-            .map(|address| homes::seal(address, &keys, role))
+            .map(|address| homes::seal(address, encryption_key, role))
             .transpose()?
             .map(|sealed| serde_json::json!({ (ADDRESS_FIELD): sealed }));
 
@@ -380,7 +380,7 @@ impl SignalingClient {
                         .payload
                         .as_ref()
                         .and_then(|payload| payload.get(ADDRESS_FIELD)?.as_str())
-                        .and_then(|text| homes::unseal(text, &keys, role));
+                        .and_then(|text| homes::unseal(text, encryption_key, role));
                     return Ok((fingerprint, their_address));
                 }
                 // Cancelled just now, for example. Nothing more comes from there.

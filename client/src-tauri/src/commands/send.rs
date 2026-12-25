@@ -255,8 +255,7 @@ pub async fn run_send_with_route(
             Some(peer) => {
                 info!("send: the receiver may be in another home");
                 let seen = peer_info.public_ip.parse().ok();
-                quic.accept_peer_behind_router(peer, peer_fingerprint, seen)
-                    .await
+                quic.accept_peer_behind_router(peer, seen).await
             }
             None => quic.accept_peer_with_lock().await,
         }

@@ -189,6 +189,8 @@ impl QuicEndpoint {
     /// this side connects to the peer as well. The peer never accepts that
     /// connection: only its packets matter, and that they open the router.
     ///
+    /// The pinned peer counts for both directions, so `pin_peer` comes before this.
+    ///
     /// The caller checks `peer` first, because packets go there whoever that is. It also limits
     /// the time: this goes on until the peer comes or the future is dropped.
     ///
@@ -200,12 +202,13 @@ impl QuicEndpoint {
     pub async fn accept_peer_behind_router(
         &self,
         peer: SocketAddr,
-        peer_fingerprint: [u8; 32],
         seen: Option<IpAddr>,
     ) -> AppResult<(Connection, KeyLock)> {
+        let pinned = self.expected_client.read().ok().and_then(|pin| *pin);
+        let pinned = pinned.ok_or_else(|| AppError::Crypto("no peer is pinned".into()))?;
         let open_router = async {
             info!("sending to the peer to open the router; a failed connection here is expected");
-            self.connect(peer, peer_fingerprint).await.ok();
+            self.connect(peer, pinned).await.ok();
             std::future::pending().await
         };
         let is_stranger = |from: IpAddr| !is_open_as_ever(from, seen);
@@ -239,12 +242,11 @@ impl QuicEndpoint {
                 incoming.ignore();
                 continue;
             }
-            let handshake = incoming.into_future();
             let done = if stranger {
-                let done = tokio::time::timeout(STRANGER_LIMIT, handshake).await;
+                let done = tokio::time::timeout(STRANGER_LIMIT, incoming).await;
                 done.unwrap_or(Err(quinn::ConnectionError::TimedOut))
             } else {
-                handshake.await
+                incoming.await
             };
             match done {
                 Ok(conn) => {
