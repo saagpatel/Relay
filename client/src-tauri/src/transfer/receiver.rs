@@ -17,6 +17,7 @@ use crate::protocol::version::{
     is_peer_protocol_compatible, knows_additions, COMPATIBILITY_POLICY, CURRENT_PROTOCOL_VERSION,
 };
 use crate::transfer::progress::{FileOfferInfo, ProgressEvent, ProgressTracker};
+use crate::transfer::unfinished;
 
 /// Run the receiver pipeline over an established transport (QUIC or relay).
 /// `encryption_key` is the raw SPAKE2 output; directional keys are derived here.
@@ -421,6 +422,10 @@ fn validate_offer(files: &[crate::protocol::messages::FileInfo]) -> AppResult<()
     Ok(())
 }
 
+fn reserved() -> AppError {
+    AppError::Transfer("a name was offered that Relay keeps for itself".into())
+}
+
 async fn validate_destinations(
     save_dir: &Path,
     files: &[crate::protocol::messages::FileInfo],
@@ -434,6 +439,9 @@ async fn validate_destinations(
             Some(path) => sanitize_path(path)?,
             None => PathBuf::from(sanitize_filename(&file.name)),
         };
+        if unfinished::is_reserved(&rel) {
+            return Err(reserved());
+        }
         let target = root.join(rel);
         if !seen.insert(target.clone()) {
             return Err(AppError::Transfer(format!(
@@ -450,6 +458,9 @@ async fn validate_destinations(
             return Err(AppError::Transfer(
                 "destination escapes save directory through a symlink".into(),
             ));
+        }
+        if unfinished::leads_into_reserved(&root, &canonical_parent) {
+            return Err(reserved());
         }
         if tokio::fs::symlink_metadata(&target).await.is_ok() {
             return Err(AppError::Transfer(format!(
