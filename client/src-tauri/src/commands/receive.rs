@@ -10,6 +10,7 @@ use crate::crypto::spake::KeyExchange;
 use crate::network::lock::{KeyLock, KxPolicy};
 use crate::network::quic::QuicEndpoint;
 use crate::network::relay::RelayStream;
+use crate::network::secure::{source_wait, within, within_idle_limit};
 use crate::network::signaling::{PeerInfo, SignalingClient};
 use crate::network::transport::Transport;
 use crate::transfer::code::TransferCode;
@@ -162,10 +163,11 @@ pub async fn run_receive_with_signaling(
     let peer_info = signaling.wait_for_peer().await?;
     info!("receive: sender discovered via signaling");
 
-    // 4. SPAKE2 key exchange
+    // 4. SPAKE2 key exchange. Both programs are there now, so from here on a
+    // silent network ends the attempt.
     let key_exchange = KeyExchange::new(code);
     let outbound = key_exchange.outbound_message().to_vec();
-    let peer_spake2 = signaling.exchange_spake2(&outbound).await?;
+    let peer_spake2 = within_idle_limit(signaling.exchange_spake2(&outbound)).await?;
     let encryption_key = key_exchange.finish(&peer_spake2)?;
     info!("receive: SPAKE2 key exchange complete");
 
@@ -173,9 +175,10 @@ pub async fn run_receive_with_signaling(
     let quic = QuicEndpoint::with_policy(0, policy).await?;
     // The sender's certificate fingerprint, authenticated by key confirmation;
     // the QUIC connection below accepts only that certificate.
-    let peer_fingerprint = signaling
-        .exchange_cert_fingerprint(&quic.cert_fingerprint(), &encryption_key)
-        .await?;
+    let peer_fingerprint = within_idle_limit(
+        signaling.exchange_cert_fingerprint(&quic.cert_fingerprint(), &encryption_key),
+    )
+    .await?;
     info!("receive: cert fingerprint exchange complete");
 
     // 6. Try QUIC connection to sender, fall back to relay on timeout/failure.
@@ -199,9 +202,12 @@ pub async fn run_receive_with_signaling(
 
                     announce_connection(&progress_tx, &session_id, "receive", false, lock);
 
-                    let (send, recv) = conn.accept_bi().await.map_err(|e| {
-                        crate::error::AppError::Network(format!("failed to accept stream: {e}"))
-                    })?;
+                    let (send, recv) = within(source_wait(), async {
+                        conn.accept_bi().await.map_err(|e| {
+                            crate::error::AppError::Network(format!("failed to accept stream: {e}"))
+                        })
+                    })
+                    .await?;
                     Transport::Direct { send, recv }
                 }
                 Ok(Err(e)) => {

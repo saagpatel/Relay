@@ -7,11 +7,11 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 
 use crate::crypto::aes_gcm::ChunkDecryptor;
-use crate::crypto::session_keys::Role;
+use crate::crypto::session_keys::{Role, SessionKeys};
 use crate::error::{AppError, AppResult};
-use crate::network::secure::SecureChannel;
+use crate::network::secure::{source_wait, SecureChannel};
 use crate::network::transport::Transport;
-use crate::protocol::messages::PeerMessage;
+use crate::protocol::messages::{short_reason, PeerMessage};
 use crate::protocol::reassembler::FileReassembler;
 use crate::protocol::version::{
     is_peer_protocol_compatible, COMPATIBILITY_POLICY, CURRENT_PROTOCOL_VERSION,
@@ -29,11 +29,64 @@ pub async fn run_receive(
     accept_rx: oneshot::Receiver<bool>,
     cancel: tokio_util::sync::CancellationToken,
 ) -> AppResult<()> {
-    info!("receiver: waiting for file offer");
     // Frames from the sender open only under the sender->receiver key, in order;
     // anything forged, replayed or reflected aborts the transfer (protocol 3.0.0).
     let (mut channel, keys) =
         SecureChannel::from_shared(transport, &encryption_key, Role::Receiver)?;
+    let result = receive_files(
+        &mut channel,
+        &keys,
+        session_id,
+        save_dir,
+        progress_tx,
+        accept_rx,
+        cancel,
+    )
+    .await;
+    if let Err(e) = &result {
+        if let Some(reason) = reason_for_sender(e) {
+            let note = PeerMessage::Cancel { reason };
+            let told = channel.send(&note);
+            tokio::time::timeout(PARTING_WAIT, told).await.ok();
+        }
+        channel.linger(PARTING_WAIT).await;
+    }
+    result
+}
+
+/// How long a receiver that stops on an error stays to tell the sender.
+const PARTING_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What to tell the sender when the receiver stops, if there is anything to
+/// tell. The sender is another person: no paths or system messages of this
+/// computer go out.
+fn reason_for_sender(err: &AppError) -> Option<String> {
+    match err {
+        // The sender knows already, or there is nobody left to tell.
+        AppError::Cancelled | AppError::ConnectionLost => None,
+        AppError::IdleTimeout(secs) => {
+            Some(format!("the receiver heard nothing for {secs} seconds"))
+        }
+        AppError::Transfer(m) if m.starts_with("destination already exists") => {
+            Some("a file with this name is already there".into())
+        }
+        AppError::Io(e) if e.kind() == std::io::ErrorKind::StorageFull => {
+            Some("the receiver's disk is full".into())
+        }
+        _ => Some("the receiver stopped because of an error, shown on its screen".into()),
+    }
+}
+
+async fn receive_files(
+    channel: &mut SecureChannel<'_>,
+    keys: &SessionKeys,
+    session_id: String,
+    save_dir: PathBuf,
+    progress_tx: mpsc::UnboundedSender<ProgressEvent>,
+    accept_rx: oneshot::Receiver<bool>,
+    cancel: tokio_util::sync::CancellationToken,
+) -> AppResult<()> {
+    info!("receiver: waiting for file offer");
     progress_tx
         .send(ProgressEvent::StateChanged {
             session_id: session_id.clone(),
@@ -42,7 +95,7 @@ pub async fn run_receive(
         .ok();
 
     // Receive file offer
-    let offer = channel.recv().await?;
+    let offer = channel.recv_within(source_wait()).await?;
     let files = match offer {
         PeerMessage::FileOffer {
             protocol_version,
@@ -80,37 +133,43 @@ pub async fn run_receive(
         })
         .ok();
 
-    // Wait for user acceptance
-    let accepted = tokio::select! {
-        result = accept_rx => result.unwrap_or(false),
-        _ = cancel.cancelled() => false,
+    // Wait for the person, then look at every destination. That can take a while
+    // for many files on a network drive, so it comes before the accept: until
+    // then the sender waits as long as for a person, and no data is on its way.
+    let answer = async {
+        if !accept_rx.await.unwrap_or(false) {
+            return Ok(None);
+        }
+        progress_tx
+            .send(ProgressEvent::StateChanged {
+                session_id: session_id.clone(),
+                state: "transferring".into(),
+            })
+            .ok();
+        validate_destinations(&save_dir, &files).await.map(Some)
     };
-
-    if !accepted {
+    let destinations = tokio::select! {
+        answer = answer => answer?,
+        _ = cancel.cancelled() => None,
+    };
+    let Some(destinations) = destinations else {
         channel.send(&PeerMessage::FileDecline).await?;
         return Err(AppError::Cancelled);
-    }
-
+    };
     channel.send(&PeerMessage::FileAccept).await?;
-    progress_tx
-        .send(ProgressEvent::StateChanged {
-            session_id: session_id.clone(),
-            state: "transferring".into(),
-        })
-        .ok();
 
     let total_bytes: u64 = files.iter().map(|f| f.size).sum();
     let mut tracker = ProgressTracker::new(total_bytes);
 
-    let destinations = validate_destinations(&save_dir, &files).await?;
     let mut reassemblers: Vec<Option<FileReassembler>> = (0..files.len()).map(|_| None).collect();
     let mut next_chunk = vec![0u32; files.len()];
     let mut verified = vec![false; files.len()];
+    let mut missing = files.len();
 
-    // Receive chunks until TransferComplete
-    loop {
+    // Receive until every offered file is verified and saved
+    while missing > 0 {
         let msg = tokio::select! {
-            result = channel.recv() => result?,
+            result = channel.recv_within(source_wait()) => result?,
             _ = cancel.cancelled() => {
                 channel.send(&PeerMessage::Cancel {
                     reason: "cancelled by receiver".into(),
@@ -193,11 +252,17 @@ pub async fn run_receive(
                     .ok_or_else(|| AppError::Transfer("file already completed".into()))?;
                 reassembler.verify(&sha256, files[idx].size).await?;
                 verified[idx] = true;
+                missing -= 1;
                 info!("receiver: file '{}' verified", files[idx].name);
 
-                channel
+                let told = channel
                     .send(&PeerMessage::FileVerified { file_index })
-                    .await?;
+                    .await;
+                // With every file saved, a connection that dies here takes
+                // nothing away from this side.
+                if missing > 0 {
+                    told?;
+                }
 
                 progress_tx
                     .send(ProgressEvent::FileCompleted {
@@ -207,11 +272,12 @@ pub async fn run_receive(
                     .ok();
             }
             PeerMessage::TransferComplete => {
-                require_all_verified(&verified)?;
-                info!("receiver: transfer complete");
-                break;
+                return Err(AppError::Transfer(
+                    "TransferComplete received before every file was verified".into(),
+                ));
             }
             PeerMessage::Cancel { reason } => {
+                let reason = short_reason(&reason);
                 warn!("receiver: sender cancelled: {reason}");
                 return Err(AppError::Transfer(format!("sender cancelled: {reason}")));
             }
@@ -223,6 +289,7 @@ pub async fn run_receive(
         }
     }
 
+    info!("receiver: transfer complete");
     progress_tx
         .send(ProgressEvent::TransferComplete {
             session_id,
@@ -233,6 +300,9 @@ pub async fn run_receive(
         })
         .ok();
 
+    // Everything is saved, so nothing that happens now changes the result. The
+    // sender's goodbye is only awaited so that closing does not cut it off.
+    channel.recv().await.ok();
     Ok(())
 }
 
@@ -375,16 +445,6 @@ fn checked_file_mut<T>(files: &mut [T], index: u16) -> AppResult<&mut T> {
         .ok_or_else(|| AppError::Transfer(format!("invalid file index: {index}")))
 }
 
-fn require_all_verified(verified: &[bool]) -> AppResult<()> {
-    if verified.iter().all(|done| *done) {
-        Ok(())
-    } else {
-        Err(AppError::Transfer(
-            "TransferComplete received before every file was verified".into(),
-        ))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -503,8 +563,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_early_transfer_complete() {
-        assert!(require_all_verified(&[true, false]).is_err());
-        assert!(require_all_verified(&[true, true]).is_ok());
+    fn the_sender_is_never_told_a_path_of_this_computer() {
+        let existing = AppError::Transfer("destination already exists: /home/ada/x".into());
+        let told = reason_for_sender(&existing).unwrap();
+        assert!(!told.contains("ada"), "{told}");
+        let io = AppError::Io(std::io::Error::other("/home/ada/x: disk full"));
+        assert!(!reason_for_sender(&io).unwrap().contains("ada"));
+        assert!(reason_for_sender(&AppError::ConnectionLost).is_none());
     }
 }

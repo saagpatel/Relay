@@ -57,13 +57,18 @@ pub struct FileInfo {
 /// well under 4 MiB.
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
+/// The reason in a peer's `Cancel`, cut to a length that fits on the screen.
+pub fn short_reason(reason: &str) -> String {
+    reason.chars().take(200).collect()
+}
+
 /// Read one length-prefixed frame (a sealed PeerMessage) from a QUIC stream.
 pub async fn read_frame(stream: &mut RecvStream) -> AppResult<Vec<u8>> {
     let mut len_buf = [0u8; 4];
     stream
         .read_exact(&mut len_buf)
         .await
-        .map_err(|e| AppError::Network(format!("failed to read message length: {e}")))?;
+        .map_err(|e| lost("read message length", e))?;
 
     let len = u32::from_be_bytes(len_buf) as usize;
     if len > MAX_FRAME_BYTES {
@@ -76,7 +81,7 @@ pub async fn read_frame(stream: &mut RecvStream) -> AppResult<Vec<u8>> {
     stream
         .read_exact(&mut payload)
         .await
-        .map_err(|e| AppError::Network(format!("failed to read message payload: {e}")))?;
+        .map_err(|e| lost("read message payload", e))?;
     Ok(payload)
 }
 
@@ -87,12 +92,18 @@ pub async fn write_frame(stream: &mut SendStream, frame: &[u8]) -> AppResult<()>
     stream
         .write_all(&len.to_be_bytes())
         .await
-        .map_err(|e| AppError::Network(format!("failed to write message length: {e}")))?;
+        .map_err(|e| lost("write message length", e))?;
     stream
         .write_all(frame)
         .await
-        .map_err(|e| AppError::Network(format!("failed to write message payload: {e}")))?;
+        .map_err(|e| lost("write message payload", e))?;
     Ok(())
+}
+
+/// The connection is gone. The log keeps the detail; people get one clear line.
+fn lost(step: &str, e: impl std::fmt::Display) -> AppError {
+    tracing::debug!("failed to {step}: {e}");
+    AppError::ConnectionLost
 }
 
 #[cfg(test)]

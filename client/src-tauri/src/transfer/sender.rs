@@ -1,17 +1,18 @@
 // Sender pipeline — orchestrates the full send flow.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 use crate::crypto::aes_gcm::ChunkEncryptor;
-use crate::crypto::session_keys::Role;
+use crate::crypto::session_keys::{Role, SessionKeys};
 use crate::error::{AppError, AppResult};
-use crate::network::secure::SecureChannel;
+use crate::network::secure::{accept_wait, verify_wait, SecureChannel};
 use crate::network::transport::Transport;
 use crate::protocol::chunker::FileChunker;
-use crate::protocol::messages::{FileInfo, PeerMessage};
+use crate::protocol::messages::{short_reason, FileInfo, PeerMessage};
 use crate::protocol::version::CURRENT_PROTOCOL_VERSION;
 use crate::transfer::progress::{ProgressEvent, ProgressTracker};
 
@@ -33,6 +34,52 @@ pub async fn run_send(
     // Every peer frame from here on is sealed under the sender->receiver key and
     // opened under the receiver->sender key (protocol 3.0.0).
     let (mut channel, keys) = SecureChannel::from_shared(transport, &encryption_key, Role::Sender)?;
+    let result = send_session(
+        &mut channel,
+        &keys,
+        session_id,
+        files,
+        file_infos,
+        progress_tx,
+        cancel,
+    )
+    .await;
+    match result {
+        // The receiver says why before it closes. That may be waiting unread.
+        Err(AppError::ConnectionLost) => Err(last_word(&mut channel).await),
+        other => other,
+    }
+}
+
+/// The receiver's reason for stopping, if one arrived before the loss.
+async fn last_word(channel: &mut SecureChannel<'_>) -> AppError {
+    let reason = async {
+        loop {
+            match channel.recv().await {
+                Ok(PeerMessage::Cancel { reason }) => break peer_cancelled(&reason),
+                Ok(_) => {}
+                Err(_) => break AppError::ConnectionLost,
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(2), reason)
+        .await
+        .unwrap_or(AppError::ConnectionLost)
+}
+
+fn peer_cancelled(reason: &str) -> AppError {
+    AppError::Transfer(format!("peer cancelled: {}", short_reason(reason)))
+}
+
+async fn send_session(
+    channel: &mut SecureChannel<'_>,
+    keys: &SessionKeys,
+    session_id: String,
+    files: Vec<PathBuf>,
+    file_infos: Vec<FileInfo>,
+    progress_tx: mpsc::UnboundedSender<ProgressEvent>,
+    cancel: tokio_util::sync::CancellationToken,
+) -> AppResult<()> {
     if files.len() > 4096 || files.len() > u16::MAX as usize + 1 || files.len() != file_infos.len()
     {
         return Err(AppError::Transfer("invalid file count".into()));
@@ -63,8 +110,12 @@ pub async fn run_send(
         })
         .await?;
 
-    // Wait for accept/decline
-    let response = channel.recv().await?;
+    // Wait for accept/decline: a person decides, so this wait is long.
+    let response = channel.recv_within(accept_wait()).await;
+    let response = response.map_err(|e| match e {
+        AppError::IdleTimeout(_) => AppError::NoAnswer,
+        e => e,
+    })?;
     match response {
         PeerMessage::FileAccept => {
             info!("sender: peer accepted transfer");
@@ -73,6 +124,7 @@ pub async fn run_send(
             warn!("sender: peer declined transfer");
             return Err(AppError::PeerRejected);
         }
+        PeerMessage::Cancel { reason } => return Err(peer_cancelled(&reason)),
         _ => {
             return Err(AppError::Transfer("unexpected message from peer".into()));
         }
@@ -136,7 +188,8 @@ pub async fn run_send(
             .await?;
 
         // Wait for verification
-        let verify = channel.recv().await?;
+        let size = file_infos[file_index].size;
+        let verify = channel.recv_within(verify_wait(size)).await?;
         match verify {
             PeerMessage::FileVerified {
                 file_index: ack_index,
@@ -150,7 +203,7 @@ pub async fn run_send(
                     .ok();
             }
             PeerMessage::Cancel { reason } => {
-                return Err(AppError::Transfer(format!("peer cancelled: {reason}")));
+                return Err(peer_cancelled(&reason));
             }
             PeerMessage::FileVerified {
                 file_index: ack_index,
@@ -165,15 +218,9 @@ pub async fn run_send(
         }
     }
 
-    // Send transfer complete
-    channel.send(&PeerMessage::TransferComplete).await?;
-
-    // Finish the send side
-    channel.finish_send().await?;
-
-    // Wait briefly for the receiver to process the TransferComplete message
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-
+    // The receiver has confirmed that it verified and saved every file, so the
+    // transfer is done whatever happens now.
+    info!("sender: transfer complete");
     progress_tx
         .send(ProgressEvent::TransferComplete {
             session_id,
@@ -184,6 +231,11 @@ pub async fn run_send(
         })
         .ok();
 
-    info!("sender: transfer complete");
+    // Say goodbye and let the receiver close first: closing too early could cut
+    // the goodbye off on a slow link.
+    if channel.send(&PeerMessage::TransferComplete).await.is_ok() {
+        channel.recv().await.ok();
+    }
+    channel.finish_send().await.ok();
     Ok(())
 }

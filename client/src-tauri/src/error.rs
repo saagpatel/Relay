@@ -45,6 +45,15 @@ pub enum AppError {
     )]
     PostQuantumRequired,
 
+    #[error("The other side went silent for {0} seconds, so the transfer stopped.")]
+    IdleTimeout(u64),
+
+    #[error("No answer came from the other side in time, so the transfer stopped.")]
+    NoAnswer,
+
+    #[error("The connection was lost before the transfer finished.")]
+    ConnectionLost,
+
     #[error("Connection timeout")]
     ConnectionTimeout,
 
