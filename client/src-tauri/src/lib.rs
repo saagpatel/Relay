@@ -11,6 +11,8 @@ use tauri::Manager;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tracing_subscriber::fmt()
+        // Relay's own lines only: they name nobody's address. The network
+        // libraries under it do.
         .with_env_filter("relay=debug")
         .init();
 

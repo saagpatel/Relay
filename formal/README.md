@@ -145,12 +145,17 @@ All three regression tests failed on `f43d036` and pass after the fix.
 - `network/secure.rs`: every `PeerMessage` is sealed with AES-256-GCM under its
   direction key, nonce = per-direction counter. Forged, replayed, reordered,
   reflected or spliced frames fail to open and abort the transfer. A
-  withheld suffix (for example the final `TransferComplete`) is not
-  detected as an error; the receiver simply never completes. The model's
+  withheld suffix is noticed only as silence, which ends the transfer (30
+  seconds for a sender, 5 minutes for a receiver). The receiver completes once
+  every offered file is stored, so it does not depend on the final
+  `TransferComplete`. The model's
   properties are safety properties and say nothing about liveness. The relay
   and the QUIC path now carry only ciphertext, so file names and checksums are
   no longer visible to the relay.
-- `protocol/version.rs`: version 3.0.0; clients refuse 2.x peers and 2.x
+- `protocol/version.rs`: since 3.0.1 the version in the sealed offer selects
+  how the receiver answers (`FileAccept` or `Accepted`). The model has one
+  accept message and does not cover this choice.
+- `protocol/version.rs`: version 3.0.1; clients refuse 2.x peers and 2.x
   servers (the refusal is client-side; `server/handler.go` only stamps 3.0.0
   and does not check client versions). The version is not bound into the key
   schedule; 3.0.0 does not depend on it, since a 2.x peer cannot produce

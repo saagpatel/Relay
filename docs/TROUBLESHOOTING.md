@@ -281,20 +281,6 @@ sudo apt-get install libwebkit2gtk-4.0-dev \
 
 ## Debugging
 
-### Enable Debug Logging
-
-**Server**:
-```bash
-export RUST_LOG=debug
-./relay-server
-```
-
-**Client** (Tauri):
-```bash
-export RUST_LOG=debug
-./relay
-```
-
 ### Network Debugging
 
 **Capture WebSocket traffic**:

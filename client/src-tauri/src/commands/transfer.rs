@@ -1,10 +1,14 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Manager, Runtime};
 use tokio::sync::{oneshot, Mutex};
+use tokio_util::sync::CancellationToken;
 use tracing::info;
 
+use crate::error::{AppError, AppResult};
 use crate::network::lock::KeyLock;
 use crate::transfer::progress::ProgressEvent;
 use crate::transfer::session::TransferSession;
@@ -69,6 +73,29 @@ pub fn announce_connection(
         .ok();
 }
 
+/// How long a cancelled transfer may take to tell the other side.
+const CANCEL_GRACE: Duration = Duration::from_secs(2);
+
+/// Run a transfer until it ends or a person cancels it. After Cancel it gets a
+/// moment to say so to the other side, which would else see a lost connection.
+/// Then it is dropped, whatever it is doing.
+pub async fn until_cancelled(
+    cancel: CancellationToken,
+    transfer: impl Future<Output = AppResult<()>>,
+) -> AppResult<()> {
+    tokio::pin!(transfer);
+    tokio::select! {
+        result = &mut transfer => result,
+        _ = cancel.cancelled() => {
+            match tokio::time::timeout(CANCEL_GRACE, transfer).await {
+                // It had finished before it heard of the wish.
+                Ok(Ok(())) => Ok(()),
+                _ => Err(AppError::Cancelled),
+            }
+        }
+    }
+}
+
 /// Create the default stores to be managed by Tauri.
 pub fn create_stores() -> (SessionStore, AcceptChannelStore) {
     (
@@ -90,7 +117,10 @@ pub async fn remove_session(
 
 /// Cancel an active transfer.
 #[tauri::command]
-pub async fn cancel_transfer(app: AppHandle, session_id: String) -> Result<(), String> {
+pub async fn cancel_transfer<R: Runtime>(
+    app: AppHandle<R>,
+    session_id: String,
+) -> Result<(), String> {
     let store = app.state::<SessionStore>().inner().clone();
     let sessions = store.lock().await;
 
@@ -132,6 +162,24 @@ mod tests {
         let relayed = announced(true, KeyLock::PostQuantum);
         assert_eq!(relayed["connection_type"], "relay");
         assert_eq!(relayed["lock"], "classical");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_transfer_gets_a_moment_and_no_more() {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let done = until_cancelled(cancel.clone(), async { Ok(()) }).await;
+        assert!(done.is_ok());
+        let quick = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Err(AppError::ConnectionLost)
+        };
+        let quick = until_cancelled(cancel.clone(), quick).await;
+        assert!(matches!(quick, Err(AppError::Cancelled)), "{quick:?}");
+        let started = std::time::Instant::now();
+        let stuck = until_cancelled(cancel, std::future::pending()).await;
+        assert!(matches!(stuck, Err(AppError::Cancelled)), "{stuck:?}");
+        assert!(started.elapsed() < CANCEL_GRACE * 2);
     }
 
     #[tokio::test]
