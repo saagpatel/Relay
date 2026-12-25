@@ -40,7 +40,7 @@ func TestLoadConfigFromEnvOverrides(t *testing.T) {
 	t.Setenv("RELAY_MAX_SESSIONS", "25")
 	t.Setenv("RELAY_SESSION_TTL", "45m")
 	t.Setenv("RELAY_RATE_LIMIT", "2048")
-	t.Setenv("RELAY_STUN_ADDR", ":3478")
+	t.Setenv("RELAY_STUN_ADDR", "192.0.2.7:3478")
 
 	cfg, err := loadConfigFromEnv()
 	if err != nil {
@@ -59,7 +59,7 @@ func TestLoadConfigFromEnvOverrides(t *testing.T) {
 	if cfg.RelayRateLimit != 2048 {
 		t.Fatalf("expected env relay limit, got %d", cfg.RelayRateLimit)
 	}
-	if cfg.StunAddr != ":3478" {
+	if cfg.StunAddr != "192.0.2.7:3478" {
 		t.Fatalf("expected env address responder, got %q", cfg.StunAddr)
 	}
 }

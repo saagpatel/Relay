@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"net"
 	"net/netip"
 	"strings"
@@ -156,101 +155,45 @@ func TestAddressLimiter(t *testing.T) {
 	})
 }
 
-// A connected client only takes an answer that comes from the address it asked.
-func TestAnswersComeFromTheAddressThatWasAsked(t *testing.T) {
-	taken, err := net.ListenUDP("udp", &net.UDPAddr{})
-	if err != nil {
-		t.Fatal(err)
+func TestResponderAddresses(t *testing.T) {
+	got, err := responderAddresses("192.0.2.7:3478, [2001:db8::7]:3479")
+	if err != nil || len(got) != 2 || got[0].String() != "192.0.2.7:3478" || got[1].String() != "[2001:db8::7]:3479" {
+		t.Fatalf("got %v, %v", got, err)
 	}
-	port := taken.LocalAddr().(*net.UDPAddr).Port
-	_ = taken.Close()
+	for _, setting := range []string{":3478", "0.0.0.0:3478", "[::]:3478", "192.0.2.7:0", "192.0.2.7", "192.0.2.7:3478,", "192.0.2.7:3478,:3478"} {
+		if got, err := responderAddresses(setting); err == nil {
+			t.Errorf("%q must be refused, got %v", setting, got)
+		}
+	}
+}
 
+// The whole way from the setting to an answer, for two addresses at once.
+func TestTheSettingOpensEveryAddressInIt(t *testing.T) {
+	var free []string
+	for _, local := range []string{"127.0.0.1:0", "[::1]:0"} {
+		taken, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(netip.MustParseAddrPort(local)))
+		if err != nil {
+			t.Skipf("this machine has no %s: %v", local, err)
+		}
+		free = append(free, taken.LocalAddr().String())
+		_ = taken.Close()
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if err := startAddressResponder(ctx, fmt.Sprintf(":%d", port)); err != nil {
+	if err := startAddressResponder(ctx, strings.Join(free, ",")); err != nil {
 		t.Fatal(err)
 	}
-	addresses, err := responderAddresses(fmt.Sprintf(":%d", port))
-	if err != nil || len(addresses) == 0 {
-		t.Fatalf("no local address to ask: %v", err)
-	}
-	for _, address := range addresses {
-		client, err := net.DialUDP("udp", nil, address)
+	for _, address := range free {
+		client, err := net.Dial("udp", address)
 		if err != nil {
-			t.Fatalf("%s: %v", address, err)
+			t.Fatal(err)
 		}
-		// Ask again after silence, as clients do: a system firewall may hold
-		// the first packets to a program it has not seen before.
-		answered := false
-		for try := 0; try < 20 && !answered; try++ {
-			_, _ = client.Write(mustHex(t, stunVectorRequest))
-			_ = client.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-			_, err := client.Read(make([]byte, 128))
-			answered = err == nil
-		}
-		if !answered {
-			t.Errorf("no answer from %s", address)
+		_, _ = client.Write(mustHex(t, stunVectorRequest))
+		_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err := client.Read(make([]byte, 128)); err != nil {
+			t.Errorf("no answer from %s: %v", address, err)
 		}
 		_ = client.Close()
-	}
-}
-
-func TestWildcardAddresses(t *testing.T) {
-	var found []net.Addr
-	for _, text := range []string{
-		"127.0.0.1/8", "::1/128", "192.0.2.7/24", "2001:db8::7/64",
-		"192.0.2.7/32", "2001:db8::7/128", // the same ones on a second interface
-		"169.254.10.1/16", "fe80::1/64", // link-local
-	} {
-		ip, network, err := net.ParseCIDR(text)
-		if err != nil {
-			t.Fatal(err)
-		}
-		found = append(found, &net.IPNet{IP: ip, Mask: network.Mask})
-	}
-	found = append(found, &net.TCPAddr{IP: net.ParseIP("192.0.2.9")})
-
-	tests := []struct{ host, want string }{
-		{"", "127.0.0.1:3478 [::1]:3478 192.0.2.7:3478 [2001:db8::7]:3478"},
-		{"0.0.0.0", "127.0.0.1:3478 192.0.2.7:3478"},
-		{"::", "[::1]:3478 [2001:db8::7]:3478"},
-	}
-	for _, test := range tests {
-		var got []string
-		for _, address := range wildcardAddresses(test.host, 3478, found) {
-			got = append(got, address.String())
-		}
-		if strings.Join(got, " ") != test.want {
-			t.Errorf("host %q:\n got %s\nwant %s", test.host, strings.Join(got, " "), test.want)
-		}
-	}
-}
-
-func TestResponderAddressesReadsTheSetting(t *testing.T) {
-	named, err := responderAddresses("192.0.2.7:3478")
-	if err != nil || len(named) != 1 || named[0].String() != "192.0.2.7:3478" {
-		t.Fatalf("an address that is named is used as it is, got %v, %v", named, err)
-	}
-	families := func(setting string) (four, six bool) {
-		t.Helper()
-		list, err := responderAddresses(setting)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, address := range list {
-			if address.IP.To4() != nil {
-				four = true
-			} else {
-				six = true
-			}
-		}
-		return four, six
-	}
-	if _, six := families("0.0.0.0:3478"); six {
-		t.Error("0.0.0.0 must not open IPv6")
-	}
-	if four, _ := families("[::]:3478"); four {
-		t.Error("[::] must not open IPv4")
 	}
 }
 
@@ -301,7 +244,7 @@ func TestAddressResponderOverRealSockets(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			ended := make(chan error, 1)
-			limiter := newAddressLimiter(3, 100)
+			limiter := newAddressLimiter(4, 100)
 			limiter.window = time.Minute // longer than the test
 			go func() { ended <- serveAddresses(ctx, conn, limiter) }()
 
@@ -329,8 +272,16 @@ func TestAddressResponderOverRealSockets(t *testing.T) {
 			if got, want := ask(request), stunReply(request, me); !bytes.Equal(got, want) {
 				t.Fatalf("got %x, want %x", got, want)
 			}
-			oversized := append(mustHex(t, stunVectorRequest), make([]byte, 600)...)
-			binary.BigEndian.PutUint16(oversized[2:], 600)
+			// An optional attribute of 600 bytes: large, but it fits every IPv6 packet.
+			large := append(mustHex(t, stunVectorRequest), mustHex(t, "80220258")...)
+			large = append(large, make([]byte, 600)...)
+			binary.BigEndian.PutUint16(large[2:], 604)
+			if got, want := ask(large), stunReply(large, me); want == nil || !bytes.Equal(got, want) {
+				t.Fatalf("a large request: got %x, want %x", got, want)
+			}
+			oversized := append(mustHex(t, stunVectorRequest), mustHex(t, "80220800")...)
+			oversized = append(oversized, make([]byte, 2048)...)
+			binary.BigEndian.PutUint16(oversized[2:], 2052)
 			for range 2 * stunReadAttempts {
 				if _, err := client.Write(oversized); err != nil {
 					t.Fatal(err)
@@ -340,7 +291,7 @@ func TestAddressResponderOverRealSockets(t *testing.T) {
 			if n, err := client.Read(make([]byte, 128)); err == nil {
 				t.Fatalf("expected silence for oversized requests, got %d bytes", n)
 			}
-			// The limit here is three answers, and one has been given. All
+			// The limit here is four answers, and two have been given. All
 			// requests go out at once, well inside the same window.
 			for range 5 {
 				if _, err := client.Write(request); err != nil {

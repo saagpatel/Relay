@@ -24,7 +24,7 @@ The server reads these environment variables. Command-line flags override the en
 | `RELAY_MAX_SESSIONS` | `1000` | `--max-sessions` | Maximum concurrent sessions |
 | `RELAY_SESSION_TTL` | `10m` | `--session-ttl` | Session lifetime, as a Go duration |
 | `RELAY_RATE_LIMIT` | `10485760` | `--relay-rate-limit` | Relay bandwidth limit in bytes per second |
-| `RELAY_STUN_ADDR` | empty, off | `--stun-addr` | UDP address of the address responder, for example `:3478` |
+| `RELAY_STUN_ADDR` | empty, off | `--stun-addr` | UDP addresses of the address responder, for example `192.0.2.7:3478` |
 
 Example:
 
@@ -45,7 +45,7 @@ With `RELAY_STUN_ADDR` set, the server also answers over UDP. It tells a client 
 - The host must let UDP in on that port. An HTTP reverse proxy does not forward UDP, so clients reach this port directly.
 - In each one-second window a source gets at most 10 answers, and the server gives at most 2,000 in all. Anything else is dropped without an answer. Someone who forges many senders can use up those 2,000, and then real clients wait for the next window or use the relay.
 - It never logs or stores client addresses. It holds the ones from the current one-second window in memory, only to count answers, and forgets them when the window ends.
-- With `:3478` it listens on each address the machine has when it starts, except link-local ones, so an answer always comes from the address that was asked. `0.0.0.0:3478` does the same for IPv4 only and `[::]:3478` for IPv6 only. Restart the server after its addresses change, or name one address, such as `192.0.2.7:3478`. Some hosts want UDP on one address of their own; use the one they name.
+- Name the address to listen on, or several with commas between them: `192.0.2.7:3478,[2001:db8::7]:3478`. The server does not start with `:3478` or `0.0.0.0:3478`, because an answer could then leave from another address than the one that was asked, and the client would drop it. In a container, name the container's own address or host name. Some hosts want UDP on one address of their own; use the one they name.
 - A request with an attribute that the server is required to understand gets the standard's error 420, because it understands none.
 
 ## Health check

@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"time"
 )
@@ -28,7 +29,7 @@ const (
 	stunUnknownAttrs    = 0x000a
 	stunXorMappedAddr   = 0x0020
 	stunOptional        = 0x8000 // attributes from here on may be ignored
-	stunMaxRequestBytes = 548    // the largest request STUN allows without knowing the path
+	stunMaxRequestBytes = 1232   // what fits in every IPv6 packet; IPv4 clients send less
 
 	stunRepliesPerSource = 10   // in each one-second window
 	stunRepliesInAll     = 2000 // the same, which also bounds the memory for counting
@@ -212,59 +213,32 @@ type addressConn interface {
 	Close() error
 }
 
-// wildcardAddresses picks the addresses to listen on when none is named: every
-// one the machine has, each by itself. An answer sent from a socket for all of
-// them can leave from another address than the one that was asked, and the
-// client drops it. host is "" for both families, "0.0.0.0" or "::" for one.
-// Link-local addresses are left out: nobody outside can ask there.
-func wildcardAddresses(host string, port int, found []net.Addr) []*net.UDPAddr {
-	var list []*net.UDPAddr
-	taken := make(map[netip.Addr]bool)
-	for _, one := range found {
-		network, ok := one.(*net.IPNet)
-		if !ok {
-			continue
-		}
-		address, ok := netip.AddrFromSlice(network.IP)
-		address = address.Unmap()
-		wanted := host == "" || address.Is4() == (host == "0.0.0.0")
-		if !ok || !wanted || taken[address] || address.IsLinkLocalUnicast() {
-			continue
-		}
-		taken[address] = true
-		list = append(list, net.UDPAddrFromAddrPort(netip.AddrPortFrom(address, uint16(port))))
-	}
-	return list
-}
-
-// responderAddresses turns the setting into the addresses to listen on.
+// responderAddresses reads one or more addresses with a comma between them.
+// Each must name one address of this machine. A socket for "every address" can
+// answer from another one than the one that was asked, and the client would
+// drop that answer.
 func responderAddresses(setting string) ([]*net.UDPAddr, error) {
-	asked, err := net.ResolveUDPAddr("udp", setting)
-	if err != nil {
-		return nil, err
-	}
-	host := ""
-	if asked.IP != nil {
-		if !asked.IP.IsUnspecified() {
-			return []*net.UDPAddr{asked}, nil
+	var list []*net.UDPAddr
+	for _, one := range strings.Split(setting, ",") {
+		address, err := net.ResolveUDPAddr("udp", strings.TrimSpace(one))
+		if err != nil {
+			return nil, err
 		}
-		host = asked.IP.String()
+		if address.IP == nil || address.IP.IsUnspecified() || address.Port == 0 {
+			return nil, fmt.Errorf("%q must name one address and a port, such as 192.0.2.7:3478", one)
+		}
+		list = append(list, address)
 	}
-	found, err := net.InterfaceAddrs()
-	if err != nil {
-		return nil, err
-	}
-	return wildcardAddresses(host, asked.Port, found), nil
+	return list, nil
 }
 
-// startAddressResponder listens on addr, or does nothing when addr is empty.
-// Without a host in addr it listens on every address the machine has now; one
-// that appears later needs a restart.
-func startAddressResponder(ctx context.Context, addr string) error {
-	if addr == "" {
+// startAddressResponder listens on the addresses in setting, or does nothing
+// when it is empty.
+func startAddressResponder(ctx context.Context, setting string) error {
+	if setting == "" {
 		return nil
 	}
-	addresses, err := responderAddresses(addr)
+	addresses, err := responderAddresses(setting)
 	if err != nil {
 		return err
 	}
@@ -279,10 +253,7 @@ func startAddressResponder(ctx context.Context, addr string) error {
 		}
 		conns = append(conns, conn)
 	}
-	if len(conns) == 0 {
-		return errors.New("this machine has no address to listen on")
-	}
-	log.Printf("Address responder (STUN) listening on udp %s, on %d local addresses", addr, len(conns))
+	log.Printf("Address responder (STUN) listening on udp %s", setting)
 	limiter := newAddressLimiter(stunRepliesPerSource, stunRepliesInAll)
 	for _, conn := range conns {
 		go func() {
