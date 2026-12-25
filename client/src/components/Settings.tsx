@@ -1,10 +1,17 @@
-import { settings, updateSetting } from "../stores/settings";
+import { Show, createSignal } from "solid-js";
+import {
+  settings,
+  setRequirePostQuantum,
+  updateSetting,
+} from "../stores/settings";
 
 interface Props {
   onClose: () => void;
 }
 
 export default function Settings(props: Props) {
+  const [saveFailed, setSaveFailed] = createSignal(false);
+
   return (
     <div class="w-full max-w-md space-y-6">
       <div class="flex items-center justify-between">
@@ -41,6 +48,35 @@ export default function Settings(props: Props) {
             class="w-full px-3 py-2 text-sm bg-[#1e1e1e] border border-[#333] rounded-lg focus:border-[#3b82f6] focus:outline-none"
             placeholder="System Downloads folder"
           />
+        </div>
+
+        <div class="space-y-2">
+          <label class="flex items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              checked={settings.requirePostQuantum}
+              onChange={(e) => {
+                const wanted = e.currentTarget.checked;
+                const saved = setRequirePostQuantum(wanted);
+                if (!saved) e.currentTarget.checked = settings.requirePostQuantum;
+                setSaveFailed(!saved);
+              }}
+            />
+            Require post-quantum lock
+          </label>
+          <p class="text-xs text-[#a0a0a0]">
+            Off by default. When on, Relay connects only with the post-quantum
+            lock. If the other copy is older, or this network blocks direct
+            connections, the transfer stops before anything is sent. The relay
+            is never used, because it uses the older lock. A change applies
+            from the next transfer. One that has started, or whose code waits,
+            keeps the rule it began with.
+          </p>
+          <Show when={saveFailed()}>
+            <p role="alert" class="text-xs text-red-400">
+              This setting could not be saved, so it was not changed.
+            </p>
+          </Show>
         </div>
 
         <div class="space-y-2">
