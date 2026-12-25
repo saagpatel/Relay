@@ -1,4 +1,4 @@
-import { Show, createSignal } from "solid-js";
+import { Show, onCleanup } from "solid-js";
 import { open } from "@tauri-apps/plugin-dialog";
 import { transfer, setTransfer } from "../stores/transfer";
 import { lockRule } from "../stores/lock-rule";
@@ -15,14 +15,17 @@ export default function SendView() {
   // flight when the user clicks again or goes Back.
   // Invalidated on unmount too, so Escape or Settings mid-start is safe.
   const guard = useStartGuard();
-  const [starting, setStarting] = createSignal(false);
+  // While a start is on its way, its files are fixed: no new choice and no drop.
+  const starting = () => transfer.starting;
+  const setStarting = (on: boolean) => setTransfer("starting", on);
+  onCleanup(() => setStarting(false));
 
   async function selectFiles() {
     const selected = await open({
       multiple: true,
       directory: false,
     });
-    if (selected) {
+    if (selected && !starting()) {
       const paths = Array.isArray(selected) ? selected : [selected];
       setTransfer("selectedFiles", [...transfer.selectedFiles, ...paths]);
     }
@@ -33,7 +36,7 @@ export default function SendView() {
       multiple: false,
       directory: true,
     });
-    if (selected) {
+    if (selected && !starting()) {
       const path = Array.isArray(selected) ? selected[0] : selected;
       setTransfer("selectedFiles", [...transfer.selectedFiles, path]);
     }
@@ -48,12 +51,9 @@ export default function SendView() {
     // startSession cancels that session and calls neither apply nor fail.
     await startSession(
       guard,
-      () =>
-        startSend(
-          transfer.selectedFiles,
-          settings.signalServerUrl || undefined
-        ),
+      startSend,
       {
+        values: [transfer.selectedFiles, settings.signalServerUrl || undefined],
         ready: lockRule.settled,
         apply: (session, answer) => {
           setTransfer({
@@ -87,8 +87,9 @@ export default function SendView() {
 
           <div class="flex gap-3">
             <button
-              class="flex-1 py-12 border-2 border-dashed border-[#333] hover:border-[#3b82f6] rounded-xl text-[#a0a0a0] hover:text-white transition-colors"
+              class="flex-1 py-12 border-2 border-dashed border-[#333] hover:border-[#3b82f6] rounded-xl text-[#a0a0a0] hover:text-white disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
               onClick={selectFiles}
+              disabled={starting()}
             >
               <div class="space-y-2">
                 <p class="text-lg">Select Files</p>
@@ -97,8 +98,9 @@ export default function SendView() {
             </button>
 
             <button
-              class="flex-1 py-12 border-2 border-dashed border-[#333] hover:border-[#3b82f6] rounded-xl text-[#a0a0a0] hover:text-white transition-colors"
+              class="flex-1 py-12 border-2 border-dashed border-[#333] hover:border-[#3b82f6] rounded-xl text-[#a0a0a0] hover:text-white disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
               onClick={selectFolder}
+              disabled={starting()}
             >
               <div class="space-y-2">
                 <p class="text-lg">Select Folder</p>

@@ -16,6 +16,7 @@ function screen() {
     cancelled,
     errors,
     on: {
+      values: [],
       ready: async () => {},
       apply: (session) => Object.assign(state, session),
       cancel: async (id) => cancelled.push(id),
@@ -131,4 +132,19 @@ test("nothing is started when it does not get ready, or was left before", async 
   const guard = createStartGuard();
   await startSession(guard, start, { ...on, ready: async () => guard.invalidate() });
   assert.deepEqual([starts, errors.length, cancelled, state.sessionId], [0, 1, [], "old"]);
+});
+
+test("a start gets the values of the moment it was asked for", async () => {
+  const { on } = screen();
+  const files = ["one", "two"];
+  const values = [files, "ws://first"];
+  const got = [];
+  const start = async (...args) => (got.push(...args), "s1");
+  const ready = async () => {
+    // The screen changes while the start waits.
+    files.splice(0, 2, "three");
+    values[1] = "ws://second";
+  };
+  await startSession(createStartGuard(), start, { ...on, values, ready });
+  assert.deepEqual(got, [["one", "two"], "ws://first"]);
 });
