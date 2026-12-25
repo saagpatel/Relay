@@ -2,10 +2,8 @@
 // QUIC, checking which lock each side reports and that "Require post-quantum
 // lock" refuses an older peer without falling back to the relay.
 //
-// A peer on the older lock is Relay's own endpoint restricted to X25519
-// (`KxPolicy::ClassicalOnly`), which offers exactly what a build from before
-// the hybrid group offers.
-// Needs the Go signaling server, like signaling_e2e.rs.
+// An older peer is Relay's own endpoint restricted to X25519
+// (`KxPolicy::ClassicalOnly`). Needs the Go signaling server.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
