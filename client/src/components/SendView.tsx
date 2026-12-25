@@ -57,7 +57,7 @@ export default function SendView() {
 
           <div class="flex gap-3">
             <button
-              class="flex-1 py-12 border-2 border-dashed border-[#333] hover:border-[#3b82f6] rounded-xl text-[#a0a0a0] hover:text-white disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+              class="flex-1 py-12 border-2 border-dashed border-line hover:border-focus rounded-xl text-muted hover:text-fg disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
               onClick={() => select(false)}
               disabled={starting()}
             >
@@ -68,7 +68,7 @@ export default function SendView() {
             </button>
 
             <button
-              class="flex-1 py-12 border-2 border-dashed border-[#333] hover:border-[#3b82f6] rounded-xl text-[#a0a0a0] hover:text-white disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+              class="flex-1 py-12 border-2 border-dashed border-line hover:border-focus rounded-xl text-muted hover:text-fg disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
               onClick={() => select(true)}
               disabled={starting()}
             >
@@ -88,13 +88,13 @@ export default function SendView() {
             />
             <div>
               <button
-                class="w-full py-3 bg-[#3b82f6] hover:bg-[#2563eb] disabled:opacity-40 disabled:cursor-not-allowed rounded-lg font-semibold transition-colors"
+                class="w-full py-3 bg-accent hover:bg-accent-strong text-on-accent disabled:opacity-40 disabled:cursor-not-allowed rounded-lg font-semibold transition-colors"
                 onClick={handleSend}
                 disabled={starting()}
               >
                 {starting() ? "Starting..." : "Start Sending"}
               </button>
-              <p role="status" class="text-sm text-[#a0a0a0]">
+              <p role="status" class="text-sm text-muted">
                 <Show when={transfer.starting === "refused"}>
                   <span class="block pt-2">The files of this transfer are fixed.</span>
                 </Show>
@@ -103,7 +103,7 @@ export default function SendView() {
           </Show>
 
           <button
-            class="text-sm text-[#a0a0a0] hover:text-white transition-colors"
+            class="text-sm text-muted hover:text-fg transition-colors"
             onClick={() => void leaveTransfer()}
           >
             Back
@@ -114,17 +114,17 @@ export default function SendView() {
       <Show when={transfer.phase === "waiting"}>
         <div class="text-center space-y-6">
           <CodeDisplay code={transfer.code} />
-          <div class="flex items-center justify-center gap-2 text-[#a0a0a0]">
-            <div class="w-2 h-2 bg-[#3b82f6] rounded-full animate-pulse" />
+          <div class="flex items-center justify-center gap-2 text-muted">
+            <div class="w-2 h-2 bg-focus rounded-full animate-pulse" />
             <p>Waiting for receiver...</p>
           </div>
           <Show when={transfer.senderPort > 0}>
-            <p class="text-xs text-[#555]">
+            <p class="text-xs text-muted">
               Listening on port {transfer.senderPort}
             </p>
           </Show>
           <button
-            class="text-sm text-[#a0a0a0] hover:text-white transition-colors"
+            class="text-sm text-muted hover:text-fg transition-colors"
             onClick={() => void leaveTransfer()}
           >
             Cancel

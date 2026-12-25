@@ -71,7 +71,7 @@ Pass:
 - Transfer completes
 - Completion summary matches expected file count and size
 - File contents match the source
-- Connection badge shows `Direct P2P`
+- The status line reads `Direct, post-quantum lock` (two current copies on one machine; `Direct, older lock` if one of them is an older build)
 
 Fail:
 - Pairing stalls
@@ -150,7 +150,7 @@ Notes:
 
 - Build version or branch
 - Exact command used to launch server and client
-- Whether the run used `Direct P2P` or `Relay`
+- Which status line the run showed: `Direct, post-quantum lock`, `Direct, older lock` or `Relayed, older lock`
 - Screenshot of the main screen and completion screen
 - Any error text shown in the UI
 - Log snippet for failures
