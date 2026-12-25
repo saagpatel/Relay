@@ -27,6 +27,21 @@ export function readRequirePostQuantum(storage) {
 }
 
 /**
+ * Calls `refresh` when another open copy of Relay may have changed the setting: when the
+ * browser says so, and when this window comes to the front, because two copies need not
+ * hear of each other. Returns what ends it.
+ * @param {EventTarget} target the window
+ * @param {() => void} refresh
+ */
+export function watchRequirePostQuantum(target, refresh) {
+  const events = ["storage", "focus"];
+  for (const event of events) target.addEventListener(event, refresh);
+  return () => {
+    for (const event of events) target.removeEventListener(event, refresh);
+  };
+}
+
+/**
  * Save before the setting changes on screen. Returns false when the browser
  * refused to store it (full, blocked), so the caller can leave the setting as
  * it was and say so, instead of showing a rule that will not survive a restart.
