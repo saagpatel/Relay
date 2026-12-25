@@ -1,33 +1,80 @@
 @import "tailwindcss";
 
-:root {
+/*
+ * Theme variables. Screens use the utility names below (bg-surface, text-muted,
+ * border-line, ...) and never a fixed color, so one set of values here themes
+ * every screen. The two blocks must define the same names; the colors test and
+ * scripts/check-contrast.mjs read them.
+ *
+ * Dark is the :root.dark block, Light is :root:not(.dark). settings.ts puts
+ * the `dark` class on <html> for Dark, or for System when the Mac is dark.
+ */
+:root.dark {
+  color-scheme: dark;
   --bg-primary: #0a0a0a;
   --bg-secondary: #141414;
   --bg-tertiary: #1e1e1e;
+  --bg-hover: #2a2a2a;
+  --bg-bar: #0f0f0f;
   --text-primary: #f5f5f5;
   --text-secondary: #a0a0a0;
-  --accent: #3b82f6;
-  --accent-hover: #2563eb;
+  --border-primary: #333333;
+  --border-subtle: #1e1e1e;
+  --accent-solid: #2563eb;
+  --accent-solid-hover: #1d4ed8;
+  --on-accent: #ffffff;
+  --accent-line: #3b82f6;
   --success: #22c55e;
   --warning: #eab308;
-  --error: #ef4444;
-  --border-primary: #333;
+  --error: #f87171;
 }
 
 /* Light mode */
 :root:not(.dark) {
+  color-scheme: light;
   --bg-primary: #ffffff;
   --bg-secondary: #f5f5f5;
   --bg-tertiary: #e5e5e5;
+  --bg-hover: #d4d4d4;
+  --bg-bar: #fafafa;
   --text-primary: #0a0a0a;
-  --text-secondary: #666666;
-  --border-primary: #d4d4d4;
+  --text-secondary: #525252;
+  --border-primary: #8f8f8f;
+  --border-subtle: #e5e5e5;
+  --accent-solid: #2563eb;
+  --accent-solid-hover: #1d4ed8;
+  --on-accent: #ffffff;
+  --accent-line: #2563eb;
+  --success: #166534;
+  --warning: #854d0e;
+  --error: #a31919;
 }
 
-* {
-  margin: 0;
-  padding: 0;
-  box-sizing: border-box;
+/* Text on the drag-and-drop scrim, which is dark in both themes. */
+:root {
+  --on-scrim: #ffffff;
+  --on-scrim-muted: #a3a3a3;
+}
+
+@theme inline {
+  --color-app: var(--bg-primary);
+  --color-surface: var(--bg-secondary);
+  --color-raised: var(--bg-tertiary);
+  --color-raised-hover: var(--bg-hover);
+  --color-bar: var(--bg-bar);
+  --color-fg: var(--text-primary);
+  --color-muted: var(--text-secondary);
+  --color-line: var(--border-primary);
+  --color-line-subtle: var(--border-subtle);
+  --color-accent: var(--accent-solid);
+  --color-accent-strong: var(--accent-solid-hover);
+  --color-on-accent: var(--on-accent);
+  --color-focus: var(--accent-line);
+  --color-ok: var(--success);
+  --color-warn: var(--warning);
+  --color-bad: var(--error);
+  --color-on-scrim: var(--on-scrim);
+  --color-on-scrim-muted: var(--on-scrim-muted);
 }
 
 html,
@@ -64,7 +111,7 @@ body,
   align-items: center;
   justify-content: center;
   z-index: 1000;
-  border: 4px dashed var(--accent);
+  border: 4px dashed var(--accent-line);
   animation: fadeIn 0.15s ease-out;
 }
 
@@ -82,5 +129,40 @@ body,
   }
   to {
     opacity: 1;
+  }
+}
+
+/* Hint text keeps 4.5 to 1 in both themes (the default is half-strength text). */
+::placeholder {
+  color: var(--text-secondary);
+  opacity: 1;
+}
+
+/* Keyboard focus is always visible, including on fields that also change border color. */
+:focus-visible {
+  outline: 2px solid var(--accent-line);
+  outline-offset: 2px;
+}
+
+/* The suggestion list clips its children, so its focus ring draws inside. */
+.suggestion:focus-visible {
+  outline-offset: -2px;
+}
+
+/* When the Mac asks for reduced motion, nothing moves: the connecting spinner
+   and the waiting dot hold still, and fades and bar growth are instant. */
+@media (prefers-reduced-motion: reduce) {
+  .animate-spin,
+  .animate-pulse {
+    animation: none;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }

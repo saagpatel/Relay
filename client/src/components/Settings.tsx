@@ -36,7 +36,7 @@ export default function Settings(props: Props) {
       <div class="flex items-center justify-between">
         <h2 class="text-xl font-semibold">Settings</h2>
         <button
-          class="text-[#a0a0a0] hover:text-white transition-colors"
+          class="text-muted hover:text-fg transition-colors"
           onClick={props.onClose}
         >
           Close
@@ -51,26 +51,32 @@ export default function Settings(props: Props) {
 
       <div class="space-y-4">
         <div class="space-y-2">
-          <label class="text-sm text-[#a0a0a0]">Signaling Server URL</label>
+          <label for="setting-signal-url" class="text-sm text-muted">
+            Signaling Server URL
+          </label>
           <input
+            id="setting-signal-url"
             type="text"
             value={settings.signalServerUrl}
             onInput={(e) =>
               updateSetting("signalServerUrl", e.currentTarget.value)
             }
-            class="w-full px-3 py-2 text-sm bg-[#1e1e1e] border border-[#333] rounded-lg focus:border-[#3b82f6] focus:outline-none"
+            class="w-full px-3 py-2 text-sm bg-raised border border-line rounded-lg focus:border-focus focus:outline-none"
           />
         </div>
 
         <div class="space-y-2">
-          <label class="text-sm text-[#a0a0a0]">Default Save Directory</label>
+          <label for="setting-save-dir" class="text-sm text-muted">
+            Default Save Directory
+          </label>
           <input
+            id="setting-save-dir"
             type="text"
             value={settings.defaultSaveDir}
             onInput={(e) =>
               updateSetting("defaultSaveDir", e.currentTarget.value)
             }
-            class="w-full px-3 py-2 text-sm bg-[#1e1e1e] border border-[#333] rounded-lg focus:border-[#3b82f6] focus:outline-none"
+            class="w-full px-3 py-2 text-sm bg-raised border border-line rounded-lg focus:border-focus focus:outline-none"
             placeholder="System Downloads folder"
           />
         </div>
@@ -90,18 +96,18 @@ export default function Settings(props: Props) {
               />
               Require post-quantum lock
             </label>
-            <span id="lock-rule-status" role="status" class="text-xs text-[#a0a0a0]">
+            <span id="lock-rule-status" role="status" class="text-xs text-muted">
               {status()}
             </span>
           </div>
           <Show when={lockRule.error() !== undefined}>
-            <p role="alert" class="text-xs text-red-400 wrap-anywhere">
+            <p role="alert" class="text-xs text-bad wrap-anywhere">
               The last change was answered with an error. Check this setting
               before you start a transfer, or change it again. The error:{" "}
               {lockRule.error()}
             </p>
           </Show>
-          <p id="lock-rule-help" class="text-xs text-[#a0a0a0]">
+          <p id="lock-rule-help" class="text-xs text-muted">
             Off by default. When on, Relay connects to the other copy only with
             the post-quantum lock. If that copy is older, or no direct
             connection is possible, the transfer stops before any file is sent.
@@ -112,8 +118,11 @@ export default function Settings(props: Props) {
         </div>
 
         <div class="space-y-2">
-          <label class="text-sm text-[#a0a0a0]">Theme</label>
+          <label for="setting-theme" class="text-sm text-muted">
+            Theme
+          </label>
           <select
+            id="setting-theme"
             value={settings.theme}
             onChange={(e) =>
               updateSetting(
@@ -121,7 +130,7 @@ export default function Settings(props: Props) {
                 e.currentTarget.value as "dark" | "light" | "system"
               )
             }
-            class="w-full px-3 py-2 text-sm bg-[#1e1e1e] border border-[#333] rounded-lg focus:border-[#3b82f6] focus:outline-none"
+            class="w-full px-3 py-2 text-sm bg-raised border border-line rounded-lg focus:border-focus focus:outline-none"
           >
             <option value="system">System</option>
             <option value="dark">Dark</option>

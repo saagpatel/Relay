@@ -60,8 +60,8 @@ curl http://your-server:8080/health
    ```
 
 3. **Verify relay fallback**:
-   - Check connection status in UI (should show "Relay" badge)
-   - If stuck on "Negotiating", restart both apps
+   - Check the status line at the bottom of the window (it should read "Relayed, older lock")
+   - If it stays on "Connecting", restart both apps
 
 4. **Test direct connectivity**:
    ```bash
@@ -102,8 +102,11 @@ curl http://your-server:8080/health
 **Solutions**:
 
 1. **Check connection type**:
-   - Look for "Direct P2P" badge in UI (green) = good
-   - "Relay" badge (yellow) = slower, but functional
+   - Read the status line at the bottom of the window:
+     - "Direct, post-quantum lock" (green dot) = a direct connection that used the new lock
+     - "Direct, older lock" (yellow dot) = a direct connection, but the other copy is older or does not offer the new lock
+     - "Relayed, older lock" (yellow dot) = slower, but functional. The relay always uses the older lock
+   - A yellow dot does not mean the connection is not direct: read the words
 
 2. **Improve direct connection**:
    - Use same WiFi network (sender + receiver on LAN)
