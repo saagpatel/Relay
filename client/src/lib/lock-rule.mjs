@@ -4,8 +4,8 @@ import { createSignal } from "solid-js";
 const PATIENCE_MS = 2000;
 
 const NOT_STARTED =
-  "The change of the lock setting is not saved yet, so nothing was started. " +
-  "Try again in a moment, or restart Relay.";
+  "Relay is still waiting to hear whether the change of the lock setting was saved, " +
+  "so no transfer was started. Try again in a moment, or restart Relay.";
 
 /**
  * What the window knows of the rule "Require post-quantum lock". The backend keeps the
@@ -14,8 +14,7 @@ const NOT_STARTED =
  * @param {{ get: () => Promise<boolean>, set: (required: boolean) => Promise<void> }} backend
  */
 export function createLockRule(backend) {
-  // Told again when the answer is the same: a click has moved the box in the meantime.
-  const [required, setRequired] = createSignal(undefined, { equals: false });
+  const [required, setRequired] = createSignal(undefined);
   const [saving, setSaving] = createSignal(false);
   const [error, setError] = createSignal(undefined);
   /** The changes without an answer, and the end of the last one. */
@@ -50,7 +49,10 @@ export function createLockRule(backend) {
   }
 
   return {
-    /** What the backend said last, or undefined when it is not known. */
+    /**
+     * What the window shows: what the backend said last, or what was asked of it since.
+     * Undefined when nobody knows: after an error, or when an answer takes too long.
+     */
     required,
     /** What the backend said when the last change failed. It may have worked all the same. */
     error,
@@ -64,6 +66,7 @@ export function createLockRule(backend) {
       if (waiting === 0) owed();
       waiting += 1;
       setSaving(true);
+      setRequired(on);
       last = last.then(async () => {
         // Gone in between, so that the same error is announced again.
         setError(undefined);
@@ -71,7 +74,7 @@ export function createLockRule(backend) {
         waiting -= 1;
         owed();
         setError(reason);
-        // Nobody knows what holds now, and the click has moved the box already.
+        // It may have worked all the same.
         if (reason !== undefined && waiting === 0) setRequired(undefined);
       });
       return last.then(read);
