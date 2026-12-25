@@ -220,16 +220,17 @@ export default function App() {
         });
         break;
       case "fileOffer":
-        setTransfer("phase", "offer");
+        // The phase comes last: it gives the title the focus, and the files describe it.
         // Keep an existing session id if an older backend omits it in FileOffer.
         if (event.session_id && event.session_id.trim().length > 0) {
           setTransfer("sessionId", event.session_id);
         }
         setTransfer("offerFiles", event.files);
+        setTransfer("phase", "offer");
         break;
       case "error":
-        setTransfer("phase", "error");
         setTransfer("error", event.message);
+        setTransfer("phase", "error");
         break;
       case "stateChanged":
         setTransfer("phase", phaseForState(transfer.phase, transfer.role, event.state));

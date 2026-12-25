@@ -514,3 +514,55 @@ test("keys of an input method do nothing to the suggestions", async () => {
   await relay.key("Enter", { isComposing: true });
   assert.equal(field.value, "c");
 });
+
+test("a held Enter takes the word and does not connect with it", async () => {
+  const relay = await openRelay();
+  await relay.press("Receive");
+  await relay.type(relay.field(NUMBER), "7");
+  await relay.type(relay.field(FIRST), "cabin");
+  await relay.type(relay.field(SECOND), "cran");
+  await relay.key("ArrowDown");
+  await relay.key("Enter");
+  assert.equal(relay.field(SECOND).value, "crane");
+  await relay.key("Enter", { repeat: true });
+  assert.ok(!relay.calls.some(([command]) => command === "start_receive"));
+  await relay.key("Enter");
+  assert.ok(relay.calls.some(([command]) => command === "start_receive"));
+});
+
+test("the chosen suggestion is scrolled into view", async () => {
+  const relay = await openRelay();
+  const shown = [];
+  relay.window.Element.prototype.scrollIntoView = function ({ block }) {
+    shown.push([this.textContent, block]);
+  };
+  await relay.press("Receive");
+  await relay.type(relay.field(FIRST), "ca");
+  await relay.key("ArrowDown");
+  assert.deepEqual(shown, [[relay.options()[0].textContent, "nearest"]]);
+});
+
+test("when a title gets the focus, what belongs to it is there already", async () => {
+  const relay = await openRelay();
+  const seen = [];
+  relay.document.addEventListener("focusin", (event) => {
+    const title = event.target.textContent.trim();
+    if (title === "Incoming Files") seen.push(relay.find("#offer-summary").textContent);
+    if (title === "Transfer Failed") seen.push(relay.find('[role="alert"]').textContent);
+  });
+  await enterCode(relay);
+  await relay.emit("fileOffer", FILES);
+  await relay.emit("error", { message: "it broke" });
+  await relay.press("Try Again");
+  // The same for a start that is refused.
+  relay.refused.add("start_receive").add("start_send");
+  await enterCode(relay);
+  await relay.press("Try Again");
+  for (const name of ["Send", "Select Files", "Start Sending"]) await relay.press(name);
+  assert.deepEqual(seen, [
+    "2 file(s), 2.0 KB",
+    "Transfer Failedit broke",
+    "Transfer FailedError: start_receive refused",
+    "Transfer FailedError: start_send refused",
+  ]);
+});

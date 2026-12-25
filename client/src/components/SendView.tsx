@@ -64,8 +64,8 @@ export default function SendView() {
         },
         cancel: cancelAbandoned,
         fail: (e) => {
-          setTransfer("phase", "error");
           setTransfer("error", String(e));
+          setTransfer("phase", "error");
           setStarting(false);
         },
       }

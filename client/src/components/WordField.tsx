@@ -44,9 +44,12 @@ export default function WordField(props: Props) {
       e.preventDefault();
       if (!open()) show();
       setChosen(moveChoice(e.key, chosen(), words().length));
+      document.getElementById(optionId(chosen()))?.scrollIntoView?.({ block: "nearest" });
     } else if (e.key === "Escape") {
       setOpen(false);
     } else if (e.key === "Enter") {
+      // Held down, it would take the word and then connect before anyone has read the code.
+      if (e.repeat) return;
       const word = words()[chosen()];
       if (word) take(word);
       else props.onEnter?.();
