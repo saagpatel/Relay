@@ -10,6 +10,7 @@ use tracing::{error, info, warn};
 use crate::crypto::spake::KeyExchange;
 use crate::network::homes::{in_another_home, OwnEnd};
 use crate::network::lock::{KeyLock, KxPolicy};
+use crate::network::quic::QuicEndpoint;
 use crate::network::relay::RelayStream;
 use crate::network::secure::{source_wait, within, within_idle_limit};
 use crate::network::signaling::{PeerInfo, SignalingClient};
