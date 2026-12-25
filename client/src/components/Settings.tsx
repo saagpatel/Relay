@@ -1,10 +1,24 @@
-import { settings, updateSetting } from "../stores/settings";
+import { Show, createEffect, onCleanup, onMount } from "solid-js";
+import { lockRule, settings, updateSetting } from "../stores/settings";
 
 interface Props {
   onClose: () => void;
 }
 
 export default function Settings(props: Props) {
+  let box!: HTMLInputElement;
+  const unknown = () => lockRule.required() === undefined;
+  createEffect(() => {
+    box.checked = lockRule.required() === true;
+    // Neither on nor off.
+    box.indeterminate = unknown();
+  });
+  const refresh = () => void lockRule.refresh();
+  onMount(refresh);
+  // Another open copy of Relay may have changed it.
+  window.addEventListener("focus", refresh);
+  onCleanup(() => window.removeEventListener("focus", refresh));
+
   return (
     <div class="w-full max-w-md space-y-6">
       <div class="flex items-center justify-between">
@@ -41,6 +55,39 @@ export default function Settings(props: Props) {
             class="w-full px-3 py-2 text-sm bg-[#1e1e1e] border border-[#333] rounded-lg focus:border-[#3b82f6] focus:outline-none"
             placeholder="System Downloads folder"
           />
+        </div>
+
+        <div class="space-y-2">
+          <label class="flex items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              ref={box}
+              disabled={unknown()}
+              aria-describedby="lock-rule-unknown lock-rule-help"
+              onChange={() => void lockRule.change(box.checked)}
+            />
+            Require post-quantum lock
+          </label>
+          <Show when={unknown()}>
+            <p id="lock-rule-unknown" class="text-xs text-[#a0a0a0]">
+              It is not known whether this is on. Relay asks again when its
+              window comes to the front.
+            </p>
+          </Show>
+          <Show when={lockRule.failed()}>
+            <p role="alert" class="text-xs text-red-400">
+              The last change was answered with an error. Check this setting
+              before you start a transfer, or change it again.
+            </p>
+          </Show>
+          <p id="lock-rule-help" class="text-xs text-[#a0a0a0]">
+            Off by default. When on, Relay connects to the other copy only with
+            the post-quantum lock. If that copy is older, or no direct
+            connection is possible, the transfer stops before any file is sent.
+            The relay is never used, because it uses the older lock. A change
+            applies from the next transfer. One that has started, or whose code
+            waits, keeps the rule it began with.
+          </p>
         </div>
 
         <div class="space-y-2">
