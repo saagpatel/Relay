@@ -9,7 +9,7 @@ use crate::crypto::spake::KeyExchange;
 use crate::network::lock::KeyLock;
 use crate::network::quic::QuicEndpoint;
 use crate::network::relay::RelayStream;
-use crate::network::signaling::{RelaySignal, SignalingClient};
+use crate::network::signaling::SignalingClient;
 use crate::network::transport::Transport;
 use crate::protocol::messages::FileInfo;
 use crate::transfer::code::TransferCode;
@@ -199,33 +199,22 @@ pub async fn run_send_with_signaling(
         SENDER_QUIC_TIMEOUT.as_secs()
     );
 
-    let accept = tokio::time::timeout(SENDER_QUIC_TIMEOUT, quic.accept_peer_with_lock());
-    tokio::pin!(accept);
-    // Once the signaling connection ends (the receiver disconnects as soon as
-    // its direct connection is up) only the QUIC accept can still decide the
-    // race; a departure is not a request for the relay.
-    let mut signaling_open = true;
-    let race_outcome: RaceOutcome = loop {
-        tokio::select! {
-            result = &mut accept => {
-                let direct = match result {
-                    Ok(Ok(connected)) => Some(connected),
-                    Ok(Err(e)) => {
-                        warn!("send: QUIC accept failed: {e}");
-                        None
-                    }
-                    Err(_) => {
-                        warn!("send: QUIC accept timed out");
-                        None
-                    }
-                };
-                if let Some((conn, lock)) = direct {
+    let race_outcome: RaceOutcome = tokio::select! {
+        result = async {
+            tokio::time::timeout(SENDER_QUIC_TIMEOUT, quic.accept_peer_with_lock()).await
+        } => {
+            match result {
+                Ok(Ok((conn, lock))) => {
                     info!("send: direct QUIC connection established");
-                    break RaceOutcome::QuicConnected(conn, lock);
+                    RaceOutcome::QuicConnected(conn, lock)
                 }
-                if signaling_open {
-                    info!("send: falling back to relay");
-                    break RaceOutcome::FallbackToRelay;
+                Ok(Err(e)) => {
+                    warn!("send: QUIC accept failed: {e}, falling back to relay");
+                    RaceOutcome::FallbackToRelay
+                }
+                Err(_) => {
+                    warn!("send: QUIC accept timed out, falling back to relay");
+                    RaceOutcome::FallbackToRelay
                 }
                 // The receiver left and no direct connection came: there is
                 // nobody to relay to.
@@ -238,25 +227,24 @@ pub async fn run_send_with_signaling(
                     )
                 });
             }
+        }
 
-            signal = signaling.watch_for_relay_request(), if signaling_open => {
-                match signal {
-                    Ok(RelaySignal::Requested) => {
-                        info!("send: peer requested relay");
-                        break RaceOutcome::FallbackToRelay;
-                    }
-                    Ok(RelaySignal::Other) => {}
-                    Ok(RelaySignal::PeerLeft) | Err(_) => {
-                        info!("send: signaling ended; waiting for the direct connection");
-                        signaling_open = false;
-                    }
+        result = signaling.check_for_relay_request() => {
+            match result {
+                Ok(true) => {
+                    info!("send: peer requested relay");
+                    RaceOutcome::FallbackToRelay
+                }
+                Ok(false) | Err(_) => {
+                    warn!("send: signaling message during QUIC wait, falling back to relay");
+                    RaceOutcome::FallbackToRelay
                 }
             }
+        }
 
-            _ = cancel.cancelled() => {
-                signaling.disconnect().await.ok();
-                return Err(crate::error::AppError::Cancelled);
-            }
+        _ = cancel.cancelled() => {
+            signaling.disconnect().await.ok();
+            return Err(crate::error::AppError::Cancelled);
         }
     };
 
