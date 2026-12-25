@@ -63,7 +63,7 @@ export default function SendView() {
           });
           setStarting(false);
         },
-        cancel: (id) => cancelAbandoned(id, "sender"),
+        cancel: cancelAbandoned,
         fail: (e) => {
           setTransfer("phase", "error");
           setTransfer("error", String(e));

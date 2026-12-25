@@ -1,39 +1,54 @@
-import { resetTransfer, setTransfer, transfer } from "../stores/transfer";
+import { createSignal } from "solid-js";
+import { resetTransfer, transfer } from "../stores/transfer";
 import { acceptTransfer, cancelTransfer } from "./tauri-bridge";
 import { endSession } from "./end-session.mjs";
-import { newSession } from "./start-session.mjs";
 
 export const backend = { answer: acceptTransfer, cancel: cancelTransfer };
 
 /**
- * Go home, and end the session first. While it may still be running, the screen stays,
- * and with it the button to try again.
+ * Sessions that somebody wanted to stop and that may still be running. By their own
+ * ids, because another transfer may be on screen by now.
  */
+const [unstopped, setUnstopped] = createSignal<string[]>([]);
+export { unstopped };
+
+export function couldNotStop(sessionId: string) {
+  setUnstopped((ids) => (ids.includes(sessionId) ? ids : [...ids, sessionId]));
+}
+
+/** The backend says that a session is over, or it has been stopped after all. */
+export function hasEnded(sessionId: string) {
+  setUnstopped((ids) => ids.filter((id) => id !== sessionId));
+}
+
+async function stop(sessionId: string, decline = false) {
+  const ended = await endSession(sessionId, backend, decline);
+  if (ended) hasEnded(sessionId);
+  else couldNotStop(sessionId);
+  return ended;
+}
+
+/** Go home, and end the session first. The screen stays while it may still be running. */
 export async function leaveTransfer(how: "cancel" | "decline" = "cancel") {
   const sessionId = transfer.sessionId;
-  const ended = !sessionId || (await endSession(sessionId, backend, how === "decline"));
-  if (transfer.sessionId !== sessionId) return;
-  if (ended) resetTransfer();
-  else setTransfer("stopFailed", true);
+  const ended = !sessionId || (await stop(sessionId, how === "decline"));
+  if (ended && transfer.sessionId === sessionId) resetTransfer();
 }
 
 /**
- * A start that was abandoned before its answer came: the screen has gone already, because
- * until now there was no session to end. If it cannot be ended after a few tries, it comes
- * back on screen with the warning.
+ * A start that was abandoned before its answer came. Its screen has gone already,
+ * because until now there was no session to end.
  */
-export async function cancelAbandoned(sessionId: string, role: "sender" | "receiver") {
-  for (let tries = 0; tries < 3; tries++) {
-    if (tries > 0) await new Promise((resolve) => setTimeout(resolve, 300));
-    if (await endSession(sessionId, backend)) return;
+export async function cancelAbandoned(sessionId: string) {
+  for (let tries = 1; !(await stop(sessionId)) && tries < 3; tries++) {
+    await new Promise((resolve) => setTimeout(resolve, 300));
   }
-  // Another transfer that has begun meanwhile keeps the screen.
-  if (transfer.sessionId) return console.error("Could not cancel", sessionId);
-  const phase = role === "sender" ? "waiting" : "connecting";
-  setTransfer({ ...newSession(sessionId), role, phase, stopFailed: true });
 }
 
-/** Whether a transfer may be running although somebody wanted to stop it. */
-export function mayStillRun() {
-  return transfer.stopFailed && transfer.phase !== "completed" && transfer.phase !== "error";
+/** Once more for each that could not be stopped. */
+export async function stopAgain() {
+  for (const sessionId of unstopped()) {
+    const ended = await stop(sessionId);
+    if (ended && transfer.sessionId === sessionId) resetTransfer();
+  }
 }

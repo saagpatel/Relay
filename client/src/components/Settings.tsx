@@ -4,18 +4,12 @@ import {
   setRequirePostQuantum,
   updateSetting,
 } from "../stores/settings";
-import { transfer } from "../stores/transfer";
-import { mayStillRun } from "../lib/leave-transfer";
-import { settingLocked } from "../lib/require-post-quantum.mjs";
 
 interface Props {
   onClose: () => void;
 }
 
 export default function Settings(props: Props) {
-  // Opening Settings also drops a start still in flight, so what is read here
-  // is all that can be running.
-  const transferActive = () => settingLocked(transfer.phase) || mayStillRun();
   const [saveFailed, setSaveFailed] = createSignal(false);
 
   return (
@@ -67,7 +61,6 @@ export default function Settings(props: Props) {
             <input
               type="checkbox"
               checked={settings.requirePostQuantum}
-              disabled={transferActive()}
               onChange={(e) => {
                 const wanted = e.currentTarget.checked;
                 const saved = setRequirePostQuantum(wanted);
@@ -82,13 +75,9 @@ export default function Settings(props: Props) {
             lock. If the other copy is older, or this network blocks direct
             connections, the transfer stops before anything is sent. The relay
             is never used, because it uses the older lock. A change applies
-            from the next transfer.
+            from the next transfer. One that has started, or whose code waits,
+            keeps the rule it began with.
           </p>
-          <Show when={transferActive()}>
-            <p class="text-xs text-muted">
-              Locked while a transfer or a waiting code is active.
-            </p>
-          </Show>
           <Show when={saveFailed()}>
             <p role="alert" class="text-xs text-bad">
               This setting could not be saved, so it was not changed.
