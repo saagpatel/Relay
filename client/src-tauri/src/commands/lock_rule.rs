@@ -81,14 +81,12 @@ fn switch(folder: &Path, on: bool) -> io::Result<()> {
             File::open(changed)?.sync_all()?;
         }
     }
-    // The disk may have been away for one of the steps.
-    if is_on(folder) != on {
-        return Err(io::Error::other("the rule could not be changed"));
-    }
     Ok(())
 }
 
-/// Changes the rule in every folder, also after an error in one of them.
+/// Changes the rule in every folder, also after an error in one of them. Only then it looks at all
+/// of them again: another copy of Relay may have changed the rule meanwhile, or a disk was away. If
+/// two copies change it at once, at most one of them hears that it worked, or both files agree.
 fn switch_all(folders: &[PathBuf], on: bool) -> io::Result<()> {
     // The person has to know where to look.
     let named = |folder: &Path, e: io::Error| {
@@ -98,7 +96,23 @@ fn switch_all(folders: &[PathBuf], on: bool) -> io::Result<()> {
         .iter()
         .map(|folder| switch(folder, on).map_err(|e| named(folder, e)))
         .collect();
-    done.into_iter().collect()
+    done.into_iter().collect::<io::Result<()>>()?;
+    match folders.iter().find(|folder| is_on(folder) != on) {
+        Some(folder) => Err(named(
+            folder,
+            io::Error::other("the rule changed meanwhile"),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Whether one of the folders requires the lock. The first is looked at again at the end, because
+/// its disk may have come back just when the other one went away.
+fn is_required(folders: &[PathBuf], mut is_on: impl FnMut(&Path) -> bool) -> bool {
+    folders
+        .iter()
+        .chain(folders.first())
+        .any(|folder| is_on(folder))
 }
 
 fn folders(app: &AppHandle) -> tauri::Result<Vec<PathBuf>> {
@@ -110,7 +124,7 @@ fn folders(app: &AppHandle) -> tauri::Result<Vec<PathBuf>> {
 /// The rule for a transfer that starts now.
 #[tauri::command]
 pub fn get_require_post_quantum(app: AppHandle) -> bool {
-    folders(&app).map_or(true, |all| all.iter().any(|folder| is_on(folder)))
+    folders(&app).map_or(true, |all| is_required(&all, is_on))
 }
 
 #[tauri::command]
@@ -220,6 +234,37 @@ mod tests {
         let error = switch_all(&folders, false).unwrap_err().to_string();
         assert!(error.contains(&*folders[0].to_string_lossy()), "{error}");
         assert!(!is_on(&folders[1]) && on());
+    }
+
+    #[test]
+    fn a_disk_that_comes_while_the_other_goes_does_not_hide_the_rule() {
+        let folders = ["data", "settings"].map(PathBuf::from);
+        let mut looks = 0;
+        let required = is_required(&folders, |folder| {
+            looks += 1;
+            // First only the settings are there, then only the data.
+            folder == folders[usize::from(looks == 1)]
+        });
+        assert!(required);
+        assert!(!is_required(&folders, |_| false));
+    }
+
+    #[test]
+    fn two_copies_that_change_it_at_once_never_leave_half_a_rule_unsaid() {
+        let dir = tempfile::tempdir().unwrap();
+        let folders = ["data", "settings"].map(|name| dir.path().join(name));
+        switch_all(&folders, true).unwrap();
+        for _ in 0..80 {
+            let both = std::thread::scope(|scope| {
+                let folders = &folders;
+                [true, false]
+                    .map(|on| scope.spawn(move || switch_all(folders, on).is_ok()))
+                    .map(|copy| copy.join().unwrap())
+            });
+            if both == [true, true] {
+                assert_eq!(is_on(&folders[0]), is_on(&folders[1]));
+            }
+        }
     }
 
     #[test]
