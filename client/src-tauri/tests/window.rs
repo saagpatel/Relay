@@ -4,7 +4,7 @@
 
 mod direct_pair;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use direct_pair::{make_files, names, within, Pair, KEY};
 use relay_lib::crypto::session_keys::Role;
@@ -12,7 +12,7 @@ use relay_lib::error::AppError;
 use relay_lib::network::secure::{set_idle_limit, SecureChannel};
 use relay_lib::protocol::messages::PeerMessage;
 use relay_lib::transfer::progress::ProgressEvent;
-use relay_lib::transfer::receiver;
+use relay_lib::transfer::{receiver, sender};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -243,4 +243,48 @@ async fn cancelling_leaves_no_half_files() {
     assert!(matches!(received, Err(AppError::Cancelled)), "{received:?}");
     assert!(sent.is_err(), "the sender should have stopped too");
     assert!(names(out.path()).is_empty(), "{:?}", names(out.path()));
+}
+
+/// The sender's screen hears that the other side accepted before the first file
+/// is read, and hears of no progress before that.
+#[tokio::test]
+async fn the_screen_learns_of_the_accept_before_the_first_byte() {
+    short_limit();
+    let work = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let files = make_files(work.path(), 2, 1000);
+    let pair = Pair::new().await;
+    let (tx, mut progress) = mpsc::unbounded_channel::<ProgressEvent>();
+    let send = async {
+        let mut transport = pair.sender_transport().await;
+        let (paths, infos) = files.iter().cloned().unzip();
+        let cancel = CancellationToken::new();
+        sender::run_send("s".into(), paths, infos, &mut transport, KEY, tx, cancel).await
+    };
+    let first = async {
+        loop {
+            if let ProgressEvent::TransferProgress {
+                bytes_transferred,
+                bytes_total,
+                current_file,
+                ..
+            } = progress.recv().await.unwrap()
+            {
+                break (bytes_transferred, bytes_total, current_file, Instant::now());
+            }
+        }
+    };
+    let started = Instant::now();
+    let accept_after = Duration::from_millis(700);
+    let (sent, received, (moved, total, file, at)) = within(20, async {
+        tokio::join!(send, pair.receive(out.path(), accept_after), first)
+    })
+    .await;
+    sent.unwrap();
+    received.unwrap();
+    assert_eq!((moved, total, file.as_str()), (0, 2000, "file-0000.bin"));
+    assert!(
+        at - started >= accept_after,
+        "the screen heard it too early"
+    );
 }

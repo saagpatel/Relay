@@ -143,6 +143,23 @@ async fn send_session(
         }
     }
 
+    // The screen learns from this that the other side has accepted. It stays on
+    // this computer. The first file may take minutes to open.
+    progress_tx
+        .send(ProgressEvent::TransferProgress {
+            session_id: session_id.clone(),
+            bytes_transferred: 0,
+            bytes_total: total_bytes,
+            speed_bps: 0,
+            eta_seconds: 0,
+            current_file: file_infos
+                .first()
+                .map(|f| f.name.clone())
+                .unwrap_or_default(),
+            percent: 0.0,
+        })
+        .ok();
+
     let mut tracker = ProgressTracker::new(total_bytes);
 
     // One half sends files, the other reads the confirmations. The transfer is
