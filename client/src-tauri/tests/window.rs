@@ -191,6 +191,27 @@ async fn a_damaged_file_inside_the_window_is_named_on_both_sides() {
     }
 }
 
+/// File 20 cannot be read on the sender's computer. The files that are already on
+/// their way arrive, and the receiver hears that it was not the network.
+#[tokio::test]
+async fn a_file_that_cannot_be_read_does_not_throw_away_the_ones_before_it() {
+    short_limit();
+    let work = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let files = make_files(work.path(), 50, 100_000);
+    std::fs::remove_file(&files[20].0).unwrap();
+    let pair = Pair::new().await;
+    let (sent, received) = within(60, async {
+        tokio::join!(pair.send(&files), pair.receive(out.path(), AT_ONCE))
+    })
+    .await;
+    assert!(matches!(sent, Err(AppError::Io(_))), "{sent:?}");
+    let told = received.unwrap_err().to_string();
+    assert!(told.contains("stopped because of an error"), "{told}");
+    let expected: Vec<String> = (0..20).map(|i| format!("file-{i:04}.bin")).collect();
+    assert_eq!(names(out.path()), expected);
+}
+
 /// Cancelling in the middle of a big file leaves nothing behind.
 #[tokio::test]
 async fn cancelling_leaves_no_half_files() {
