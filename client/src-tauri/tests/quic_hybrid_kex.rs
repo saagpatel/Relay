@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use relay_lib::network::lock::{KeyLock, KxRecorder};
-use relay_lib::network::quic::{crypto_provider, fingerprint, QuicEndpoint};
+use relay_lib::network::quic::{
+    crypto_provider, fingerprint, QuicEndpoint, MAX_INCOMING_HANDSHAKES,
+};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::aws_lc_rs::kx_group::{X25519, X25519MLKEM768};
 use rustls::crypto::{CryptoProvider, SupportedKxGroup};
@@ -258,7 +260,29 @@ async fn a_refused_clients_group_is_not_given_to_the_next_one() {
     assert_eq!(group, Some(NamedGroup::X25519));
 }
 
-/// The same on the connecting side: a hybrid server that fails the pin leaves
+/// Strangers who fail the pin cannot make an endpoint take handshakes without
+/// end: past the limit even the right certificate is refused.
+#[tokio::test]
+async fn an_endpoint_takes_a_limited_number_of_incoming_handshakes() {
+    let sender = QuicEndpoint::new(0).await.unwrap();
+    let (impostor, peer) = (self_signed(), self_signed());
+    sender.pin_peer(fingerprint(&peer.0)).unwrap();
+    let addr = loopback(sender.local_addr().unwrap());
+    let accept = tokio::spawn(async move { sender.accept_peer().await.map(|_| ()) });
+
+    let stranger = client_with(X25519, &impostor);
+    for _ in 0..MAX_INCOMING_HANDSHAKES {
+        if let Ok(conn) = stranger.connect(addr, "relay.local").unwrap().await {
+            conn.closed().await;
+        }
+    }
+    let right = client_with(X25519, &peer);
+    assert!(right.connect(addr, "relay.local").unwrap().await.is_err());
+    assert!(!accept.is_finished());
+    accept.abort();
+}
+
+/// On the connecting side: a hybrid server that fails the pin leaves
 /// nothing behind for the next connection.
 #[tokio::test]
 async fn a_refused_servers_group_is_not_given_to_the_next_one() {
