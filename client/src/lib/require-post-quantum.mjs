@@ -13,6 +13,20 @@ export function parseRequirePostQuantum(raw) {
 }
 
 /**
+ * What is stored now. Another open copy of Relay may have changed it. If it cannot be
+ * read, the lock is required.
+ * @param {() => { getItem(key: string): string | null }} storage asked for only here,
+ *   because a browser that blocks storage refuses that already
+ */
+export function readRequirePostQuantum(storage) {
+  try {
+    return parseRequirePostQuantum(storage().getItem(REQUIRE_POST_QUANTUM_KEY));
+  } catch {
+    return true;
+  }
+}
+
+/**
  * Save before the setting changes on screen. Returns false when the browser
  * refused to store it (full, blocked), so the caller can leave the setting as
  * it was and say so, instead of showing a rule that will not survive a restart.

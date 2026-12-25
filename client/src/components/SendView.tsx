@@ -1,7 +1,7 @@
 import { Show, createSignal } from "solid-js";
 import { open } from "@tauri-apps/plugin-dialog";
 import { transfer, setTransfer } from "../stores/transfer";
-import { settings } from "../stores/settings";
+import { requirePostQuantumNow, settings } from "../stores/settings";
 import { startSend } from "../lib/tauri-bridge";
 import { cancelAbandoned, leaveTransfer } from "../lib/leave-transfer";
 import { useStartGuard } from "../lib/start-guard.mjs";
@@ -51,7 +51,7 @@ export default function SendView() {
         startSend(
           transfer.selectedFiles,
           settings.signalServerUrl || undefined,
-          settings.requirePostQuantum
+          requirePostQuantumNow()
         ),
       {
         apply: (session, answer) => {
