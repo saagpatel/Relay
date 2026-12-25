@@ -1,8 +1,9 @@
 /**
  * What Escape does. It belongs to what is on top: with Settings open it closes
- * Settings, and nothing behind it changes. Otherwise it depends on the phase. "cancel" and "decline" tell the backend
- * before the screen goes home; without that the session would live on there,
- * and the sender of an offer would wait for an answer. "leave" is for screens
+ * Settings, and nothing behind it changes. Otherwise it depends on the phase.
+ * "cancel" and "decline" tell the backend before the screen goes home; without
+ * that the session would live on there, and the sender of an offer would wait
+ * for an answer. "leave" is for screens
  * with no session behind them.
  * @param {string} phase
  * @param {boolean} settingsOpen

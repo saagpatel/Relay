@@ -6,6 +6,8 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { phaseForState } from "./lib/phase-transition.mjs";
 import { escapeAction } from "./lib/escape-action.mjs";
 import { connectionForEvent } from "./lib/connection-line.mjs";
+import { escapeAction } from "./lib/escape-action.mjs";
+import { earlyEvents } from "./lib/start-session.mjs";
 import SendView from "./components/SendView";
 import ReceiveView from "./components/ReceiveView";
 import TransferProgress from "./components/TransferProgress";
@@ -31,6 +33,7 @@ export default function App() {
   );
 
   onMount(async () => {
+    earlyEvents.listen(handleProgressEvent);
     unlisten = await onTransferProgress(handleProgressEvent);
 
     // Add drag-and-drop handlers
@@ -182,7 +185,10 @@ export default function App() {
   });
 
   function handleProgressEvent(event: ProgressEvent) {
-    if (!transfer.sessionId || event.session_id !== transfer.sessionId) return;
+    if (!transfer.sessionId || event.session_id !== transfer.sessionId) {
+      earlyEvents.keep(event);
+      return;
+    }
     switch (event.type) {
       case "transferProgress":
         setTransfer("phase", "transferring");
