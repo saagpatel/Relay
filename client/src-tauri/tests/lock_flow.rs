@@ -827,7 +827,7 @@ async fn stuck_after_cancel(
         answer(code, ws).await;
     }
     let ended = async {
-        let told = relay.connection_or_error().await;
+        let told = relay.connection_or_error(&id).await;
         while app.state::<SessionStore>().lock().await.contains_key(&id) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -905,7 +905,7 @@ async fn start_receive_ends_when_a_person_cancels_and_the_other_side_is_silent()
             nobody.recv_from(&mut [0; 2048]).await.unwrap();
         } else if stage == "stream" {
             _connection = Some(quic.accept_peer_with_lock().await.unwrap());
-            let connected = relay.connection_or_error().await;
+            let connected = relay.connection_or_error(&id).await;
             assert!(connected.contains("direct"), "{connected}");
         }
         let late = (stage == ANSWERED).then_some((code.as_str(), &mut silent));
