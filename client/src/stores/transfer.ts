@@ -1,4 +1,6 @@
+import { createSignal } from "solid-js";
 import { createStore } from "solid-js/store";
+import { createVisits } from "../lib/visit.mjs";
 import type { FileOfferInfo } from "../lib/tauri-bridge";
 
 export interface SpeedDataPoint {
@@ -42,6 +44,11 @@ export interface TransferStore {
   sessionId: string;
   senderPort: number;
   selectedFiles: string[];
+  /**
+   * A start of sending is on its way, with the files that were selected then.
+   * "refused": other files came since, and the screen says why it did not take them.
+   */
+  starting: false | "waiting" | "refused";
   offerFiles: FileOfferInfo[];
   progress: TransferProgress;
   summary: TransferSummary;
@@ -76,6 +83,7 @@ export const [transfer, setTransfer] = createStore<TransferStore>({
   sessionId: "",
   senderPort: 0,
   selectedFiles: [],
+  starting: false,
   offerFiles: [],
   progress: { ...defaultProgress },
   summary: { ...defaultSummary },
@@ -92,6 +100,7 @@ export function resetTransfer() {
     sessionId: "",
     senderPort: 0,
     selectedFiles: [],
+    starting: false,
     offerFiles: [],
     progress: { ...defaultProgress },
     summary: { ...defaultSummary },
@@ -100,6 +109,19 @@ export function resetTransfer() {
     connectionLock: "unknown",
   });
 }
+
+/** For files that come now: whether a start on its way refuses them. */
+export function refuseFiles(): boolean {
+  if (transfer.starting) setTransfer("starting", "refused");
+  return transfer.starting !== false;
+}
+
+export const [showSettings, setShowSettings] = createSignal(false);
+
+/** Whatever waits for an answer takes this first, and the answer counts in the same visit only. */
+export const thisVisit = createVisits(() =>
+  [showSettings(), transfer.phase, transfer.role, transfer.sessionId, !!transfer.starting].join()
+);
 
 export function addSpeedDataPoint(speedBps: number) {
   const now = Date.now();

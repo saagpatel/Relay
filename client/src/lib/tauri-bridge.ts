@@ -96,6 +96,15 @@ export async function startReceive(
   });
 }
 
+/** Both starts look for this rule by themselves. The window only shows and changes it. */
+export async function getRequirePostQuantum(): Promise<boolean> {
+  return invoke<boolean>("get_require_post_quantum");
+}
+
+export async function setRequirePostQuantum(required: boolean): Promise<void> {
+  return invoke("set_require_post_quantum", { required });
+}
+
 export async function acceptTransfer(
   sessionId: string,
   accept: boolean

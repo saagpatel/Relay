@@ -1,5 +1,6 @@
 import { createSignal, onMount, onCleanup, Switch, Match, Show } from "solid-js";
-import { transfer, setTransfer, resetTransfer, addSpeedDataPoint } from "./stores/transfer";
+import { transfer, setTransfer, resetTransfer, refuseFiles, addSpeedDataPoint } from "./stores/transfer";
+import { showSettings, setShowSettings, thisVisit } from "./stores/transfer";
 import { settings, applyTheme } from "./stores/settings";
 import { onTransferProgress, type ProgressEvent } from "./lib/tauri-bridge";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -13,11 +14,11 @@ import TransferProgress from "./components/TransferProgress";
 import CompletionView from "./components/CompletionView";
 import ConnectionStatus from "./components/ConnectionStatus";
 import Settings from "./components/Settings";
+import { lockRule } from "./stores/lock-rule";
 import "./styles/app.css";
 
 export default function App() {
   let unlisten: (() => void) | undefined;
-  const [showSettings, setShowSettings] = createSignal(false);
   const [isDragActive, setIsDragActive] = createSignal(false);
 
   onMount(async () => {
@@ -29,8 +30,9 @@ export default function App() {
       e.preventDefault();
       e.stopPropagation();
       if (e.dataTransfer) {
-        e.dataTransfer.dropEffect = "copy";
+        e.dataTransfer.dropEffect = transfer.starting ? "none" : "copy";
       }
+      if (transfer.starting) return;
       setIsDragActive(true);
     };
 
@@ -61,7 +63,7 @@ export default function App() {
           }
         }
 
-        if (paths.length > 0) {
+        if (paths.length > 0 && !refuseFiles()) {
           setTransfer("phase", "selecting");
           setTransfer("role", "sender");
           setTransfer("selectedFiles", paths);
@@ -83,6 +85,7 @@ export default function App() {
     mediaQuery.addEventListener("change", handleThemeChange);
 
     // Add keyboard shortcuts
+    const isHome = () => transfer.phase === "idle" && !showSettings();
     const handleKeyDown = async (e: KeyboardEvent) => {
       const isMac = navigator.platform.toUpperCase().indexOf("MAC") >= 0;
       const metaKey = isMac ? e.metaKey : e.ctrlKey;
@@ -105,9 +108,10 @@ export default function App() {
       // Cmd+O / Ctrl+O: Open file picker
       if (metaKey && e.key === "o") {
         e.preventDefault();
-        if (transfer.phase === "idle") {
+        if (isHome()) {
+          const here = thisVisit();
           const selected = await open({ multiple: true, directory: false });
-          if (selected) {
+          if (selected && here()) {
             const paths = Array.isArray(selected) ? selected : [selected];
             setTransfer("phase", "selecting");
             setTransfer("role", "sender");
@@ -118,11 +122,12 @@ export default function App() {
 
       // Cmd+V / Ctrl+V: Paste transfer code
       if (metaKey && e.key === "v") {
-        if (transfer.phase === "idle") {
+        if (isHome()) {
           e.preventDefault();
           try {
+            const here = thisVisit();
             const clipboardText = await navigator.clipboard.readText();
-            if (clipboardText) {
+            if (clipboardText && here()) {
               // Check if it matches transfer code format (number-word-word)
               const codePattern = /^[1-9]\d{0,4}-[a-z]+-[a-z]+$/i;
               if (codePattern.test(clipboardText.trim())) {
@@ -237,6 +242,12 @@ export default function App() {
 
   return (
     <div class="flex flex-col h-screen bg-[#0a0a0a] text-[#f5f5f5]">
+      <Show when={lockRule.unconfirmed() && !showSettings()}>
+        <p role="alert" class="px-6 py-3 text-sm text-center">
+          The last change to "Require post-quantum lock" is not confirmed. Check
+          it in Settings before you start a transfer.
+        </p>
+      </Show>
       <main class="flex-1 flex items-center justify-center p-6 overflow-auto">
         <Switch>
           <Match when={showSettings()}>
