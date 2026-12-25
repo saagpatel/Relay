@@ -291,3 +291,8 @@ async fn the_screen_learns_of_the_accept_before_the_first_byte() {
         "the screen heard it too early"
     );
 }
+
+#[test]
+fn planted_in_part_two() {
+    assert_eq!("a".len(), 2);
+}

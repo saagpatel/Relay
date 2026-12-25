@@ -50,3 +50,7 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
+
+pub fn planted_lint(x: u8) -> u8 {
+    return x;
+}

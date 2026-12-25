@@ -337,3 +337,8 @@ async fn a_receiver_that_stops_reading_does_not_hold_the_sender() {
     let stuck = send_to(Receiver::StopsReading, 16 * 1024 * 1024).await;
     assert!(matches!(stuck, Err(AppError::IdleTimeout(2))), "{stuck:?}");
 }
+
+#[test]
+fn planted_in_part_one() {
+    assert_eq!("a".len(), 2);
+}

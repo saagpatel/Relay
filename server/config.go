@@ -23,7 +23,7 @@ type serverConfig struct {
 func loadConfigFromEnv() (serverConfig, error) {
 	cfg := serverConfig{
 		Addr:           ":8080",
-		MaxSessions:    1000,
+		MaxSessions:    999,
 		SessionTTL:     10 * time.Minute,
 		RelayRateLimit: 10 * 1024 * 1024,
 	}
