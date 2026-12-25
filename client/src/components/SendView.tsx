@@ -80,7 +80,9 @@ export default function SendView() {
   }
 
   return (
-    <div class="w-full max-w-md space-y-6">
+    // `relative` holds the hidden status line below. Without it, that line would lie
+    // outside the scrolling area, and a long list of files would make the window scroll.
+    <div class="relative w-full max-w-md space-y-6">
       <Show when={transfer.phase === "selecting"}>
         <div class="text-center space-y-6">
           <h2 tabindex="-1" data-screen-title class="text-2xl font-semibold">Send Files</h2>
