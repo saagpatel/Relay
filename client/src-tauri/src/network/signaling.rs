@@ -71,7 +71,7 @@ pub enum RelaySignal {
     Requested,
     /// The peer left the signaling room (it also does so once its direct connection is up).
     PeerLeft,
-    /// Something else, ignored.
+    /// Something else; the caller decides what to do with it.
     Other,
 }
 
