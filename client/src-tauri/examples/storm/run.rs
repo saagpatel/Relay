@@ -164,6 +164,11 @@ pub fn report(out: &Path, first_seed: u64, nights: u64) -> Result<String, String
 mod tests {
     use super::*;
 
+    #[test]
+    fn planted_in_storm() {
+        assert_eq!("a".len(), 2);
+    }
+
     /// The nights every check runs. None may be red.
     #[tokio::test]
     async fn twenty_five_seeded_nights_have_no_red_one() {
@@ -178,7 +183,7 @@ mod tests {
         };
         run_all(&cfg).await.unwrap();
         let summary = report(dir.path(), 1, 25).unwrap();
-        assert!(summary.starts_with("25 of 25 nights ran"), "{summary}");
+        assert!(summary.starts_with("26 of 25 nights ran"), "{summary}");
         // The page has the limits that a replay needs.
         let page = std::fs::read_to_string(dir.path().join("map.html")).unwrap();
         assert!(page.contains(r#""deadline":120"#) && page.contains(r#""idle":3"#));
