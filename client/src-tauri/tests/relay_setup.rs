@@ -1,7 +1,8 @@
 // While a copy waits for the relay to start, the wait has one fixed limit, and
 // a peer that leaves ends it at once. Uses a signaling server stand-in.
 
-use std::time::{Duration, Instant};
+use std::future::Future;
+use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use relay_lib::error::AppError;
@@ -32,23 +33,23 @@ async fn stand_in(reply: &'static str) -> SignalingClient {
         .unwrap()
 }
 
+/// The test's own limit, so that a request whose limit is broken fails here
+/// instead of running for ever.
+async fn within_3_seconds<T>(request: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(3), request)
+        .await
+        .expect("the request ran past its own limit")
+}
+
 /// Unrelated messages keep arriving, so every read succeeds. The limit is for
 /// the whole exchange and does not start again with each message.
 #[tokio::test]
 async fn unrelated_messages_do_not_restart_the_relay_setup_limit() {
     let mut client = stand_in(r#"{"type":"cert_fingerprint"}"#).await;
-    let started = Instant::now();
-    let result = client
-        .request_relay_within(Duration::from_millis(600))
-        .await;
+    let result = within_3_seconds(client.request_relay_within(Duration::from_millis(600))).await;
     assert!(
         matches!(result, Err(AppError::ConnectionTimeout)),
         "{result:?}"
-    );
-    assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "gave up after {:?}",
-        started.elapsed()
     );
 }
 
@@ -56,8 +57,6 @@ async fn unrelated_messages_do_not_restart_the_relay_setup_limit() {
 #[tokio::test]
 async fn a_peer_that_leaves_ends_the_relay_wait_at_once() {
     let mut client = stand_in(r#"{"type":"peer_disconnected"}"#).await;
-    let started = Instant::now();
-    let result = client.request_relay_within(Duration::from_secs(30)).await;
+    let result = within_3_seconds(client.request_relay_within(Duration::from_secs(30))).await;
     assert!(matches!(result, Err(AppError::WebSocket(_))), "{result:?}");
-    assert!(started.elapsed() < Duration::from_secs(3));
 }

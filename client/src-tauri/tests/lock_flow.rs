@@ -440,6 +440,12 @@ async fn strict_receiver_refuses_the_relay_when_direct_is_impossible() {
 /// and name the lock. A strict sender is the likeliest to get this wrong.
 #[tokio::test]
 async fn sender_hears_the_receiver_leave_signaling_and_still_uses_the_direct_connection() {
+    let test = receiver_leaves_signaling_before_it_connects();
+    let ended = tokio::time::timeout(Duration::from_secs(60), test).await;
+    ended.expect("one of the two sides hung");
+}
+
+async fn receiver_leaves_signaling_before_it_connects() {
     let server = TestServer::start();
     let work = tempfile::tempdir().unwrap();
     let photo = work.path().join("photo.jpg");
