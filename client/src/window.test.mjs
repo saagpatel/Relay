@@ -132,7 +132,7 @@ test("sending: each new screen's title takes the focus", async () => {
   await relay.press("Send");
   assert.equal(relay.focused(), "Send Files");
   await relay.press("Select Files");
-  assert.match(relay.focused(), /^Select Files/, "focus that is still there stays");
+  assert.match(relay.focused(), /^Select Files/, "the same screen: the focus stays");
   await relay.press("Start Sending");
   assert.equal(relay.focused(), "Transfer Code");
   await relay.emit("stateChanged", { state: "transferring" });

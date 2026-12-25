@@ -20,17 +20,12 @@ export default function App() {
   const [isDragActive, setIsDragActive] = createSignal(false);
 
   // A new screen takes away the button that was pressed, and the focus with it.
-  // Then the title of the new screen gets it: Tab goes on from there, and a
-  // screen reader says what came up, an offer included. Focus that is still
-  // somewhere stays where it is.
+  // So the title of the new screen gets it: Tab goes on from there, and a screen
+  // reader says what came up, an offer included.
   createEffect(
     on(
       () => (showSettings() ? "settings" : transfer.phase),
-      () => {
-        const focused = document.activeElement;
-        if (focused && focused !== document.body) return;
-        document.querySelector<HTMLElement>("[data-screen-title]")?.focus();
-      },
+      () => document.querySelector<HTMLElement>("[data-screen-title]")?.focus(),
       { defer: true }
     )
   );
