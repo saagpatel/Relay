@@ -70,7 +70,7 @@ pub async fn run_all(cfg: &RunConfig) -> Result<(), String> {
             let server = Server::start()?;
             for seed in seeds {
                 let night = run_night(night(seed, deadline, &server)).await;
-                writeln!(out, "{}", row(&night)).map_err(|e| e.to_string())?;
+                writeln!(out, "{}", row(&night, deadline)).map_err(|e| e.to_string())?;
             }
             Ok::<(), String>(())
         }));
@@ -81,7 +81,7 @@ pub async fn run_all(cfg: &RunConfig) -> Result<(), String> {
     Ok(())
 }
 
-fn row(night: &Night) -> Value {
+fn row(night: &Night, deadline: Duration) -> Value {
     json!({
         "seed": night.seed,
         "files": night.files,
@@ -94,6 +94,7 @@ fn row(night: &Night) -> Value {
         "receiver": night.receiver,
         "ms": night.elapsed_ms,
         "idle": idle_limit().as_secs(),
+        "deadline": deadline.as_secs(),
     })
 }
 
@@ -178,7 +179,9 @@ mod tests {
         run_all(&cfg).await.unwrap();
         let summary = report(dir.path(), 1, 25).unwrap();
         assert!(summary.starts_with("25 of 25 nights ran"), "{summary}");
-        assert!(dir.path().join("map.html").exists());
+        // The page has the limits that a replay needs.
+        let page = std::fs::read_to_string(dir.path().join("map.html")).unwrap();
+        assert!(page.contains(r#""deadline":120"#) && page.contains(r#""idle":3"#));
         // A missing night fails the report.
         assert!(report(dir.path(), 1, 26).is_err());
         // A second run would mix its nights with these.
