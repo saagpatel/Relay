@@ -1,12 +1,12 @@
 import { createSignal, onCleanup, Show } from "solid-js";
 import { transfer, setTransfer, resetTransfer } from "../stores/transfer";
 import { settings } from "../stores/settings";
-import { startReceive, acceptTransfer } from "../lib/tauri-bridge";
-import { cancelTransfer } from "../lib/tauri-bridge";
+import { startReceive } from "../lib/tauri-bridge";
 import { formatBytes } from "../lib/format";
 import { useStartGuard } from "../lib/start-guard.mjs";
 import { startSession } from "../lib/start-session.mjs";
-import { acceptOffer, declineOffer } from "../lib/answer-offer.mjs";
+import { acceptOffer } from "../lib/end-session.mjs";
+import { backend, cancelAbandoned, leaveTransfer } from "../lib/leave-transfer";
 import CodeInput from "./CodeInput";
 import FileList from "./FileList";
 
@@ -38,7 +38,7 @@ export default function ReceiveView() {
         ),
       {
         apply: (session) => setTransfer(session),
-        cancel: cancelTransfer,
+        cancel: cancelAbandoned,
         fail: (e) => {
           setTransfer("phase", "error");
           setTransfer("error", String(e));
@@ -47,21 +47,13 @@ export default function ReceiveView() {
     );
   }
 
-  async function handleDecline() {
-    const sessionId = transfer.sessionId;
-    await declineOffer(sessionId, { answer: acceptTransfer, cancel: cancelTransfer });
-    if (transfer.sessionId === sessionId) resetTransfer();
-  }
-
   async function handleAccept() {
     const sessionId = transfer.sessionId;
-    try {
-      await acceptOffer(sessionId, { answer: acceptTransfer, cancel: cancelTransfer });
-    } catch (e) {
-      if (transfer.sessionId !== sessionId) return;
-      setTransfer("phase", "error");
-      setTransfer("error", String(e));
-    }
+    const failed = await acceptOffer(sessionId, backend);
+    if (!failed || transfer.sessionId !== sessionId) return;
+    if (!failed.ended) return setTransfer("stopFailed", true);
+    setTransfer("phase", "error");
+    setTransfer("error", String(failed.error));
   }
 
   return (
@@ -98,10 +90,9 @@ export default function ReceiveView() {
           <p class="text-[#a0a0a0]">Connecting to sender...</p>
           <button
             class="text-sm text-[#a0a0a0] hover:text-white transition-colors"
-            onClick={async () => {
+            onClick={() => {
               guard.invalidate();
-              if (transfer.sessionId) await cancelTransfer(transfer.sessionId).catch(() => undefined);
-              resetTransfer();
+              void leaveTransfer();
             }}
           >
             Cancel
@@ -135,7 +126,7 @@ export default function ReceiveView() {
             </button>
             <button
               class="px-6 py-3 bg-[#1e1e1e] hover:bg-[#2a2a2a] border border-[#333] rounded-lg transition-colors"
-              onClick={handleDecline}
+              onClick={() => leaveTransfer("decline")}
             >
               Decline
             </button>

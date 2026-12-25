@@ -1,10 +1,10 @@
 import { createSignal, onMount, onCleanup, Switch, Match, Show } from "solid-js";
 import { transfer, setTransfer, resetTransfer, addSpeedDataPoint } from "./stores/transfer";
 import { settings, applyTheme } from "./stores/settings";
-import { acceptTransfer, onTransferProgress, cancelTransfer, type ProgressEvent } from "./lib/tauri-bridge";
+import { onTransferProgress, type ProgressEvent } from "./lib/tauri-bridge";
 import { open } from "@tauri-apps/plugin-dialog";
 import { eventFate, phaseForState } from "./lib/phase-transition.mjs";
-import { declineOffer } from "./lib/answer-offer.mjs";
+import { leaveTransfer, mayStillRun } from "./lib/leave-transfer";
 import { escapeAction } from "./lib/escape-action.mjs";
 import { earlyEvents } from "./lib/start-session.mjs";
 import SendView from "./components/SendView";
@@ -140,14 +140,8 @@ export default function App() {
       // Escape: cancel the transfer, decline the offer, or go back
       if (escape !== "none" && !e.repeat) {
         e.preventDefault();
-        const sessionId = transfer.sessionId;
-        if (sessionId && escape === "decline") {
-          await declineOffer(sessionId, { answer: acceptTransfer, cancel: cancelTransfer });
-        } else if (sessionId && escape === "cancel") {
-          // Refused only when the session has ended.
-          await cancelTransfer(sessionId).catch(() => undefined);
-        }
-        if (transfer.sessionId === sessionId) resetTransfer();
+        if (escape === "leave") resetTransfer();
+        else await leaveTransfer(escape);
       }
 
       // Cmd+, / Ctrl+,: Open settings
@@ -277,6 +271,14 @@ export default function App() {
           </Match>
         </Switch>
       </main>
+      <Show when={mayStillRun()}>
+        <p role="alert" class="px-6 py-3 text-sm text-center">
+          The transfer could not be stopped and may still be running.{" "}
+          <button class="underline" onClick={() => leaveTransfer()}>
+            Try again
+          </button>
+        </p>
+      </Show>
       <ConnectionStatus />
 
       {/* Drag-and-drop overlay */}

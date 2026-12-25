@@ -5,6 +5,7 @@ import {
   updateSetting,
 } from "../stores/settings";
 import { transfer } from "../stores/transfer";
+import { mayStillRun } from "../lib/leave-transfer";
 import { settingLocked } from "../lib/require-post-quantum.mjs";
 
 interface Props {
@@ -14,7 +15,7 @@ interface Props {
 export default function Settings(props: Props) {
   // Opening Settings also drops a start still in flight, so what is read here
   // is all that can be running.
-  const transferActive = () => settingLocked(transfer.phase);
+  const transferActive = () => settingLocked(transfer.phase) || mayStillRun();
   const [saveFailed, setSaveFailed] = createSignal(false);
 
   return (
