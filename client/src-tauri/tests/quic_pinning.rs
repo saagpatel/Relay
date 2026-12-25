@@ -198,3 +198,17 @@ async fn copied_certificate_without_its_key_is_refused() {
         "sender accepted a copied certificate signed with the wrong key"
     );
 }
+
+/// The error reaches the log, so it must not name the address. The socket does
+/// IPv4 only, so nothing is sent.
+#[tokio::test]
+async fn an_address_that_cannot_be_used_is_refused_at_once_and_not_named() {
+    let receiver = QuicEndpoint::new(0).await.unwrap();
+    let address = "[2001:db8::1]:50000".parse().unwrap();
+    let refused = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        receiver.connect(address, [0; 32]),
+    );
+    let error = refused.await.expect("it waited").unwrap_err();
+    assert!(!error.to_string().contains("2001"), "{error}");
+}

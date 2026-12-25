@@ -95,12 +95,11 @@ impl QuicEndpoint {
         let endpoint = Endpoint::server(server_config, addr)
             .map_err(|e| AppError::Network(format!("failed to bind QUIC endpoint: {e}")))?;
 
-        info!(
-            "QUIC endpoint listening on {}",
-            endpoint
-                .local_addr()
-                .map_err(|e| AppError::Network(e.to_string()))?
-        );
+        let port = endpoint
+            .local_addr()
+            .map_err(|e| AppError::Network(e.to_string()))?
+            .port();
+        info!("QUIC endpoint listening on port {port}");
 
         Ok(Self {
             endpoint,
@@ -147,19 +146,15 @@ impl QuicEndpoint {
                 .accept()
                 .await
                 .ok_or_else(|| AppError::Network("endpoint closed".into()))?;
-            let remote = incoming.remote_address();
             match incoming.await {
                 Ok(conn) => {
                     let group = negotiated_group(&conn);
                     if self.lacks_required_lock(group) {
-                        warn!("refused QUIC connection from {remote}: not a post-quantum lock");
+                        warn!("refused QUIC connection: not a post-quantum lock");
                         conn.close(1u32.into(), b"post-quantum lock required");
                         continue;
                     }
-                    info!(
-                        "accepted pinned QUIC connection from {} ({group:?})",
-                        conn.remote_address()
-                    );
+                    info!("accepted pinned QUIC connection ({group:?})");
                     return Ok((conn, group));
                 }
                 Err(e) => {
@@ -168,7 +163,7 @@ impl QuicEndpoint {
                     if e.to_string().contains("NoKxGroupsInCommon") {
                         self.no_shared_group.store(true, Ordering::SeqCst);
                     }
-                    warn!("rejected QUIC connection from {remote}: {e}");
+                    warn!("rejected QUIC connection: {e}");
                 }
             }
         }
@@ -242,7 +237,13 @@ impl QuicEndpoint {
         let conn = self
             .endpoint
             .connect_with(client_config, addr, "relay.local")
-            .map_err(|e| AppError::Network(format!("connect: {e}")))?
+            .map_err(|e| match e {
+                // The library's own text has the address in it.
+                quinn::ConnectError::InvalidRemoteAddress(_) => {
+                    AppError::Network("connect: this address cannot be used".into())
+                }
+                e => AppError::Network(format!("connect: {e}")),
+            })?
             .await
             .map_err(|e| AppError::Network(format!("connection failed: {e}")))?;
 
@@ -251,7 +252,7 @@ impl QuicEndpoint {
             conn.close(1u32.into(), b"post-quantum lock required");
             return Err(AppError::PostQuantumRequired);
         }
-        info!("connected to pinned peer at {addr} ({group:?})");
+        info!("connected to pinned peer ({group:?})");
         Ok((conn, group))
     }
 

@@ -184,7 +184,7 @@ pub async fn run_receive_with_signaling(
     let mut transport = match peer_addr {
         Ok(addr) => {
             info!(
-                "receive: attempting QUIC connect to {addr} (timeout {}s)",
+                "receive: attempting QUIC connect (timeout {}s)",
                 RECEIVER_QUIC_TIMEOUT.as_secs()
             );
             match tokio::time::timeout(

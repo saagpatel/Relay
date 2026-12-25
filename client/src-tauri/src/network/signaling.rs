@@ -112,7 +112,7 @@ impl SignalingClient {
         // Normalize URL: strip trailing slash
         let base = server_url.trim_end_matches('/');
         let url = format!("{base}{path}");
-        info!("signaling: connecting to {url}");
+        info!("signaling: connecting");
 
         // Bound what the server or a relayed peer can make us buffer before
         // anything is authenticated: one relay frame plus its length prefix.
@@ -214,10 +214,7 @@ impl SignalingClient {
                     let info = msg.peer_info.ok_or_else(|| {
                         AppError::WebSocket("peer_joined missing peer_info".into())
                     })?;
-                    info!(
-                        "signaling: peer joined (public={}:{})",
-                        info.public_ip, info.public_port
-                    );
+                    info!("signaling: peer joined");
                     return Ok(info);
                 }
                 "error" => {
