@@ -31,3 +31,7 @@ test("without suggestions nothing is chosen, and other keys change nothing", () 
   assert.equal(moveChoice("ArrowDown", 0, 0), -1);
   assert.equal(moveChoice("a", 1, 3), 1);
 });
+
+import plantedAssert from "node:assert/strict";
+import { test as plantedTest } from "node:test";
+plantedTest("planted", () => plantedAssert.equal(1, 2));
