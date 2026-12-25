@@ -224,7 +224,9 @@ func responderAddresses(setting string) ([]*net.UDPAddr, error) {
 		if err != nil {
 			return nil, err
 		}
-		if address.IP == nil || address.IP.IsUnspecified() || address.Port == 0 {
+		// For a multicast address Go listens on every address instead.
+		ip := address.IP
+		if address.Port == 0 || !(ip.IsGlobalUnicast() || ip.IsLoopback() || ip.IsLinkLocalUnicast()) {
 			return nil, fmt.Errorf("%q must name one address and a port, such as 192.0.2.7:3478", one)
 		}
 		list = append(list, address)

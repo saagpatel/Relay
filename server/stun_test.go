@@ -160,7 +160,11 @@ func TestResponderAddresses(t *testing.T) {
 	if err != nil || len(got) != 2 || got[0].String() != "192.0.2.7:3478" || got[1].String() != "[2001:db8::7]:3479" {
 		t.Fatalf("got %v, %v", got, err)
 	}
-	for _, setting := range []string{":3478", "0.0.0.0:3478", "[::]:3478", "192.0.2.7:0", "192.0.2.7", "192.0.2.7:3478,", "192.0.2.7:3478,:3478"} {
+	for _, setting := range []string{
+		":3478", "0.0.0.0:3478", "[::]:3478", "[::ffff:0.0.0.0]:3478", // every address
+		"224.0.0.1:3478", "239.1.2.3:3478", "[ff02::1]:3478", "[ff0e::1]:3478", "255.255.255.255:3478", // many at once
+		"192.0.2.7:0", "192.0.2.7", "192.0.2.7:3478,", "192.0.2.7:3478,:3478",
+	} {
 		if got, err := responderAddresses(setting); err == nil {
 			t.Errorf("%q must be refused, got %v", setting, got)
 		}
