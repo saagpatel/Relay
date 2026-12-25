@@ -78,6 +78,7 @@ async function openRelay() {
     return found;
   };
   return {
+    window,
     document,
     answers,
     calls,
@@ -383,4 +384,25 @@ test("a transfer that is done before the cancel arrives shows that it is done", 
   assert.equal(relay.focused(), shown);
   assert.ok(!relay.has("Receiving..."));
   assert.notEqual(shown, "Relay");
+});
+
+test("open Settings show what another copy of Relay stored, and the next start uses it", async () => {
+  const relay = await openRelay();
+  await relay.press("Settings");
+  const box = () => relay.find('input[type="checkbox"]');
+  assert.equal(box().checked, false);
+  box().click();
+  await settle();
+  assert.equal(relay.window.localStorage.getItem("relay:requirePostQuantum"), "true");
+  assert.equal(box().checked, true);
+  // The other copy shares the storage.
+  relay.window.localStorage.setItem("relay:requirePostQuantum", "false");
+  relay.window.dispatchEvent(new relay.window.Event("focus"));
+  await settle();
+  assert.equal(box().checked, false, "the box follows");
+  relay.window.localStorage.setItem("relay:requirePostQuantum", "true");
+  await relay.press("Close");
+  await enterCode(relay);
+  const [, start] = relay.calls.find(([command]) => command === "start_receive");
+  assert.equal(start.requirePostQuantum, true, "the start reads what is stored");
 });
