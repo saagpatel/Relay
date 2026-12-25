@@ -37,7 +37,8 @@ pub enum Kind {
     /// The network is cut as this message would have been sent.
     Cut,
     /// From this message on nothing is delivered either way, but the
-    /// connections stay open: a silent network.
+    /// connections stay open, and neither side sees the other one close: a
+    /// silent network.
     Silence,
 }
 
@@ -265,10 +266,14 @@ mod tests {
             Schedule::one_cut(1, shape()).describe(),
             "seed=1 s2r#14:cut"
         );
-        assert_eq!(
-            Schedule::from_seed(6, shape()).describe(),
-            "seed=6 s2r#0:delay1000 s2r#11:delay200 s2r#18:delay50"
-        );
+        for pinned in [
+            "seed=6 s2r#0:delay1000 s2r#11:delay200 s2r#18:delay50",
+            "seed=72 s2r#10:silence",
+            "seed=113 s2r#5:dup r2s#0:drop",
+        ] {
+            let seed = pinned[5..].split(' ').next().unwrap().parse().unwrap();
+            assert_eq!(Schedule::from_seed(seed, shape()).describe(), pinned);
+        }
     }
 
     #[test]

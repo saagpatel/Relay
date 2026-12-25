@@ -90,7 +90,7 @@ function choose(seed) {
   fact("Sender", row.sender);
   fact("Receiver", row.receiver);
   fact("Took", `${(row.ms / 1000).toFixed(1)} s`);
-  fact("Replay", `cd client/src-tauri && cargo run --example storm -- night --seed ${seed}`, "code");
+  fact("Replay", `cd client/src-tauri && cargo run --example storm -- night --seed ${seed} --idle-secs ${row.idle} --deadline-secs ${row.deadline}`, "code");
   detail.replaceChildren(make("h2", `Seed ${seed}: ${names[row.verdict]}${row.red ? " (red)" : ""}`), facts);
 }
 
@@ -116,7 +116,7 @@ grid.addEventListener("keydown", (e) => {
   if (next) { windows[at].tabIndex = -1; next.tabIndex = 0; next.focus(); }
 });
 
-if (rows.length) document.getElementById("idle").textContent = ` The limits for silence were shorter than in the app: ${rows[0].idle} seconds where it waits 30.`;
+if (rows.length && rows[0].idle < 30) document.getElementById("idle").textContent = ` The limits for silence were shorter than in the app: ${rows[0].idle} seconds where it waits 30.`;
 
 const count = (label) => rows.filter((r) => r.verdict === label).length;
 const legend = document.getElementById("legend");
