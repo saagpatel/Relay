@@ -1,5 +1,6 @@
 import { createEffect, createSignal, on, onMount, onCleanup, Switch, Match, Show } from "solid-js";
 import { transfer, setTransfer, resetTransfer, refuseFiles, addSpeedDataPoint } from "./stores/transfer";
+import { showSettings, setShowSettings, thisVisit } from "./stores/transfer";
 import { settings, applyTheme } from "./stores/settings";
 import { onTransferProgress, type ProgressEvent } from "./lib/tauri-bridge";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -19,7 +20,6 @@ import "./styles/app.css";
 
 export default function App() {
   let unlisten: (() => void) | undefined;
-  const [showSettings, setShowSettings] = createSignal(false);
   const [isDragActive, setIsDragActive] = createSignal(false);
 
   // A new screen takes away the button that was pressed, and the focus with it.
@@ -102,8 +102,7 @@ export default function App() {
     };
     mediaQuery.addEventListener("change", handleThemeChange);
 
-    // Add keyboard shortcuts. A picker or the clipboard can take long to answer, and by
-    // then something else may be on screen.
+    // Add keyboard shortcuts
     const isHome = () => transfer.phase === "idle" && !showSettings();
     const handleKeyDown = async (e: KeyboardEvent) => {
       const isMac = navigator.platform.toUpperCase().indexOf("MAC") >= 0;
@@ -128,8 +127,9 @@ export default function App() {
       if (metaKey && e.key === "o") {
         e.preventDefault();
         if (isHome()) {
+          const here = thisVisit();
           const selected = await open({ multiple: true, directory: false });
-          if (selected && isHome()) {
+          if (selected && here()) {
             const paths = Array.isArray(selected) ? selected : [selected];
             setTransfer("phase", "selecting");
             setTransfer("role", "sender");
@@ -143,8 +143,9 @@ export default function App() {
         if (isHome()) {
           e.preventDefault();
           try {
+            const here = thisVisit();
             const clipboardText = await navigator.clipboard.readText();
-            if (clipboardText && isHome()) {
+            if (clipboardText && here()) {
               // Check if it matches transfer code format (number-word-word)
               const codePattern = /^[1-9]\d{0,4}-[a-z]+-[a-z]+$/i;
               if (codePattern.test(clipboardText.trim())) {

@@ -50,29 +50,26 @@ export const earlyEvents = createEarlyEvents();
  * `start` gets `values`, as they are now: whatever changes on the screen during the wait
  * belongs to a later start. So it must read nothing else.
  *
- * Run `start` under `guard` and hand the new session, and the backend's whole
+ * Run `start` in the visit of `here` and hand the new session, and the backend's whole
  * answer, to `apply`. The answer is the session id, or has it in `session_id`. If the start
  * was abandoned meanwhile, the session is cancelled instead, and a late error
  * is dropped.
  */
-export async function startSession(guard, start, { values, ready, apply, cancel, fail, early = earlyEvents }) {
+export async function startSession(here, start, { values, ready, apply, cancel, fail, early = earlyEvents }) {
   const now = values.map((value) => (Array.isArray(value) ? [...value] : value));
-  const token = guard.begin();
-  if (token === null) return;
   early.begin();
   try {
     await ready();
-    if (!guard.isCurrent(token)) return;
+    if (!here()) return;
     const answer = await start(...now);
     const sessionId = typeof answer === "string" ? answer : answer.session_id;
-    if (guard.isCurrent(token)) {
+    if (here()) {
       apply(newSession(sessionId), answer);
       early.replay(sessionId);
     } else await cancel(sessionId).catch(() => undefined);
   } catch (e) {
-    if (guard.isCurrent(token)) fail(e);
+    if (here()) fail(e);
   } finally {
-    guard.end(token);
     early.end();
   }
 }
