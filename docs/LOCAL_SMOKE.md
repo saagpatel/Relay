@@ -106,7 +106,10 @@ Fail:
 
 ### 5. Multi-file or folder transfer
 
+Drag two files and a folder from the file manager into the window, and send them.
+
 Pass:
+- The window says "Drop files to send" while they are over it, and lists all three after the drop
 - Nested visible files arrive intact
 - Relative paths are preserved
 - Counts and summary are correct

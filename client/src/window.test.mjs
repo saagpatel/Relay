@@ -49,7 +49,8 @@ async function openRelay() {
   const refused = new Set();
   /** Commands whose answer waits for a promise. */
   const late = new Map();
-  let progress;
+  /** Who listens to which event of the backend. */
+  const listeners = {};
   const lock = { required: false };
   const answers = {
     start_send: { code: "7-cabin-crane", session_id: "s1", port: 5000 },
@@ -58,9 +59,10 @@ async function openRelay() {
   };
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
   window.__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main", windowLabel: "main" } },
     transformCallback: (callback) => callbacks.push(callback) - 1,
     async invoke(command, args) {
-      if (command === "plugin:event|listen") progress = callbacks[args.handler];
+      if (command === "plugin:event|listen") listeners[args.event] = callbacks[args.handler];
       // Copied, because objects of another window never count as equal here.
       else calls.push([command, { ...args }]);
       if (late.has(command)) await late.get(command);
@@ -113,8 +115,15 @@ async function openRelay() {
       field.dispatchEvent(new window.InputEvent("input", { bubbles: true }));
       await settle();
     },
+    /** What Tauri says of a drag: "enter", "over", "drop" or "leave". */
+    async drag(type, paths) {
+      const event = `tauri://drag-${type}`;
+      const position = { x: 300, y: 200 };
+      listeners[event]({ event, id: 1, payload: type === "leave" ? null : { paths, position } });
+      await settle();
+    },
     async emit(type, more) {
-      progress({ event: "transfer:progress", id: 1, payload: { type, session_id: "s1", ...more } });
+      listeners["transfer:progress"]({ event: "transfer:progress", id: 1, payload: { type, session_id: "s1", ...more } });
       await settle();
     },
   };
@@ -596,15 +605,14 @@ for (const [command, startFiles, shown] of [
   });
 }
 
-/** Drops one file on the window, or only drags it there. */
-async function drop(relay, path, types = ["dragover", "drop"]) {
-  for (const type of types) {
-    const event = new relay.window.Event(type, { bubbles: true, cancelable: true });
-    event.dataTransfer = { types: ["Files"], files: [{ path }] };
-    relay.document.body.dispatchEvent(event);
-    await settle();
-    if (type === "dragover") assert.equal(relay.has("Drop files to send"), event.dataTransfer.dropEffect === "copy");
-  }
+const invited = (relay) => relay.has("Drop files to send");
+
+/** Drags files over the window and drops them there. */
+async function drop(relay, ...paths) {
+  await relay.drag("enter", paths);
+  await relay.drag("over");
+  await relay.drag("drop", paths);
+  assert.ok(!invited(relay));
 }
 
 test("a start sends the files that were there at the click, whatever comes while it waits", async () => {
@@ -1013,22 +1021,58 @@ test("a lock change that is refused leaves the box unknown until the window has 
   assert.ok(relay.find('[role="alert"]'), "the error stays");
 });
 
+test("dropped files and folders are taken as they come, and the window invites them", async () => {
+  const relay = await openRelay();
+  await relay.drag("enter", ["/pretend/a.jpg"]);
+  assert.ok(invited(relay));
+  await relay.drag("leave");
+  assert.ok(!invited(relay) && relay.has("Share files. No cloud."));
+  await drop(relay, "/pretend/a.jpg", "/pretend/b.jpg", "/pretend/a folder");
+  assert.ok(relay.has("Send Files"));
+  // On the send screen the new ones replace the old ones.
+  await drop(relay, "/pretend/c.jpg", "/pretend/a folder");
+  assert.ok(!relay.has("a.jpg"));
+  await relay.press("Start Sending");
+  const [, sent] = relay.calls.find(([command]) => command === "start_send");
+  assert.deepEqual([...sent.filePaths], ["/pretend/c.jpg", "/pretend/a folder"]);
+  // The code waits now.
+  await relay.drag("enter", ["/pretend/d.jpg"]);
+  assert.ok(!invited(relay));
+  await relay.drag("drop", ["/pretend/d.jpg"]);
+  assert.ok(relay.has("Waiting for receiver..."));
+});
+
+test("a dragged text, which has no path, does nothing", async () => {
+  const relay = await openRelay();
+  for (const type of ["enter", "over", "drop"]) {
+    await relay.drag(type, type === "over" ? undefined : []);
+    assert.ok(!invited(relay) && relay.has("Share files. No cloud."), type);
+  }
+});
+
 test("a file that is dragged over a start is refused with a word, a dragged text is not", async () => {
   const relay = await openRelay();
   relay.late.set("start_send", new Promise(() => {}));
-  await sendFiles(relay);
   const said = () => relay.has("The files of this transfer are fixed.");
-  const event = new relay.window.Event("dragover", { bubbles: true, cancelable: true });
-  event.dataTransfer = { types: ["text/plain"], files: [] };
-  relay.document.body.dispatchEvent(event);
-  await settle();
-  assert.ok(!said());
-  // A browser sends no drop after this one.
-  await drop(relay, "/pretend/late.jpg", ["dragover"]);
+  for (const name of ["Send", "Select Files"]) await relay.press(name);
+  // The drag was there before the start.
+  await relay.drag("enter", ["/pretend/late.jpg"]);
+  assert.ok(invited(relay));
+  await relay.press("Start Sending");
+  assert.ok(!invited(relay) && !said());
+  await relay.drag("over");
   assert.ok(said());
   const line = relay.find('[role="status"]').lastChild;
-  await drop(relay, "/pretend/late.jpg", ["dragover"]);
+  await relay.drag("over");
+  await relay.drag("drop", ["/pretend/late.jpg"]);
   assert.equal(relay.find('[role="status"]').lastChild, line, "said once");
+  assert.ok(!relay.has("late.jpg"));
+
+  const other = await openRelay();
+  other.late.set("start_send", new Promise(() => {}));
+  await sendFiles(other);
+  for (const type of ["enter", "over", "drop"]) await other.drag(type, type === "over" ? undefined : []);
+  assert.ok(!other.has("The files of this transfer are fixed."));
 });
 
 test("a drop while Settings are open changes no files behind them", async () => {
@@ -1036,9 +1080,9 @@ test("a drop while Settings are open changes no files behind them", async () => 
   await relay.press("Send");
   await drop(relay, "/pretend/first.jpg");
   await relay.key(",", { metaKey: true, ctrlKey: true });
-  await drop(relay, "/pretend/second.jpg", ["dragover"]);
-  assert.ok(!relay.has("Drop files to send"));
-  await drop(relay, "/pretend/second.jpg");
+  await relay.drag("enter", ["/pretend/second.jpg"]);
+  assert.ok(!invited(relay));
+  await relay.drag("drop", ["/pretend/second.jpg"]);
   await relay.key("Escape");
   assert.ok(relay.has("first.jpg") && !relay.has("second.jpg"));
 });

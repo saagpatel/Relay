@@ -1,7 +1,7 @@
 import { createEffect, createSignal, on, onMount, onCleanup, Switch, Match, Show } from "solid-js";
 import { transfer, setTransfer, resetTransfer, refuseFiles, addSpeedDataPoint } from "./stores/transfer";
 import { settings, applyTheme } from "./stores/settings";
-import { onTransferProgress, type ProgressEvent } from "./lib/tauri-bridge";
+import { onFileDrag, onTransferProgress, type FileDrag, type ProgressEvent } from "./lib/tauri-bridge";
 import { open } from "@tauri-apps/plugin-dialog";
 import { eventFate, phaseForState } from "./lib/phase-transition.mjs";
 import { connectionForEvent } from "./lib/connection-line.mjs";
@@ -21,7 +21,32 @@ import "./styles/app.css";
 export default function App() {
   let unlisten: (() => void) | undefined;
   const [showSettings, setShowSettings] = createSignal(false);
-  const [isDragActive, setIsDragActive] = createSignal(false);
+  const [isDragging, setIsDragging] = createSignal(false);
+  const takesFiles = () =>
+    (transfer.phase === "idle" || transfer.phase === "selecting") &&
+    !transfer.starting &&
+    !showSettings();
+
+  /** Files over the window. The page itself hears nothing of them: Tauri keeps such drags. */
+  function handleFileDrag(event: FileDrag) {
+    // A dragged text comes as well, without a path.
+    if ("paths" in event) setIsDragging(event.paths.length > 0);
+    if (event.type === "leave") setIsDragging(false);
+    // A start on its way says why it takes none.
+    if (isDragging()) refuseFiles();
+    if (event.type !== "drop") return;
+    if (isDragging() && takesFiles()) {
+      setTransfer("phase", "selecting");
+      setTransfer("role", "sender");
+      setTransfer("selectedFiles", event.paths);
+    }
+    setIsDragging(false);
+  }
+
+  onMount(() => {
+    const listening = onFileDrag(handleFileDrag);
+    onCleanup(() => void listening.then((stop) => stop()));
+  });
 
   // A new screen takes away the button that was pressed, and the focus with it.
   // So the title of the new screen gets it: Tab goes on from there, and a screen
@@ -43,61 +68,6 @@ export default function App() {
   onMount(async () => {
     earlyEvents.listen(handleProgressEvent);
     unlisten = await onTransferProgress(handleProgressEvent);
-
-    // Add drag-and-drop handlers
-    const handleDragOver = (e: DragEvent) => {
-      e.preventDefault();
-      e.stopPropagation();
-      const taken = !transfer.starting && !showSettings();
-      if (e.dataTransfer) {
-        e.dataTransfer.dropEffect = taken ? "copy" : "none";
-        // After "none" no drop follows, so a start has to say here why it takes no files.
-        if (e.dataTransfer.types.includes("Files")) refuseFiles();
-      }
-      setIsDragActive(taken);
-    };
-
-    const handleDragLeave = (e: DragEvent) => {
-      e.preventDefault();
-      e.stopPropagation();
-      setIsDragActive(false);
-    };
-
-    const handleDrop = async (e: DragEvent) => {
-      e.preventDefault();
-      e.stopPropagation();
-      setIsDragActive(false);
-
-      // The send screen may be behind Settings, where nobody sees its files change.
-      if (showSettings()) return;
-
-      // Only handle drops when in idle or selecting phase
-      if (transfer.phase !== "idle" && transfer.phase !== "selecting") {
-        return;
-      }
-
-      if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
-        const paths: string[] = [];
-        for (let i = 0; i < e.dataTransfer.files.length; i++) {
-          const file = e.dataTransfer.files[i];
-          // @ts-ignore - Tauri adds path property to File objects
-          if (file.path) {
-            // @ts-ignore
-            paths.push(file.path);
-          }
-        }
-
-        if (paths.length > 0 && !refuseFiles()) {
-          setTransfer("phase", "selecting");
-          setTransfer("role", "sender");
-          setTransfer("selectedFiles", paths);
-        }
-      }
-    };
-
-    document.addEventListener("dragover", handleDragOver);
-    document.addEventListener("dragleave", handleDragLeave);
-    document.addEventListener("drop", handleDrop);
 
     // Listen for system theme changes
     const mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
@@ -182,9 +152,6 @@ export default function App() {
     document.addEventListener("keydown", handleKeyDown);
 
     return () => {
-      document.removeEventListener("dragover", handleDragOver);
-      document.removeEventListener("dragleave", handleDragLeave);
-      document.removeEventListener("drop", handleDrop);
       mediaQuery.removeEventListener("change", handleThemeChange);
       document.removeEventListener("keydown", handleKeyDown);
     };
@@ -316,7 +283,7 @@ export default function App() {
       <ConnectionStatus />
 
       {/* Drag-and-drop overlay */}
-      <Show when={isDragActive()}>
+      <Show when={isDragging() && takesFiles()}>
         <div class="drag-overlay">
           <div class="drag-overlay-content">
             <svg class="w-16 h-16 text-on-scrim mb-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
