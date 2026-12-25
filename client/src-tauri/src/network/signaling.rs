@@ -124,9 +124,13 @@ impl SignalingClient {
         let config = WebSocketConfig::default()
             .max_message_size(Some(limit))
             .max_frame_size(Some(limit));
+        // Relay frames go over this connection too. Each is written whole, so
+        // TCP must not hold a small one back until the one before is
+        // acknowledged: that costs about 40 ms for every small file.
+        let send_at_once = true;
         let (ws, _response) = tokio::time::timeout(
             ALLOCATION_TIMEOUT,
-            connect_async_with_config(&url, Some(config), false),
+            connect_async_with_config(&url, Some(config), send_at_once),
         )
         .await
         .map_err(|_| AppError::WebSocket("timed out connecting to the signaling server".into()))?
@@ -202,8 +206,8 @@ impl SignalingClient {
                     let err_msg = msg.message.unwrap_or_else(|| "unknown error".into());
                     return Err(AppError::WebSocket(format!("server error: {err_msg}")));
                 }
-                other => {
-                    debug!("signaling: ignoring '{other}' while waiting for allocation");
+                _ => {
+                    debug!("signaling: ignoring another message while waiting for allocation");
                 }
             }
         }
@@ -225,8 +229,8 @@ impl SignalingClient {
                     let err_msg = msg.message.unwrap_or_else(|| "unknown error".into());
                     return Err(AppError::WebSocket(format!("server error: {err_msg}")));
                 }
-                other => {
-                    debug!("signaling: ignoring message type '{other}' while waiting for peer");
+                _ => {
+                    debug!("signaling: ignoring another message while waiting for peer");
                 }
             }
         }
@@ -270,8 +274,8 @@ impl SignalingClient {
                     let err_msg = msg.message.unwrap_or_else(|| "unknown error".into());
                     return Err(AppError::WebSocket(format!("server error: {err_msg}")));
                 }
-                other => {
-                    debug!("signaling: ignoring '{other}' during SPAKE2 exchange");
+                _ => {
+                    debug!("signaling: ignoring another message during SPAKE2 exchange");
                 }
             }
         }
@@ -385,8 +389,8 @@ impl SignalingClient {
                     let err_msg = msg.message.unwrap_or_else(|| "unknown error".into());
                     return Err(AppError::WebSocket(format!("server error: {err_msg}")));
                 }
-                other => {
-                    debug!("signaling: ignoring '{other}' during fingerprint exchange");
+                _ => {
+                    debug!("signaling: ignoring another message during fingerprint exchange");
                 }
             }
         }
@@ -450,8 +454,8 @@ impl SignalingClient {
                         "the other side left before the relay was ready".into(),
                     ));
                 }
-                other => {
-                    debug!("signaling: ignoring '{other}' while waiting for relay_active");
+                _ => {
+                    debug!("signaling: ignoring another message while waiting for relay_active");
                 }
             }
         }
@@ -471,8 +475,8 @@ impl SignalingClient {
                 let err_msg = msg.message.unwrap_or_else(|| "unknown error".into());
                 Err(AppError::WebSocket(format!("server error: {err_msg}")))
             }
-            other => {
-                debug!("signaling: got '{other}' instead of relay_request");
+            _ => {
+                debug!("signaling: got another message instead of relay_request");
                 Ok(RelaySignal::Other)
             }
         }
@@ -539,8 +543,7 @@ impl SignalingClient {
                         }
                     } else {
                         debug!(
-                            "signaling: protocol_version missing on '{}'; assuming legacy-compatible peer",
-                            msg.msg_type
+                            "signaling: protocol_version missing; assuming legacy-compatible peer"
                         );
                     }
                     return Ok(msg);

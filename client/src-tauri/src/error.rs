@@ -32,6 +32,9 @@ pub enum AppError {
     #[error("Checksum mismatch for file: {0}")]
     ChecksumMismatch(String),
 
+    #[error("'{name}' was not saved: {why}")]
+    FileNotSaved { name: String, why: String },
+
     #[error("Code already in use")]
     CodeInUse,
 
@@ -45,11 +48,51 @@ pub enum AppError {
     )]
     PostQuantumRequired,
 
+    #[error("The other side went silent for {0} seconds, so the transfer stopped.")]
+    IdleTimeout(u64),
+
+    #[error("No answer came from the other side in time, so the transfer stopped.")]
+    NoAnswer,
+
+    #[error("The sender stopped: {0}")]
+    SenderStopped(String),
+
+    #[error("The connection was lost before the transfer finished.")]
+    ConnectionLost,
+
     #[error("Connection timeout")]
     ConnectionTimeout,
 
     #[error("Invalid transfer code: {0}")]
     InvalidCode(String),
+}
+
+impl AppError {
+    /// What the log says about an error. The full text can hold words of the server, of the other
+    /// side or of a library, and those can name an address. The window shows the full text.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Crypto(_) => "crypto error",
+            Self::Network(_) => "network error",
+            Self::Transfer(_) => "transfer error",
+            Self::Io(_) => "file error",
+            Self::Serialization(_) => "serialization error",
+            Self::WebSocket(_) => "signaling or relay error",
+            Self::SessionExpired => "session expired",
+            Self::Cancelled => "cancelled",
+            Self::PeerRejected => "rejected by the other side",
+            Self::ChecksumMismatch(_) => "checksum mismatch",
+            Self::FileNotSaved { .. } => "a file was not saved",
+            Self::CodeInUse => "code already in use",
+            Self::PostQuantumRequired => "post-quantum lock required",
+            Self::IdleTimeout(_) => "the other side went silent",
+            Self::NoAnswer => "no answer from the other side",
+            Self::SenderStopped(_) => "stopped by the sender",
+            Self::ConnectionLost => "connection lost",
+            Self::ConnectionTimeout => "timed out",
+            Self::InvalidCode(_) => "invalid code",
+        }
+    }
 }
 
 impl serde::Serialize for AppError {
