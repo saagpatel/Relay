@@ -1,9 +1,9 @@
 import { Show, createSignal } from "solid-js";
 import { open } from "@tauri-apps/plugin-dialog";
-import { transfer, setTransfer, resetTransfer } from "../stores/transfer";
+import { transfer, setTransfer } from "../stores/transfer";
 import { settings } from "../stores/settings";
 import { startSend } from "../lib/tauri-bridge";
-import { cancelTransfer } from "../lib/tauri-bridge";
+import { cancelAbandoned, leaveTransfer } from "../lib/leave-transfer";
 import { useStartGuard } from "../lib/start-guard.mjs";
 import { startSession } from "../lib/start-session.mjs";
 import CodeDisplay from "./CodeDisplay";
@@ -63,7 +63,7 @@ export default function SendView() {
           });
           setStarting(false);
         },
-        cancel: cancelTransfer,
+        cancel: cancelAbandoned,
         fail: (e) => {
           setTransfer("phase", "error");
           setTransfer("error", String(e));
@@ -123,10 +123,9 @@ export default function SendView() {
 
           <button
             class="text-sm text-muted hover:text-fg transition-colors"
-            onClick={async () => {
+            onClick={() => {
               abandonStart();
-              if (transfer.sessionId) await cancelTransfer(transfer.sessionId).catch(() => undefined);
-              resetTransfer();
+              void leaveTransfer();
             }}
           >
             Back
@@ -148,11 +147,9 @@ export default function SendView() {
           </Show>
           <button
             class="text-sm text-muted hover:text-fg transition-colors"
-            onClick={async () => {
+            onClick={() => {
               abandonStart();
-              // Release the session (and its nameplate) on the backend too.
-              if (transfer.sessionId) await cancelTransfer(transfer.sessionId).catch(() => undefined);
-              resetTransfer();
+              void leaveTransfer();
             }}
           >
             Cancel
