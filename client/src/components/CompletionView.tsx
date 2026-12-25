@@ -9,7 +9,7 @@ export default function CompletionView() {
       </div>
 
       <div class="space-y-1">
-        <h2 class="text-2xl font-semibold">Transfer Complete</h2>
+        <h2 tabindex="-1" data-screen-title class="text-2xl font-semibold">Transfer Complete</h2>
         <p class="text-muted">
           {transfer.summary.fileCount} file(s) transferred successfully
         </p>

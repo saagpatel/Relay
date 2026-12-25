@@ -23,3 +23,5 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 
 - Light theme: every screen and the speed graph use theme colors instead of fixed ones, all text reaches 4.5 to 1 in both themes, keyboard focus is visible, and the spinner and waiting dot stop under reduced motion. Padding and margin utilities now apply (an unlayered reset had been cancelling them).
+- Keyboard and screen reader: each new screen, an incoming offer included, takes the focus to its title; word suggestions work with the arrow keys and Enter; the progress bar has a name and a value. Escape on an offer declines it, so the sender is told.
+- The speed graph shows its numbers in full, chosen files no longer claim "0 B", and a typed dash does not stay in the number field.

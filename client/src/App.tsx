@@ -1,9 +1,10 @@
-import { createSignal, onMount, onCleanup, Switch, Match, Show } from "solid-js";
+import { createEffect, createSignal, on, onMount, onCleanup, Switch, Match, Show } from "solid-js";
 import { transfer, setTransfer, resetTransfer, addSpeedDataPoint } from "./stores/transfer";
 import { settings, applyTheme } from "./stores/settings";
-import { onTransferProgress, cancelTransfer, type ProgressEvent } from "./lib/tauri-bridge";
+import { acceptTransfer, onTransferProgress, cancelTransfer, type ProgressEvent } from "./lib/tauri-bridge";
 import { open } from "@tauri-apps/plugin-dialog";
 import { phaseForState } from "./lib/phase-transition.mjs";
+import { escapeAction } from "./lib/escape-action.mjs";
 import { connectionForEvent } from "./lib/connection-line.mjs";
 import SendView from "./components/SendView";
 import ReceiveView from "./components/ReceiveView";
@@ -17,6 +18,22 @@ export default function App() {
   let unlisten: (() => void) | undefined;
   const [showSettings, setShowSettings] = createSignal(false);
   const [isDragActive, setIsDragActive] = createSignal(false);
+
+  // A new screen takes away the button that was pressed, and the focus with it.
+  // Then the title of the new screen gets it: Tab goes on from there, and a
+  // screen reader says what came up, an offer included. Focus that is still
+  // somewhere stays where it is.
+  createEffect(
+    on(
+      () => (showSettings() ? "settings" : transfer.phase),
+      () => {
+        const focused = document.activeElement;
+        if (focused && focused !== document.body) return;
+        document.querySelector<HTMLElement>("[data-screen-title]")?.focus();
+      },
+      { defer: true }
+    )
+  );
 
   onMount(async () => {
     unlisten = await onTransferProgress(handleProgressEvent);
@@ -125,22 +142,20 @@ export default function App() {
         }
       }
 
-      // Escape: Cancel transfer or go back
+      // Escape: cancel the transfer, decline the offer, or go back
       if (e.key === "Escape") {
-        if (transfer.phase === "transferring" || transfer.phase === "waiting" || transfer.phase === "connecting") {
-          e.preventDefault();
-          if (transfer.sessionId) {
-            try {
-              await cancelTransfer(transfer.sessionId);
-            } catch (err) {
-              console.warn("Cancel transfer failed:", err);
-            }
+        const action = escapeAction(transfer.phase);
+        if (action === "none") return;
+        e.preventDefault();
+        if (transfer.sessionId) {
+          try {
+            if (action === "cancel") await cancelTransfer(transfer.sessionId);
+            if (action === "decline") await acceptTransfer(transfer.sessionId, false);
+          } catch (err) {
+            console.warn("Telling the other side failed:", err);
           }
-          resetTransfer();
-        } else if (transfer.phase !== "idle") {
-          e.preventDefault();
-          resetTransfer();
         }
+        resetTransfer();
       }
 
       // Cmd+, / Ctrl+,: Open settings
@@ -293,7 +308,7 @@ function HomeScreen(props: { onOpenSettings: () => void }) {
         </button>
       </div>
       <div class="space-y-2">
-        <h1 class="text-4xl font-bold tracking-tight">Relay</h1>
+        <h1 tabindex="-1" data-screen-title class="text-4xl font-bold tracking-tight">Relay</h1>
         <p class="text-muted text-lg">
           Share files. No cloud. No accounts.
         </p>
@@ -329,7 +344,7 @@ function ErrorScreen() {
         <span class="text-bad text-2xl">!</span>
       </div>
       <div class="space-y-2" role="alert">
-        <h2 class="text-xl font-semibold">Transfer Failed</h2>
+        <h2 tabindex="-1" data-screen-title class="text-xl font-semibold">Transfer Failed</h2>
         <p class="text-muted">{transfer.error}</p>
       </div>
       <button
