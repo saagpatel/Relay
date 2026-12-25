@@ -4,7 +4,7 @@ import { createSignal } from "solid-js";
 const PATIENCE_MS = 2000;
 
 const NOT_STARTED =
-  "Relay is still waiting to hear whether the change of the lock setting was saved, " +
+  "Relay is still waiting to hear whether the change of a setting was saved, " +
   "so no transfer was started. Try again in a moment, or restart Relay.";
 
 /**

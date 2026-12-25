@@ -1,7 +1,7 @@
 import { Show, onCleanup } from "solid-js";
 import { open } from "@tauri-apps/plugin-dialog";
 import { refuseFiles, thisVisit, transfer, setTransfer } from "../stores/transfer";
-import { lockRule } from "../stores/lock-rule";
+import { settingsSettled } from "../stores/connect-homes";
 import { settings } from "../stores/settings";
 import { startSend } from "../lib/tauri-bridge";
 import { cancelAbandoned, leaveTransfer } from "../lib/leave-transfer";
@@ -39,7 +39,7 @@ export default function SendView() {
       startSend,
       {
         values: [transfer.selectedFiles, settings.signalServerUrl || undefined],
-        ready: lockRule.settled,
+        ready: settingsSettled,
         apply: (session, answer) =>
           setTransfer({
             ...session,

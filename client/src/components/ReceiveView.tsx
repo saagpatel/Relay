@@ -1,6 +1,6 @@
 import { createSignal, onCleanup, Show } from "solid-js";
 import { thisVisit, transfer, setTransfer, resetTransfer } from "../stores/transfer";
-import { lockRule } from "../stores/lock-rule";
+import { settingsSettled } from "../stores/connect-homes";
 import { settings } from "../stores/settings";
 import { startReceive } from "../lib/tauri-bridge";
 import { formatBytes } from "../lib/format";
@@ -31,7 +31,7 @@ export default function ReceiveView() {
       startReceive,
       {
         values: [code, dir, settings.signalServerUrl || undefined],
-        ready: lockRule.settled,
+        ready: settingsSettled,
         apply: (session) => setTransfer(session),
         cancel: cancelAbandoned,
         fail: (e) => {

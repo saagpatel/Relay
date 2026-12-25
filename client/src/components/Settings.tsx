@@ -1,4 +1,5 @@
-import { Show, createEffect, onCleanup, onMount } from "solid-js";
+import StoredCheckbox from "./StoredCheckbox";
+import { connectHomes } from "../stores/connect-homes";
 import { lockRule } from "../stores/lock-rule";
 import { settings, updateSetting } from "../stores/settings";
 
@@ -7,30 +8,6 @@ interface Props {
 }
 
 export default function Settings(props: Props) {
-  let box!: HTMLInputElement;
-  const unknown = () => lockRule.required() === undefined;
-  const status = () => {
-    const saving = lockRule.saving() && lockRule.error() === undefined;
-    // Short, so that it fits beside the box and nothing below jumps with a click.
-    if (!unknown()) return saving && "Not confirmed yet.";
-    return (
-      "It is not known whether this is on. " +
-      (saving
-        ? "Relay is still waiting to hear about the last change, and asks again after that."
-        : "Relay asks again when its window comes to the front.")
-    );
-  };
-  createEffect(() => {
-    box.checked = lockRule.required() === true;
-    // Neither on nor off.
-    box.indeterminate = unknown();
-  });
-  const refresh = () => void lockRule.refresh();
-  onMount(refresh);
-  // Another open copy of Relay may have changed it.
-  window.addEventListener("focus", refresh);
-  onCleanup(() => window.removeEventListener("focus", refresh));
-
   return (
     <div class="w-full max-w-md space-y-6">
       <div class="flex items-center justify-between">
@@ -81,41 +58,26 @@ export default function Settings(props: Props) {
           />
         </div>
 
-        <div class="space-y-2">
-          <div class="flex flex-wrap items-center gap-2">
-            <label class="flex items-center gap-2 text-sm">
-              <input
-                type="checkbox"
-                ref={box}
-                // Not `disabled`, which would take the keyboard focus away.
-                aria-disabled={unknown()}
-                class="aria-disabled:opacity-50"
-                aria-describedby="lock-rule-status lock-rule-help"
-                onClick={(e) => unknown() && e.preventDefault()}
-                onChange={() => void lockRule.change(box.checked)}
-              />
-              Require post-quantum lock
-            </label>
-            <span id="lock-rule-status" role="status" class="text-xs text-muted">
-              {status()}
-            </span>
-          </div>
-          <Show when={lockRule.error() !== undefined}>
-            <p role="alert" class="text-xs text-bad wrap-anywhere">
-              The last change was answered with an error. Check this setting
-              before you start a transfer, or change it again. The error:{" "}
-              {lockRule.error()}
-            </p>
-          </Show>
-          <p id="lock-rule-help" class="text-xs text-muted">
-            Off by default. When on, Relay connects to the other copy only with
-            the post-quantum lock. If that copy is older, or no direct
-            connection is possible, the transfer stops before any file is sent.
-            The relay is never used, because it uses the older lock. A change
-            applies from the next transfer. One that has started, or whose code
-            waits, keeps the rule it began with.
-          </p>
-        </div>
+        <StoredCheckbox id="lock-rule" setting={lockRule} label="Require post-quantum lock">
+          Off by default. When on, Relay connects to the other copy only with
+          the post-quantum lock. If that copy is older, or no direct
+          connection is possible, the transfer stops before any file is sent.
+          The relay is never used, because it uses the older lock. A change
+          applies from the next transfer. One that has started, or whose code
+          waits, keeps the rule it began with.
+        </StoredCheckbox>
+
+        <StoredCheckbox
+          id="connect-homes"
+          setting={connectHomes}
+          label="Try direct connections between homes"
+        >
+          Off by default. Works when both sides turn it on. Your copy then asks
+          the signaling server for the address of your internet connection and
+          tells it to the other person's copy, also if their side has this off.
+          If no direct connection comes about, everything goes as without this
+          setting. A change applies from the next transfer.
+        </StoredCheckbox>
 
         <div class="space-y-2">
           <label for="setting-theme" class="text-sm text-muted">
