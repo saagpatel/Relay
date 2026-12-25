@@ -36,9 +36,11 @@ pub enum AppError {
     CodeInUse,
 
     #[error(
-        "Post-quantum lock required. The other copy could not connect with it, so \
-         nothing was sent and the relay was not used. Update the other copy, or turn \
-         off \"Require post-quantum lock\" in Settings."
+        "Post-quantum lock required, and no direct connection with it could be made. \
+         Either the other copy is older, or this network blocks direct connections. \
+         Nothing was sent and the relay was not used. Update the other copy, try a \
+         network that allows direct connections, or turn off \"Require post-quantum \
+         lock\" in Settings."
     )]
     PostQuantumRequired,
 

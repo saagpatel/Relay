@@ -56,9 +56,9 @@ export default function Settings(props: Props) {
           </label>
           <p class="text-xs text-[#a0a0a0]">
             Off by default. When on, Relay connects only with the post-quantum
-            lock. If the other copy is older, or a direct connection is not
-            possible, the transfer stops before anything is sent. The relay is
-            never used, because it uses the older lock.
+            lock. If the other copy is older, or this network blocks direct
+            connections, the transfer stops before anything is sent. The relay
+            is never used, because it uses the older lock.
           </p>
         </div>
 

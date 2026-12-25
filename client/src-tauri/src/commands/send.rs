@@ -234,7 +234,7 @@ pub async fn run_send_with_signaling(
                     crate::error::AppError::PostQuantumRequired
                 } else {
                     crate::error::AppError::Network(
-                        "the other side left before a connection was made".into(),
+                        "signaling ended before a direct connection was made (the other side left, or the signaling server dropped)".into(),
                     )
                 });
             }
