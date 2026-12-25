@@ -24,7 +24,7 @@ The server reads these environment variables. Command-line flags override the en
 | `RELAY_MAX_SESSIONS` | `1000` | `--max-sessions` | Maximum concurrent sessions |
 | `RELAY_SESSION_TTL` | `10m` | `--session-ttl` | Session lifetime, as a Go duration |
 | `RELAY_RATE_LIMIT` | `10485760` | `--relay-rate-limit` | Relay bandwidth limit in bytes per second |
-| `RELAY_STUN_ADDR` | empty, off | `--stun-addr` | UDP addresses of the address responder, for example `192.0.2.7:3478` |
+| `RELAY_STUN_ADDR` | empty, off | `--stun-addr` | UDP address of the address responder, for example `192.0.2.7:3478`, or several with commas |
 
 Example:
 
@@ -40,12 +40,14 @@ The server does not terminate TLS itself. For public use, configure a reverse pr
 
 ## Address responder
 
-With `RELAY_STUN_ADDR` set, the server also answers over UDP. It tells a client the address and port it is seen at from outside, in the standard STUN format (RFC 8489, Binding requests only). A client needs that to try a direct connection across two home networks. No current client asks yet.
+With `RELAY_STUN_ADDR` set, the server also answers over UDP. It tells a client the address and port it is seen at from outside, in the standard STUN format (RFC 8489). It is not a full STUN server: it takes Binding requests over UDP and nothing else. A client needs that to try a direct connection across two home networks. No current client asks yet.
 
 - The host must let UDP in on that port. An HTTP reverse proxy does not forward UDP, so clients reach this port directly.
-- In each one-second window a source gets at most 10 answers, and the server gives at most 2,000 in all. Anything else is dropped without an answer. Someone who forges many senders can use up those 2,000, and then real clients wait for the next window or use the relay.
+- In each one-second window a source gets at most 10 answers, and the server gives at most 2,000 in all. Anything else is dropped without an answer. Senders of UDP can be forged. Someone who keeps sending that way can use up the 2,000 for everyone, or the 10 of one client. While that lasts, those clients get no answer and use the relay.
 - It never logs or stores client addresses. It holds the ones from the current one-second window in memory, only to count answers, and forgets them when the window ends.
-- Name the address to listen on, or several with commas between them: `192.0.2.7:3478,[2001:db8::7]:3478`. The server does not start with `:3478` or `0.0.0.0:3478`, because an answer could then leave from another address than the one that was asked, and the client would drop it. In a container, name the container's own address or host name. Some hosts want UDP on one address of their own; use the one they name.
+- Name an address that the machine itself has, or several with commas between them: `192.0.2.7:3478,[2001:db8::7]:3478`. The server does not start with `:3478` or `0.0.0.0:3478`, because an answer could then leave from another address than the one that was asked, and the client would drop it. Some hosts want UDP on one address of their own; use the one they name.
+- In a container, name the container's own address or host name. The network in front must keep the client's source address. If it puts its own there, every client is told that one.
+- If an address cannot be read from for about a second, the server stops answering on it until a restart and logs `address responder on ... stopped`. The health check does not show this.
 - A request with an attribute that the server is required to understand gets the standard's error 420, because it understands none.
 
 ## Health check

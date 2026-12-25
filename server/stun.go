@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -98,7 +99,7 @@ func (l *addressLimiter) end(number uint64) {
 }
 
 // stunReply returns the answer to one packet, or nil if it is not a Binding
-// request. An address needs at most 44 bytes and a refusal at most 12 more than
+// request. An address needs at most 44 bytes and a refusal at most 32 more than
 // the request, so neither helps much to flood someone else.
 func stunReply(packet []byte, from netip.AddrPort) []byte {
 	if len(packet) < stunHeaderBytes ||
@@ -115,8 +116,8 @@ func stunReply(packet []byte, from netip.AddrPort) []byte {
 	case !whole:
 		return nil
 	case len(required) > 0:
-		// Error 420, "Unknown Attribute", and which ones they were.
-		code := []byte{0, 0, 4, 20}
+		// Error 420 and which attributes it was about.
+		code := append([]byte{0, 0, 4, 20}, "Unknown Attribute"...)
 		return stunMessage(stunBindingError, packet,
 			stunAttribute(stunErrorCode, code), stunAttribute(stunUnknownAttrs, required))
 	}
@@ -214,20 +215,22 @@ type addressConn interface {
 }
 
 // responderAddresses reads one or more addresses with a comma between them.
-// Each must name one address of this machine. A socket for "every address" can
-// answer from another one than the one that was asked, and the client would
-// drop that answer.
-func responderAddresses(setting string) ([]*net.UDPAddr, error) {
+// Each must be one that this machine has itself, so not "every address", a
+// broadcast or a multicast one. A socket for those can answer from another
+// address than the one that was asked, and the client would drop that answer.
+func responderAddresses(setting string, own []net.Addr) ([]*net.UDPAddr, error) {
 	var list []*net.UDPAddr
 	for _, one := range strings.Split(setting, ",") {
 		address, err := net.ResolveUDPAddr("udp", strings.TrimSpace(one))
 		if err != nil {
 			return nil, err
 		}
-		// For a multicast address Go listens on every address instead.
-		ip := address.IP
-		if address.Port == 0 || !(ip.IsGlobalUnicast() || ip.IsLoopback() || ip.IsLinkLocalUnicast()) {
-			return nil, fmt.Errorf("%q must name one address and a port, such as 192.0.2.7:3478", one)
+		isOwn := address.IP.IsLoopback() || slices.ContainsFunc(own, func(a net.Addr) bool {
+			network, ok := a.(*net.IPNet)
+			return ok && network.IP.Equal(address.IP)
+		})
+		if !isOwn || address.Port == 0 {
+			return nil, fmt.Errorf("%q must be an address of this machine with a port, such as 192.0.2.7:3478", one)
 		}
 		list = append(list, address)
 	}
@@ -240,7 +243,11 @@ func startAddressResponder(ctx context.Context, setting string) error {
 	if setting == "" {
 		return nil
 	}
-	addresses, err := responderAddresses(setting)
+	own, err := net.InterfaceAddrs()
+	if err != nil {
+		return err
+	}
+	addresses, err := responderAddresses(setting, own)
 	if err != nil {
 		return err
 	}

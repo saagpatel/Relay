@@ -12,7 +12,8 @@ type serverConfig struct {
 	MaxSessions    int
 	SessionTTL     time.Duration
 	RelayRateLimit int64
-	// StunAddr is the UDP address of the address responder. Empty means off.
+	// StunAddr is the UDP address of the address responder, or several with
+	// commas between them. Empty means off.
 	StunAddr string
 }
 

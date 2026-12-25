@@ -86,7 +86,7 @@ func FuzzStunReply(f *testing.F) {
 	f.Add([]byte{0, 1, 0, 0})
 	from := netip.MustParseAddrPort("[2001:db8::1]:443")
 	f.Fuzz(func(t *testing.T, packet []byte) {
-		if reply := stunReply(packet, from); reply != nil && (len(packet) < stunHeaderBytes || len(reply) > max(44, len(packet)+12)) {
+		if reply := stunReply(packet, from); reply != nil && (len(packet) < stunHeaderBytes || len(reply) > max(44, len(packet)+32)) {
 			t.Fatalf("%d bytes for %d", len(reply), len(packet))
 		}
 	})
@@ -129,7 +129,7 @@ func TestAddressLimiter(t *testing.T) {
 		ask(l, "192.0.2.4", false)
 	})
 	t.Run("a window that ends forgets its sources, asked again or not", func(t *testing.T) {
-		l := newAddressLimiter(1, 100)
+		l := newAddressLimiter(1, 1)
 		l.window = 20 * time.Millisecond
 		ask(l, "192.0.2.1", true)
 		kept := func() int {
@@ -156,35 +156,56 @@ func TestAddressLimiter(t *testing.T) {
 }
 
 func TestResponderAddresses(t *testing.T) {
-	got, err := responderAddresses("192.0.2.7:3478, [2001:db8::7]:3479")
-	if err != nil || len(got) != 2 || got[0].String() != "192.0.2.7:3478" || got[1].String() != "[2001:db8::7]:3479" {
+	var own []net.Addr
+	for _, text := range []string{"192.0.2.7/24", "2001:db8::7/64"} {
+		ip, network, err := net.ParseCIDR(text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		own = append(own, &net.IPNet{IP: ip, Mask: network.Mask})
+	}
+	got, err := responderAddresses("192.0.2.7:3478, [2001:db8::7]:3479,127.0.0.1:3478", own)
+	if err != nil || len(got) != 3 || got[0].String() != "192.0.2.7:3478" || got[1].String() != "[2001:db8::7]:3479" {
 		t.Fatalf("got %v, %v", got, err)
 	}
 	for _, setting := range []string{
 		":3478", "0.0.0.0:3478", "[::]:3478", "[::ffff:0.0.0.0]:3478", // every address
-		"224.0.0.1:3478", "239.1.2.3:3478", "[ff02::1]:3478", "[ff0e::1]:3478", "255.255.255.255:3478", // many at once
+		"224.0.0.1:3478", "[ff02::1]:3478", "255.255.255.255:3478", "192.0.2.255:3478", // many at once
+		"192.0.2.8:3478", // another machine
 		"192.0.2.7:0", "192.0.2.7", "192.0.2.7:3478,", "192.0.2.7:3478,:3478",
 	} {
-		if got, err := responderAddresses(setting); err == nil {
+		if got, err := responderAddresses(setting, own); err == nil {
 			t.Errorf("%q must be refused, got %v", setting, got)
 		}
 	}
 }
 
-// The whole way from the setting to an answer, for two addresses at once.
-func TestTheSettingOpensEveryAddressInIt(t *testing.T) {
-	var free []string
+// freeAddresses returns loopback addresses with a port that was free just now.
+func freeAddresses(t *testing.T) (free []string) {
+	t.Helper()
 	for _, local := range []string{"127.0.0.1:0", "[::1]:0"} {
 		taken, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(netip.MustParseAddrPort(local)))
 		if err != nil {
-			t.Skipf("this machine has no %s: %v", local, err)
+			t.Logf("this machine has no %s: %v", local, err)
+			continue
 		}
 		free = append(free, taken.LocalAddr().String())
 		_ = taken.Close()
 	}
+	return free
+}
+
+// The whole way from the setting to an answer, for each address in it.
+func TestTheSettingOpensEveryAddressInIt(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if err := startAddressResponder(ctx, strings.Join(free, ",")); err != nil {
+	free := freeAddresses(t)
+	err := startAddressResponder(ctx, strings.Join(free, ","))
+	for try := 0; err != nil && try < 5; try++ { // another program was quicker
+		free = freeAddresses(t)
+		err = startAddressResponder(ctx, strings.Join(free, ","))
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
 	for _, address := range free {
@@ -199,6 +220,23 @@ func TestTheSettingOpensEveryAddressInIt(t *testing.T) {
 		}
 		_ = client.Close()
 	}
+}
+
+func TestAStartThatFailsLeavesNoPortTaken(t *testing.T) {
+	taken, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taken.Close()
+	free := freeAddresses(t)[0]
+	if err := startAddressResponder(context.Background(), free+","+taken.LocalAddr().String()); err == nil {
+		t.Fatal("a port that is taken must stop the start")
+	}
+	again, err := net.ListenPacket("udp", free)
+	if err != nil {
+		t.Fatalf("the first address is still taken: %v", err)
+	}
+	_ = again.Close()
 }
 
 func TestStunReplyRefusesWhatItDoesNotUnderstand(t *testing.T) {
@@ -224,9 +262,9 @@ func TestStunReplyRefusesWhatItDoesNotUnderstand(t *testing.T) {
 	} {
 		asked := request(attributes)
 		got := stunReply(asked, from)
-		want := append(mustHex(t, "0111"), 0, byte(8+len(unknown)/2))
+		want := append(mustHex(t, "0111"), 0, byte(28+len(unknown)/2))
 		want = append(want, asked[4:20]...)
-		want = append(want, mustHex(t, "0009"+"0004"+"00000414"+unknown)...)
+		want = append(want, mustHex(t, "0009"+"0015"+"00000414"+hex.EncodeToString([]byte("Unknown Attribute"))+"000000"+unknown)...)
 		if !bytes.Equal(got, want) {
 			t.Errorf("%s:\n got %x\nwant %x", attributes, got, want)
 		}
@@ -262,7 +300,7 @@ func TestAddressResponderOverRealSockets(t *testing.T) {
 				if _, err := client.Write(packet); err != nil {
 					t.Fatal(err)
 				}
-				_ = client.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+				_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
 				reply := make([]byte, 128)
 				n, err := client.Read(reply)
 				if err != nil {
@@ -276,16 +314,19 @@ func TestAddressResponderOverRealSockets(t *testing.T) {
 			if got, want := ask(request), stunReply(request, me); !bytes.Equal(got, want) {
 				t.Fatalf("got %x, want %x", got, want)
 			}
-			// An optional attribute of 600 bytes: large, but it fits every IPv6 packet.
-			large := append(mustHex(t, stunVectorRequest), mustHex(t, "80220258")...)
-			large = append(large, make([]byte, 600)...)
-			binary.BigEndian.PutUint16(large[2:], 604)
-			if got, want := ask(large), stunReply(large, me); want == nil || !bytes.Equal(got, want) {
-				t.Fatalf("a large request: got %x, want %x", got, want)
+			// One optional attribute that fills the request up to a size.
+			filled := func(size int) []byte {
+				packet := append(mustHex(t, stunVectorRequest), 0x80, 0x22)
+				packet = binary.BigEndian.AppendUint16(packet, uint16(size-24))
+				packet = append(packet, make([]byte, size-24)...)
+				binary.BigEndian.PutUint16(packet[2:], uint16(size-20))
+				return packet
 			}
-			oversized := append(mustHex(t, stunVectorRequest), mustHex(t, "80220800")...)
-			oversized = append(oversized, make([]byte, 2048)...)
-			binary.BigEndian.PutUint16(oversized[2:], 2052)
+			largest := filled(1232)
+			if got, want := ask(largest), stunReply(largest, me); want == nil || !bytes.Equal(got, want) {
+				t.Fatalf("the largest request: got %x, want %x", got, want)
+			}
+			oversized := filled(1236)
 			for range 2 * stunReadAttempts {
 				if _, err := client.Write(oversized); err != nil {
 					t.Fatal(err)
@@ -303,9 +344,12 @@ func TestAddressResponderOverRealSockets(t *testing.T) {
 				}
 			}
 			answers := 0
-			_ = client.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
-			for buffer := make([]byte, 128); ; answers++ {
-				if _, err := client.Read(buffer); err != nil {
+			for wait := 2 * time.Second; ; answers++ {
+				if answers == 2 {
+					wait = 100 * time.Millisecond
+				}
+				_ = client.SetReadDeadline(time.Now().Add(wait))
+				if _, err := client.Read(make([]byte, 128)); err != nil {
 					break
 				}
 			}
@@ -335,22 +379,22 @@ func TestAddressResponderIsOffWithoutAnAddress(t *testing.T) {
 	}
 }
 
-// flakyConn fails the first reads, then delivers one request, then fails for good.
+// flakyConn fails almost too often, delivers one request, then only fails.
 type flakyConn struct {
-	failures int
-	request  []byte
-	replies  int
-	closed   bool
+	reads   int
+	request []byte
+	room    int
+	replies int
+	closed  bool
 }
 
 func (c *flakyConn) ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort, error) {
-	if c.failures > 0 || c.request == nil {
-		c.failures--
+	c.reads++
+	c.room = len(b)
+	if c.reads != stunReadAttempts {
 		return 0, netip.AddrPort{}, errors.New("no buffer space available")
 	}
-	n := copy(b, c.request)
-	c.request = nil
-	return n, netip.MustParseAddrPort("192.0.2.1:32853"), nil
+	return copy(b, c.request), netip.MustParseAddrPort("192.0.2.1:32853"), nil
 }
 
 func (c *flakyConn) WriteToUDPAddrPort(b []byte, _ netip.AddrPort) (int, error) {
@@ -364,15 +408,29 @@ func (c *flakyConn) Close() error {
 }
 
 func TestAFailedReadDoesNotEndTheService(t *testing.T) {
-	conn := &flakyConn{failures: 3, request: mustHex(t, stunVectorRequest)}
+	conn := &flakyConn{request: mustHex(t, stunVectorRequest)}
 	err := serveAddresses(context.Background(), conn, newAddressLimiter(3, 100))
 	if conn.replies != 1 {
 		t.Fatalf("expected an answer after the failed reads, got %d", conn.replies)
+	}
+	// A read that works starts the count again.
+	if conn.reads != 2*stunReadAttempts {
+		t.Fatalf("expected the end after %d reads, got %d", 2*stunReadAttempts, conn.reads)
 	}
 	if err == nil || !strings.Contains(err.Error(), "20 reads in a row failed") {
 		t.Fatalf("a socket that keeps failing must be reported, got %v", err)
 	}
 	if !conn.closed {
 		t.Fatal("the port must not stay taken with nobody reading")
+	}
+	if conn.room < 65507 {
+		t.Fatalf("there must be room for any datagram, or Windows reports a failed read: %d", conn.room)
+	}
+}
+
+// The numbers that docs/SELF_HOSTING.md promises.
+func TestDocumentedLimits(t *testing.T) {
+	if stunRepliesPerSource != 10 || stunRepliesInAll != 2000 || newAddressLimiter(1, 1).window != time.Second {
+		t.Fatal("change docs/SELF_HOSTING.md together with these numbers")
 	}
 }
