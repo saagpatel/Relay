@@ -45,6 +45,8 @@ async function openRelay() {
   const { document } = window;
   const callbacks = [];
   const calls = [];
+  /** Commands that fail, by name. */
+  const refused = new Set();
   let progress;
   const answers = {
     start_send: { code: "7-cabin-crane", session_id: "s1", port: 5000 },
@@ -58,6 +60,7 @@ async function openRelay() {
       if (command === "plugin:event|listen") progress = callbacks[args.handler];
       // Copied, because objects of another window never count as equal here.
       else calls.push([command, { ...args }]);
+      if (refused.has(command)) throw new Error(`${command} refused`);
       return answers[command] ?? null;
     },
   };
@@ -74,6 +77,7 @@ async function openRelay() {
   return {
     document,
     calls,
+    refused,
     find: (selector) => document.querySelector(selector),
     field: (name) => document.querySelector(`input[aria-label="${name}"]`),
     options: () => [...document.querySelectorAll('[role="option"]')],
@@ -273,4 +277,48 @@ test("Escape closes Settings and leaves a waiting code alone", async () => {
   assert.equal(relay.focused(), "Transfer Code");
   assert.ok(relay.has("7-cabin-crane"));
   assert.equal(relay.calls.length, before);
+});
+
+test("a transfer that cannot be stopped stays on screen until it can", async () => {
+  const relay = await openRelay();
+  await enterCode(relay);
+  await relay.emit("fileOffer", FILES);
+  await relay.press("Accept");
+  const lock = async () => {
+    await relay.key(",", { metaKey: true, ctrlKey: true });
+    const { disabled } = relay.find('input[type="checkbox"]');
+    await relay.key("Escape");
+    return disabled;
+  };
+  // The offer took its one answer, and the cancel does not arrive.
+  relay.refused.add("accept_transfer").add("cancel_transfer");
+  const warning = () => relay.find('[role="alert"]')?.textContent ?? "";
+  for (const leave of [() => relay.press("Decline"), () => relay.key("Escape")]) {
+    await leave();
+    assert.match(warning(), /could not be stopped/);
+    assert.ok(relay.has("Incoming Files"));
+    assert.equal(await lock(), true);
+  }
+  // Opening Settings has made the screen anew. A second Accept still changes nothing.
+  const before = relay.calls.length;
+  await relay.press("Accept");
+  assert.equal(relay.calls.length, before);
+  await relay.emit("transferProgress", progressAt(10));
+  await relay.press("Cancel");
+  assert.match(warning(), /could not be stopped/);
+  relay.refused.clear();
+  await relay.press("Try again");
+  assert.deepEqual(relay.calls.at(-1), ["cancel_transfer", { sessionId: "s1" }]);
+  assert.equal(warning(), "");
+  assert.ok(!relay.has("Receiving..."));
+  assert.equal(await lock(), false);
+});
+
+test("an error ends a transfer for good, whatever older event comes after it", async () => {
+  const relay = await openRelay();
+  await enterCode(relay);
+  await relay.emit("error", { message: "it broke" });
+  await relay.emit("stateChanged", { state: "connecting" });
+  await relay.emit("transferProgress", progressAt(10));
+  assert.ok(relay.has("Transfer Failed"));
 });
