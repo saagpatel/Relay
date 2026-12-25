@@ -12,6 +12,9 @@ type serverConfig struct {
 	MaxSessions    int
 	SessionTTL     time.Duration
 	RelayRateLimit int64
+	// StunAddr is the UDP address of the address responder, or several with
+	// commas between them. Empty means off.
+	StunAddr string
 }
 
 func loadConfigFromEnv() (serverConfig, error) {
@@ -49,6 +52,7 @@ func loadConfigFromEnv() (serverConfig, error) {
 		}
 		cfg.RelayRateLimit = parsed
 	}
+	cfg.StunAddr = os.Getenv("RELAY_STUN_ADDR")
 	if err := cfg.validate(); err != nil {
 		return serverConfig{}, err
 	}
