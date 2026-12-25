@@ -11,8 +11,12 @@ use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use relay_lib::commands::receive::run_receive_with_signaling;
-use relay_lib::commands::send::run_send_with_signaling;
+use relay_lib::commands::lock_rule::{
+    get_require_post_quantum, set_require_post_quantum, RuleFolder,
+};
+use relay_lib::commands::receive::{run_receive_with_signaling, start_receive};
+use relay_lib::commands::send::{run_send_with_signaling, start_send};
+use relay_lib::commands::transfer::create_stores;
 use relay_lib::crypto::spake::KeyExchange;
 use relay_lib::error::AppError;
 use relay_lib::network::lock::{KeyLock, KxPolicy};
@@ -23,6 +27,8 @@ use relay_lib::transfer::code::TransferCode;
 use relay_lib::transfer::progress::ProgressEvent;
 use relay_lib::transfer::receiver::run_receive;
 use sha2::{Digest, Sha256};
+use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime};
+use tauri::Listener;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -539,4 +545,163 @@ async fn receiver_leaves_signaling_before_it_connects() {
         sha256_hex(&photo),
         sha256_hex(&recv_dir.path().join("photo.jpg"))
     );
+}
+
+/// Relay without its window: the real commands, with a temporary folder in place of the home folder.
+struct Relay {
+    app: tauri::App<MockRuntime>,
+    events: mpsc::UnboundedReceiver<serde_json::Value>,
+    folder: tempfile::TempDir,
+}
+
+impl Relay {
+    /// The rule is stored as the settings do it. The commands get no word of it.
+    async fn with_stored_rule(required: bool) -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        let (sessions, accepts) = create_stores();
+        let app = mock_builder()
+            .manage(sessions)
+            .manage(accepts)
+            .manage(RuleFolder(folder.path().into()))
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        set_require_post_quantum(app.handle().clone(), required)
+            .await
+            .unwrap();
+        let stored = folder.path().join(".relay-require-post-quantum");
+        assert_eq!(stored.exists(), required);
+        let (tx, events) = mpsc::unbounded_channel();
+        app.listen_any("transfer:progress", move |event| {
+            let _ = tx.send(serde_json::from_str(event.payload()).unwrap());
+        });
+        Self {
+            app,
+            events,
+            folder,
+        }
+    }
+
+    /// What the window hears first: the connection, or the error.
+    async fn connection_or_error(&mut self) -> String {
+        let heard = async {
+            loop {
+                let event = self.events.recv().await.unwrap();
+                match event["type"].as_str().unwrap() {
+                    "connectionTypeChanged" => {
+                        return format!("{} {}", event["connection_type"], event["lock"])
+                    }
+                    "error" => return event["message"].as_str().unwrap().to_string(),
+                    _ => {}
+                }
+            }
+        };
+        let heard = tokio::time::timeout(Duration::from_secs(60), heard).await;
+        heard.expect("neither a connection nor an error")
+    }
+}
+
+#[tokio::test]
+async fn without_a_home_folder_the_lock_is_required() {
+    let app = mock_builder().build(mock_context(noop_assets())).unwrap();
+    assert!(get_require_post_quantum(app.handle().clone()).await);
+    let changed = set_require_post_quantum(app.handle().clone(), false).await;
+    assert!(changed.unwrap_err().contains(".relay-require-post-quantum"));
+}
+
+/// With a peer that knows only the older lock: whether the rule is stored, and what follows.
+fn stored_rule_cases() -> [(bool, String); 2] {
+    [
+        (false, r#""direct" "classical""#.to_string()),
+        (true, AppError::PostQuantumRequired.to_string()),
+    ]
+}
+
+#[tokio::test]
+async fn start_send_follows_the_stored_rule() {
+    for (required, expected) in stored_rule_cases() {
+        let server = TestServer::start();
+        let mut relay = Relay::with_stored_rule(required).await;
+        let photo = relay.folder.path().join("photo.jpg");
+        std::fs::write(&photo, photo_bytes(1024)).unwrap();
+        let started = start_send(
+            relay.app.handle().clone(),
+            vec![photo.display().to_string()],
+            Some(server.url.clone()),
+        )
+        .await
+        .unwrap();
+
+        // An older receiver, driven by hand: start_send registers the address of this
+        // computer in its network, and a direct connection must not depend on that one.
+        let mut signaling = SignalingClient::connect(&server.url, &started.code)
+            .await
+            .unwrap();
+        signaling.register("receiver", None).await.unwrap();
+        signaling.wait_for_peer().await.unwrap();
+        let kx = KeyExchange::new(&started.code);
+        let outbound = kx.outbound_message().to_vec();
+        let theirs = signaling.exchange_spake2(&outbound).await.unwrap();
+        let key = kx.finish(&theirs).unwrap();
+        let quic = QuicEndpoint::with_policy(0, KxPolicy::ClassicalOnly)
+            .await
+            .unwrap();
+        let sender = signaling
+            .exchange_cert_fingerprint(&quic.cert_fingerprint(), &key)
+            .await
+            .unwrap();
+        let address = SocketAddr::from(([127, 0, 0, 1], started.port));
+        let connection = quic.connect_with_lock(address, sender).await;
+        assert_eq!(connection.is_err(), required);
+        if required {
+            // As an older copy does when the direct connection fails. It gets no relay.
+            assert!(signaling.request_relay().await.is_err());
+        }
+        assert_eq!(relay.connection_or_error().await, expected);
+    }
+}
+
+#[tokio::test]
+async fn start_receive_follows_the_stored_rule() {
+    for (required, expected) in stored_rule_cases() {
+        let server = TestServer::start();
+        let mut relay = Relay::with_stored_rule(required).await;
+        let photo = relay.folder.path().join("photo.jpg");
+        std::fs::write(&photo, photo_bytes(1024)).unwrap();
+
+        let quic = QuicEndpoint::with_policy(0, KxPolicy::ClassicalOnly)
+            .await
+            .unwrap();
+        let address = format!("127.0.0.1:{}", quic.local_addr().unwrap().port());
+        let mut signaling = SignalingClient::allocate(&server.url).await.unwrap();
+        signaling
+            .register("sender", Some(address.parse().unwrap()))
+            .await
+            .unwrap();
+        let nameplate = signaling.wait_for_allocation().await.unwrap();
+        let code = TransferCode::generate(nameplate).to_code_string();
+        let (events, _events) = mpsc::unbounded_channel();
+        let older_code = code.clone();
+        let older = tokio::spawn(async move {
+            run_send_with_signaling(
+                vec![photo],
+                quic,
+                &older_code,
+                signaling,
+                ("older".into(), events),
+                CancellationToken::new(),
+            )
+            .await
+        });
+
+        start_receive(
+            relay.app.handle().clone(),
+            code,
+            relay.folder.path().join("received").display().to_string(),
+            Some(server.url.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(relay.connection_or_error().await, expected);
+        older.abort();
+    }
 }

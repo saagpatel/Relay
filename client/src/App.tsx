@@ -1,9 +1,12 @@
 import { createSignal, onMount, onCleanup, Switch, Match, Show } from "solid-js";
 import { transfer, setTransfer, resetTransfer, addSpeedDataPoint } from "./stores/transfer";
 import { settings, applyTheme } from "./stores/settings";
-import { onTransferProgress, cancelTransfer, type ProgressEvent } from "./lib/tauri-bridge";
+import { onTransferProgress, type ProgressEvent } from "./lib/tauri-bridge";
 import { open } from "@tauri-apps/plugin-dialog";
-import { phaseForState } from "./lib/phase-transition.mjs";
+import { eventFate, phaseForState } from "./lib/phase-transition.mjs";
+import { hasEnded, leaveTransfer, stopAgain, unstopped } from "./lib/leave-transfer";
+import { escapeAction } from "./lib/escape-action.mjs";
+import { earlyEvents } from "./lib/start-session.mjs";
 import SendView from "./components/SendView";
 import ReceiveView from "./components/ReceiveView";
 import TransferProgress from "./components/TransferProgress";
@@ -19,6 +22,7 @@ export default function App() {
   const [isDragActive, setIsDragActive] = createSignal(false);
 
   onMount(async () => {
+    earlyEvents.listen(handleProgressEvent);
     unlisten = await onTransferProgress(handleProgressEvent);
 
     // Add drag-and-drop handlers
@@ -84,6 +88,15 @@ export default function App() {
       const isMac = navigator.platform.toUpperCase().indexOf("MAC") >= 0;
       const metaKey = isMac ? e.metaKey : e.ctrlKey;
 
+      // Escape closes Settings first, also from one of its fields. A key held
+      // down closes only that: the repeats must not reach what comes up behind.
+      const escape = e.key === "Escape" ? escapeAction(transfer.phase, showSettings()) : "none";
+      if (escape === "close-settings") {
+        e.preventDefault();
+        if (!e.repeat) setShowSettings(false);
+        return;
+      }
+
       // Don't trigger shortcuts when user is typing in an input/textarea
       const target = e.target as HTMLElement;
       if (target.tagName === "INPUT" || target.tagName === "TEXTAREA") {
@@ -125,22 +138,11 @@ export default function App() {
         }
       }
 
-      // Escape: Cancel transfer or go back
-      if (e.key === "Escape") {
-        if (transfer.phase === "transferring" || transfer.phase === "waiting" || transfer.phase === "connecting") {
-          e.preventDefault();
-          if (transfer.sessionId) {
-            try {
-              await cancelTransfer(transfer.sessionId);
-            } catch (err) {
-              console.warn("Cancel transfer failed:", err);
-            }
-          }
-          resetTransfer();
-        } else if (transfer.phase !== "idle") {
-          e.preventDefault();
-          resetTransfer();
-        }
+      // Escape: cancel the transfer, decline the offer, or go back
+      if (escape !== "none" && !e.repeat) {
+        e.preventDefault();
+        if (escape === "leave") resetTransfer();
+        else await leaveTransfer(escape);
       }
 
       // Cmd+, / Ctrl+,: Open settings
@@ -165,7 +167,10 @@ export default function App() {
   });
 
   function handleProgressEvent(event: ProgressEvent) {
-    if (!transfer.sessionId || event.session_id !== transfer.sessionId) return;
+    if (event.type === "error" || event.type === "transferComplete") hasEnded(event.session_id);
+    const fate = eventFate(transfer.phase, transfer.sessionId, event);
+    if (fate === "keep") earlyEvents.keep(event);
+    if (fate !== "apply") return;
     switch (event.type) {
       case "transferProgress":
         setTransfer("phase", "transferring");
@@ -274,6 +279,14 @@ export default function App() {
           </Match>
         </Switch>
       </main>
+      <Show when={unstopped().length > 0}>
+        <p role="alert" class="px-6 py-3 text-sm text-center">
+          A transfer could not be stopped and may still be running.{" "}
+          <button class="underline" onClick={() => stopAgain()}>
+            Try again
+          </button>
+        </p>
+      </Show>
       <ConnectionStatus />
 
       {/* Drag-and-drop overlay */}
