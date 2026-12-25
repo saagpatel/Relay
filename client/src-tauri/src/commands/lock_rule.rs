@@ -41,6 +41,21 @@ fn is_absent(path: &Path) -> bool {
     }
 }
 
+/// Makes the empty file, or takes the one that is there, and writes it out for good. Windows
+/// needs that for the name to last. On other systems the folder is flushed as well, see below.
+fn make_marker(path: &Path) -> io::Result<()> {
+    match File::create_new(path) {
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            // Whatever else is there counts as well, but a pipe would wait for a reader.
+            if fs::symlink_metadata(path)?.is_file() {
+                File::options().write(true).open(path)?.sync_all()?;
+            }
+            Ok(())
+        }
+        made => made?.sync_all(),
+    }
+}
+
 /// After an error the rule may have changed all the same, and nobody knows whether it
 /// would survive a power cut. So ask `is_on` then.
 fn switch(folder: &Path, on: bool) -> io::Result<()> {
@@ -48,7 +63,7 @@ fn switch(folder: &Path, on: bool) -> io::Result<()> {
         // Only this one folder, never those above it: each of them would have to be flushed, too.
         match fs::create_dir(folder) {
             Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error),
-            _ => File::create_new(folder.join(FILE)).map(drop),
+            _ => make_marker(&folder.join(FILE)),
         }
     } else if is_absent(folder) {
         return Ok(());
@@ -57,7 +72,6 @@ fn switch(folder: &Path, on: bool) -> io::Result<()> {
     };
     match done {
         // It was like that already, maybe since a try whose flush failed. So flush it now.
-        Err(error) if on && error.kind() == ErrorKind::AlreadyExists => {}
         Err(error) if !on && error.kind() == ErrorKind::NotFound => {}
         done => done?,
     }
@@ -76,7 +90,14 @@ fn switch(folder: &Path, on: bool) -> io::Result<()> {
 
 /// Changes the rule in every folder, also after an error in one of them.
 fn switch_all(folders: &[PathBuf], on: bool) -> io::Result<()> {
-    let done: Vec<_> = folders.iter().map(|folder| switch(folder, on)).collect();
+    // The person has to know where to look.
+    let named = |folder: &Path, e: io::Error| {
+        io::Error::new(e.kind(), format!("{}: {e}", folder.display()))
+    };
+    let done: Vec<_> = folders
+        .iter()
+        .map(|folder| switch(folder, on).map_err(|e| named(folder, e)))
+        .collect();
     done.into_iter().collect()
 }
 
@@ -127,6 +148,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join(FILE)).unwrap();
         assert!(is_on(dir.path()));
+        switch(dir.path(), true).unwrap();
         assert!(switch(dir.path(), false).is_err());
         assert!(is_on(dir.path()));
     }
@@ -195,7 +217,8 @@ mod tests {
         // An error in the first does not keep the second as it was.
         fs::create_dir(folders[0].join(FILE)).unwrap();
         fs::write(folders[1].join(FILE), "").unwrap();
-        assert!(switch_all(&folders, false).is_err());
+        let error = switch_all(&folders, false).unwrap_err().to_string();
+        assert!(error.contains(&*folders[0].to_string_lossy()), "{error}");
         assert!(!is_on(&folders[1]) && on());
     }
 
