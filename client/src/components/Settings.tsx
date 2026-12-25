@@ -65,20 +65,27 @@ export default function Settings(props: Props) {
         </div>
 
         <div class="space-y-2">
-          <label class="flex items-center gap-2 text-sm">
-            <input
-              type="checkbox"
-              ref={box}
-              disabled={unknown()}
-              aria-describedby="lock-rule-unknown lock-rule-help"
-              onChange={() => void lockRule.change(box.checked)}
-            />
-            Require post-quantum lock
-          </label>
+          <div class="flex items-center gap-2">
+            <label class="flex items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                ref={box}
+                disabled={unknown()}
+                aria-describedby="lock-rule-unknown lock-rule-help"
+                onChange={() => void lockRule.change(box.checked)}
+              />
+              Require post-quantum lock
+            </label>
+            <span role="status" class="text-xs text-[#a0a0a0]">
+              {lockRule.saving() && "The last change is still being saved."}
+            </span>
+          </div>
           <Show when={unknown()}>
             <p id="lock-rule-unknown" class="text-xs text-[#a0a0a0]">
-              It is not known whether this is on. Relay asks again when its
-              window comes to the front.
+              It is not known whether this is on.{" "}
+              {lockRule.saving()
+                ? "Relay asks again when the last change has its answer."
+                : "Relay asks again when its window comes to the front."}
             </p>
           </Show>
           <Show when={lockRule.error() !== undefined}>
