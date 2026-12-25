@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use quinn::{Connection, Endpoint, ServerConfig};
@@ -6,11 +7,12 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
+use rustls::{DigitallySignedStruct, DistinguishedName, NamedGroup, SignatureScheme};
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 use crate::error::{AppError, AppResult};
+use crate::network::lock::{self, negotiated_group, recording_provider, KeyLock, KxPolicy};
 
 /// SHA-256 of a DER certificate: what peers exchange during key confirmation.
 pub fn fingerprint(cert: &CertificateDer<'_>) -> [u8; 32] {
@@ -33,6 +35,11 @@ pub struct QuicEndpoint {
     cert_fingerprint: [u8; 32],
     /// The client fingerprint the server side accepts; None rejects everyone.
     expected_client: Arc<RwLock<Option<[u8; 32]>>>,
+    /// Which key-exchange groups this endpoint offers and accepts.
+    policy: KxPolicy,
+    /// Set when a handshake failed because no key-exchange group was shared.
+    /// That comes before the pin check, so it may have been anybody.
+    no_shared_group: AtomicBool,
 }
 
 impl QuicEndpoint {
@@ -40,6 +47,18 @@ impl QuicEndpoint {
     /// Use port 0 for OS-assigned. It rejects every incoming connection until
     /// `pin_peer` names the client certificate to accept.
     pub async fn new(port: u16) -> AppResult<Self> {
+        Self::with_policy(port, KxPolicy::Preferred).await
+    }
+
+    /// Like `new`. With `require_post_quantum` the endpoint offers and accepts
+    /// only the hybrid X25519MLKEM768 key exchange, so a peer that cannot use
+    /// it fails the handshake instead of connecting the older way.
+    pub async fn new_with(port: u16, require_post_quantum: bool) -> AppResult<Self> {
+        Self::with_policy(port, KxPolicy::require_post_quantum(require_post_quantum)).await
+    }
+
+    /// Like `new`, with an explicit key-exchange policy.
+    pub async fn with_policy(port: u16, policy: KxPolicy) -> AppResult<Self> {
         let subject_alt_names = vec!["relay.local".to_string()];
         let cert_params = rcgen::CertificateParams::new(subject_alt_names)
             .map_err(|e| AppError::Crypto(format!("cert params: {e}")))?;
@@ -54,7 +73,8 @@ impl QuicEndpoint {
         let cert_fingerprint = fingerprint(&cert_der);
 
         let expected_client = Arc::new(RwLock::new(None));
-        let server_crypto = rustls::ServerConfig::builder_with_provider(crypto_provider())
+        let provider = Arc::new(recording_provider(policy));
+        let server_crypto = rustls::ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|e| AppError::Crypto(format!("server TLS versions: {e}")))?
             .with_client_cert_verifier(Arc::new(PinnedClientVerifier {
@@ -64,10 +84,10 @@ impl QuicEndpoint {
             .with_single_cert(vec![cert_der.clone()], key_der.clone_key().into())
             .map_err(|e| AppError::Crypto(format!("server TLS config: {e}")))?;
 
-        let server_config = ServerConfig::with_crypto(Arc::new(
-            quinn::crypto::rustls::QuicServerConfig::try_from(server_crypto)
+        let server_config = ServerConfig::with_crypto(
+            lock::server_config(server_crypto)
                 .map_err(|e| AppError::Crypto(format!("QUIC server config: {e}")))?,
-        ));
+        );
 
         let addr: SocketAddr = format!("0.0.0.0:{port}")
             .parse()
@@ -88,6 +108,8 @@ impl QuicEndpoint {
             key_der,
             cert_fingerprint,
             expected_client,
+            policy,
+            no_shared_group: AtomicBool::new(false),
         })
     }
 
@@ -106,6 +128,19 @@ impl QuicEndpoint {
     /// pinning (an impostor or a stray client) are logged and skipped; callers
     /// bound the wait with a timeout.
     pub async fn accept_peer(&self) -> AppResult<Connection> {
+        self.accept_peer_with_lock().await.map(|(conn, _)| conn)
+    }
+
+    /// Like `accept_peer`, and says which lock secured the connection.
+    pub async fn accept_peer_with_lock(&self) -> AppResult<(Connection, KeyLock)> {
+        let (conn, group) = self.accept_peer_with_group().await?;
+        Ok((conn, KeyLock::from_group(group)))
+    }
+
+    /// Like `accept_peer`, and names the key-exchange group that secured the
+    /// connection. The record is part of the connection, so a rejected or
+    /// overlapping handshake cannot be mistaken for this one.
+    pub async fn accept_peer_with_group(&self) -> AppResult<(Connection, Option<NamedGroup>)> {
         loop {
             let incoming = self
                 .endpoint
@@ -115,15 +150,44 @@ impl QuicEndpoint {
             let remote = incoming.remote_address();
             match incoming.await {
                 Ok(conn) => {
+                    let group = negotiated_group(&conn);
+                    if self.lacks_required_lock(group) {
+                        warn!("refused QUIC connection from {remote}: not a post-quantum lock");
+                        conn.close(1u32.into(), b"post-quantum lock required");
+                        continue;
+                    }
                     info!(
-                        "accepted pinned QUIC connection from {}",
+                        "accepted pinned QUIC connection from {} ({group:?})",
                         conn.remote_address()
                     );
-                    return Ok(conn);
+                    return Ok((conn, group));
                 }
-                Err(e) => warn!("rejected QUIC connection from {remote}: {e}"),
+                Err(e) => {
+                    // A network interruption says nothing about what the
+                    // other side supports; only this error does.
+                    if e.to_string().contains("NoKxGroupsInCommon") {
+                        self.no_shared_group.store(true, Ordering::SeqCst);
+                    }
+                    warn!("rejected QUIC connection from {remote}: {e}");
+                }
             }
         }
+    }
+
+    /// True once someone without the post-quantum lock was turned away because
+    /// this endpoint requires it. It may have been a stranger: for the log only.
+    pub fn refused_older_lock(&self) -> bool {
+        self.requires_post_quantum() && self.no_shared_group.load(Ordering::SeqCst)
+    }
+
+    /// Whether this endpoint refuses anything but the post-quantum lock.
+    pub fn requires_post_quantum(&self) -> bool {
+        self.policy.requires_post_quantum()
+    }
+
+    /// The group list already rules this out; the record is checked all the same.
+    fn lacks_required_lock(&self, group: Option<NamedGroup>) -> bool {
+        self.requires_post_quantum() && KeyLock::from_group(group) != KeyLock::PostQuantum
     }
 
     /// Connect to the peer at `addr`, accepting only a server certificate with
@@ -133,7 +197,30 @@ impl QuicEndpoint {
         addr: SocketAddr,
         peer_fingerprint: [u8; 32],
     ) -> AppResult<Connection> {
-        let client_crypto = rustls::ClientConfig::builder_with_provider(crypto_provider())
+        self.connect_with_lock(addr, peer_fingerprint)
+            .await
+            .map(|(conn, _)| conn)
+    }
+
+    /// Like `connect`, and says which lock secured the connection.
+    pub async fn connect_with_lock(
+        &self,
+        addr: SocketAddr,
+        peer_fingerprint: [u8; 32],
+    ) -> AppResult<(Connection, KeyLock)> {
+        let (conn, group) = self.connect_with_group(addr, peer_fingerprint).await?;
+        Ok((conn, KeyLock::from_group(group)))
+    }
+
+    /// Like `connect`, and names the key-exchange group that secured the
+    /// connection, from the record in that connection alone.
+    pub async fn connect_with_group(
+        &self,
+        addr: SocketAddr,
+        peer_fingerprint: [u8; 32],
+    ) -> AppResult<(Connection, Option<NamedGroup>)> {
+        let provider = Arc::new(recording_provider(self.policy));
+        let client_crypto = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|e| AppError::Crypto(format!("client TLS versions: {e}")))?
             .dangerous()
@@ -147,10 +234,10 @@ impl QuicEndpoint {
             )
             .map_err(|e| AppError::Crypto(format!("client TLS config: {e}")))?;
 
-        let client_config = quinn::ClientConfig::new(Arc::new(
-            quinn::crypto::rustls::QuicClientConfig::try_from(client_crypto)
+        let client_config = quinn::ClientConfig::new(
+            lock::client_config(client_crypto)
                 .map_err(|e| AppError::Crypto(format!("QUIC client config: {e}")))?,
-        ));
+        );
 
         let conn = self
             .endpoint
@@ -159,8 +246,13 @@ impl QuicEndpoint {
             .await
             .map_err(|e| AppError::Network(format!("connection failed: {e}")))?;
 
-        info!("connected to pinned peer at {addr}");
-        Ok(conn)
+        let group = negotiated_group(&conn);
+        if self.lacks_required_lock(group) {
+            conn.close(1u32.into(), b"post-quantum lock required");
+            return Err(AppError::PostQuantumRequired);
+        }
+        info!("connected to pinned peer at {addr} ({group:?})");
+        Ok((conn, group))
     }
 
     /// Our certificate (public; its fingerprint is what peers pin).
@@ -189,7 +281,7 @@ impl Drop for QuicEndpoint {
     }
 }
 
-/// The rustls provider for every QUIC handshake, on both sides.
+/// The rustls provider behind every QUIC handshake, on both sides.
 ///
 /// aws-lc-rs with `prefer-post-quantum` offers the hybrid X25519MLKEM768 key
 /// exchange first (X25519 and ML-KEM-768 combined, so the session key holds

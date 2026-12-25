@@ -1,7 +1,11 @@
 package main
 
 import (
+	"errors"
+	"net"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -195,4 +199,209 @@ func TestNewTestServerHasRelay(t *testing.T) {
 		t.Fatalf("dial failed: %v", err)
 	}
 	conn.Close()
+}
+
+// releasedCopyWaitsForRelay behaves like the released client while it waits
+// for the relay: it asks, then reads until "relay_active" or "error" and
+// ignores everything else, "peer_disconnected" included. It reports what ended
+// the wait: "active", "error", or "hung" if neither came in time.
+func releasedCopyWaitsForRelay(t *testing.T, conn *websocket.Conn, within time.Duration) string {
+	t.Helper()
+	if err := conn.WriteJSON(SignalMessage{Type: "relay_request"}); err != nil {
+		t.Fatalf("send relay_request failed: %v", err)
+	}
+	deadline := time.Now().Add(within)
+	for {
+		_ = conn.SetReadDeadline(deadline)
+		var msg SignalMessage
+		if err := conn.ReadJSON(&msg); err != nil {
+			return "hung"
+		}
+		switch msg.Type {
+		case "relay_active":
+			return "active"
+		case "error":
+			return "error"
+		}
+	}
+}
+
+// A released client waiting for the relay ignores peer_disconnected, so when
+// the other side leaves the server must also send an error, which it treats as
+// final. Otherwise it waits out the server's whole session limit.
+func TestLeavingEndsTheRelayWaitOfAReleasedClient(t *testing.T) {
+	_, ts := newTestServer(t, 100, 10*time.Minute)
+	defer ts.Close()
+
+	sender := dialWS(t, ts, "left-during-relay")
+	receiver := dialWS(t, ts, "left-during-relay")
+	defer receiver.Close()
+	register(sender, "sender")
+	register(receiver, "receiver")
+	readMsg(t, sender)
+	readMsg(t, receiver)
+
+	// The sender refuses by leaving, as a strict sender does.
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		_ = sender.Close()
+	}()
+	if got := releasedCopyWaitsForRelay(t, receiver, 3*time.Second); got != "error" {
+		t.Fatalf("a released client waiting for the relay ended with %q, want \"error\"", got)
+	}
+}
+
+// A relay request with nobody on the other side cannot ever start: say so.
+func TestRelayRequestWithNobodyThereIsAnError(t *testing.T) {
+	_, ts := newTestServer(t, 100, 10*time.Minute)
+	defer ts.Close()
+
+	sender := dialWS(t, ts, "relay-alone")
+	defer sender.Close()
+	register(sender, "sender")
+	if got := releasedCopyWaitsForRelay(t, sender, 3*time.Second); got != "error" {
+		t.Fatalf("a relay request with no peer ended with %q, want \"error\"", got)
+	}
+}
+
+// A refused relay request is over. If the peer that made it stays connected and
+// the other side joins later, the newcomer's request alone starts nothing: the
+// relay needs a fresh request from both.
+func TestARefusedRelayRequestDoesNotCountLater(t *testing.T) {
+	for _, r := range [][2]string{{"sender", "receiver"}, {"receiver", "sender"}} {
+		firstRole, secondRole := r[0], r[1]
+		t.Run(firstRole+" asks alone", func(t *testing.T) {
+			_, ts := newTestServer(t, 100, 10*time.Minute)
+			defer ts.Close()
+
+			first := dialWS(t, ts, "refused-then-joined")
+			defer first.Close()
+			register(first, firstRole)
+			if got := releasedCopyWaitsForRelay(t, first, 3*time.Second); got != "error" {
+				t.Fatalf("a relay request with no peer ended with %q, want \"error\"", got)
+			}
+
+			second := dialWS(t, ts, "refused-then-joined")
+			defer second.Close()
+			register(second, secondRole)
+			for _, conn := range []*websocket.Conn{first, second} {
+				_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+				readMsg(t, conn)
+			}
+
+			// Forwarded as a request, not answered with a running relay.
+			_ = second.WriteJSON(SignalMessage{Type: "relay_request"})
+			if msg := readMsg(t, first); msg.Type != "relay_request" {
+				t.Fatalf("after a refused request the newcomer's request gave %q, want \"relay_request\"", msg.Type)
+			}
+
+			// The fresh request from the first peer is what starts it.
+			_ = first.WriteJSON(SignalMessage{Type: "relay_request"})
+			for _, conn := range []*websocket.Conn{first, second} {
+				if msg := readMsg(t, conn); msg.Type != "relay_active" {
+					t.Fatalf("after a request from both got %q, want \"relay_active\"", msg.Type)
+				}
+			}
+		})
+	}
+}
+
+// A peer that leaves someone who never asked for the relay still gets only the
+// plain notice; the error is for those who are waiting on the relay.
+func TestLeavingWithoutARelayRequestSendsNoError(t *testing.T) {
+	_, ts := newTestServer(t, 100, 10*time.Minute)
+	defer ts.Close()
+
+	sender := dialWS(t, ts, "left-plain")
+	receiver := dialWS(t, ts, "left-plain")
+	defer receiver.Close()
+	register(sender, "sender")
+	register(receiver, "receiver")
+	readMsg(t, sender)
+	readMsg(t, receiver)
+
+	_ = sender.Close()
+	if msg := readMsg(t, receiver); msg.Type != "peer_disconnected" {
+		t.Fatalf("expected peer_disconnected, got %q", msg.Type)
+	}
+	_ = receiver.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	var extra SignalMessage
+	if err := receiver.ReadJSON(&extra); err == nil {
+		t.Fatalf("unexpected extra message %q after peer_disconnected", extra.Type)
+	}
+}
+
+// One peer leaves in the very moment the other asks for the relay. The server
+// is stopped halfway through its decision about the first of the two, the
+// second one is sent, and only then does the first go on. Whoever asked must
+// always hear how it ended: an error, or a relay whose connection then closes.
+func TestLeavingWhileTheOtherAsksForTheRelayNeverHangs(t *testing.T) {
+	roles := [][2]string{{"sender", "receiver"}, {"receiver", "sender"}}
+	for _, stopIn := range []string{"leave", "request"} {
+		for _, r := range roles {
+			leaverRole, askerRole := r[0], r[1]
+			t.Run(stopIn+" first, "+leaverRole+" leaves", func(t *testing.T) {
+				srv, ts := newTestServer(t, 100, 10*time.Minute)
+				defer ts.Close()
+				reached := make(chan struct{})
+				var once sync.Once
+				var armed atomic.Bool
+				srv.testPause = func(where string) {
+					if armed.Load() && where == stopIn {
+						once.Do(func() {
+							close(reached)
+							time.Sleep(200 * time.Millisecond)
+						})
+					}
+				}
+
+				leaver := dialWS(t, ts, "leave-and-ask")
+				asker := dialWS(t, ts, "leave-and-ask")
+				defer asker.Close()
+				register(leaver, leaverRole)
+				register(asker, askerRole)
+				readMsg(t, leaver)
+				readMsg(t, asker)
+
+				if stopIn == "leave" {
+					armed.Store(true)
+					_ = leaver.Close()
+				} else {
+					// The leaver wants the relay too, so the asker's request
+					// is the one that would start it.
+					_ = leaver.WriteJSON(SignalMessage{Type: "relay_request"})
+					if msg := readMsg(t, asker); msg.Type != "relay_request" {
+						t.Fatalf("expected the forwarded relay_request, got %q", msg.Type)
+					}
+					armed.Store(true)
+					go func() {
+						<-reached
+						_ = leaver.Close()
+					}()
+				}
+				if stopIn == "leave" {
+					<-reached
+				}
+
+				switch got := releasedCopyWaitsForRelay(t, asker, 3*time.Second); got {
+				case "error":
+					// The request came first and found both peers there, so
+					// it decides: the leaver must not get in between.
+					if stopIn == "request" {
+						t.Fatal("the leaving peer got in while the relay was being started")
+					}
+				case "active":
+					_ = asker.WriteJSON(SignalMessage{Type: "relay_ready"})
+					_ = asker.SetReadDeadline(time.Now().Add(3 * time.Second))
+					_, _, err := asker.ReadMessage()
+					var netErr net.Error
+					if err == nil || (errors.As(err, &netErr) && netErr.Timeout()) {
+						t.Fatalf("the relay started with nobody there and stayed open: %v", err)
+					}
+				default:
+					t.Fatalf("the peer that asked for the relay ended with %q", got)
+				}
+			})
+		}
+	}
 }

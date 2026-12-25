@@ -5,6 +5,8 @@ use tauri::{AppHandle, Manager};
 use tokio::sync::{oneshot, Mutex};
 use tracing::info;
 
+use crate::network::lock::KeyLock;
+use crate::transfer::progress::ProgressEvent;
 use crate::transfer::session::TransferSession;
 
 /// Type alias for the shared session store.
@@ -44,6 +46,27 @@ impl Drop for SessionCleanupGuard {
             remove_session(&sessions, accepts.as_ref(), &session_id).await;
         });
     }
+}
+
+/// Tell the screen, and the log, which transport and lock a transfer uses.
+pub fn announce_connection(
+    progress_tx: &tokio::sync::mpsc::UnboundedSender<ProgressEvent>,
+    session_id: &str,
+    role: &str,
+    relayed: bool,
+    lock: KeyLock,
+) {
+    // A relayed transfer is always the older lock: the relay path and the
+    // code-based pairing are not post-quantum.
+    let lock = if relayed { KeyLock::Classical } else { lock };
+    info!("{role}: connection lock: {}", lock.describe(relayed));
+    progress_tx
+        .send(ProgressEvent::ConnectionTypeChanged {
+            session_id: session_id.to_owned(),
+            connection_type: if relayed { "relay" } else { "direct" }.into(),
+            lock,
+        })
+        .ok();
 }
 
 /// Create the default stores to be managed by Tauri.
@@ -87,6 +110,29 @@ mod tests {
         code::TransferCode,
         session::{TransferRole, TransferSession},
     };
+
+    /// The event the screen receives, as the frontend reads it (JSON).
+    fn announced(relayed: bool, lock: KeyLock) -> serde_json::Value {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        announce_connection(&tx, "s1", "send", relayed, lock);
+        serde_json::to_value(rx.try_recv().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn the_event_says_post_quantum_only_for_a_direct_connection_that_used_it() {
+        let v = announced(false, KeyLock::PostQuantum);
+        assert_eq!(v["type"], "connectionTypeChanged");
+        assert_eq!(v["session_id"], "s1");
+        assert_eq!(v["connection_type"], "direct");
+        assert_eq!(v["lock"], "post_quantum");
+
+        assert_eq!(announced(false, KeyLock::Classical)["lock"], "classical");
+
+        // A relayed transfer is never post-quantum, whatever the caller passed.
+        let relayed = announced(true, KeyLock::PostQuantum);
+        assert_eq!(relayed["connection_type"], "relay");
+        assert_eq!(relayed["lock"], "classical");
+    }
 
     #[tokio::test]
     async fn dropped_session_guard_removes_session_and_accept_channel() {
