@@ -500,6 +500,21 @@ test("without an answer the lock box is neither on nor off, and Relay asks again
   assert.ok(!relay.has("It is not known whether this is on."));
 });
 
+test("while a change of the lock has no answer for long, the box is neither on nor off", async () => {
+  const relay = await openRelay();
+  await relay.press("Settings");
+  const box = lockBox(relay);
+  let answer;
+  relay.late.set("set_require_post_quantum", new Promise((resolve) => (answer = resolve)));
+  await box.click();
+  await new Promise((resolve) => setTimeout(resolve, 2100));
+  assert.equal(box.state(), "unknown, locked");
+  assert.ok(relay.has("Relay asks again when the last change has its answer."));
+  answer();
+  await settle();
+  assert.equal(box.state(), "on");
+});
+
 test("a change of the lock that fails is told on every screen until one succeeds", async () => {
   const relay = await openRelay();
   await relay.press("Settings");
@@ -510,12 +525,16 @@ test("a change of the lock that fails is told on every screen until one succeeds
   await box.click();
   await relay.press("Close");
   assert.ok(box.warned(), "it has no answer yet");
+  await relay.press("Settings");
+  assert.ok(relay.has("The last change is still being saved."));
+  await relay.press("Close");
   answer();
   await settle();
   for (const name of ["Send", "Select Files", "Start Sending"]) await relay.press(name);
   assert.ok(relay.has("Waiting for receiver...") && box.warned());
   await relay.key(",", { metaKey: true, ctrlKey: true });
   assert.equal(box.state(), "off", "what holds, not what was clicked");
+  assert.ok(!relay.has("still being saved"));
   assert.match(relay.find('[role="alert"]').textContent, /answered with an error.*set_require_post_quantum refused/);
   await box.click();
   assert.equal(box.state(), "off", "the box goes back");
@@ -702,4 +721,56 @@ test("an ordinary Accept does not move the focus", async () => {
   await settle();
   assert.equal(relay.calls.at(-1)[0], "accept_transfer");
   assert.equal(relay.focused(), null);
+});
+
+test("a held Enter takes the word and does not connect with it", async () => {
+  const relay = await openRelay();
+  await relay.press("Receive");
+  await relay.type(relay.field(NUMBER), "7");
+  await relay.type(relay.field(FIRST), "cabin");
+  await relay.type(relay.field(SECOND), "cran");
+  await relay.key("ArrowDown");
+  await relay.key("Enter");
+  assert.equal(relay.field(SECOND).value, "crane");
+  await relay.key("Enter", { repeat: true });
+  assert.ok(!relay.calls.some(([command]) => command === "start_receive"));
+  await relay.key("Enter");
+  assert.ok(relay.calls.some(([command]) => command === "start_receive"));
+});
+
+test("the chosen suggestion is scrolled into view", async () => {
+  const relay = await openRelay();
+  const shown = [];
+  relay.window.Element.prototype.scrollIntoView = function ({ block }) {
+    shown.push([this.textContent, block]);
+  };
+  await relay.press("Receive");
+  await relay.type(relay.field(FIRST), "ca");
+  await relay.key("ArrowDown");
+  assert.deepEqual(shown, [[relay.options()[0].textContent, "nearest"]]);
+});
+
+test("when a title gets the focus, what belongs to it is there already", async () => {
+  const relay = await openRelay();
+  const seen = [];
+  relay.document.addEventListener("focusin", (event) => {
+    const title = event.target.textContent.trim();
+    if (title === "Incoming Files") seen.push(relay.find("#offer-summary").textContent);
+    if (title === "Transfer Failed") seen.push(relay.find('[role="alert"]').textContent);
+  });
+  await enterCode(relay);
+  await relay.emit("fileOffer", FILES);
+  await relay.emit("error", { message: "it broke" });
+  await relay.press("Try Again");
+  // The same for a start that is refused.
+  relay.refused.add("start_receive").add("start_send");
+  await enterCode(relay);
+  await relay.press("Try Again");
+  for (const name of ["Send", "Select Files", "Start Sending"]) await relay.press(name);
+  assert.deepEqual(seen, [
+    "2 file(s), 2.0 KB",
+    "Transfer Failedit broke",
+    "Transfer FailedError: start_receive refused",
+    "Transfer FailedError: start_send refused",
+  ]);
 });

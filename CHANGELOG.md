@@ -14,6 +14,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 
 - Through the relay, small messages leave at once. TCP held the second one of every small file back for about 40 ms.
+- Light theme: every screen and the speed graph use theme colors instead of fixed ones, all text reaches 4.5 to 1 in both themes, keyboard focus is visible, and the spinner and waiting dot stop under reduced motion. Padding and margin utilities now apply (an unlayered reset had been cancelling them).
+- Keyboard and screen reader: each new screen, an incoming offer included, takes the focus to its title; word suggestions work with the arrow keys and Enter; the progress bar has a name and a value. Escape on an offer declines it, so the sender is told.
+- The speed graph shows its numbers in full, chosen files no longer claim "0 B", and a typed dash does not stay in the number field.
 
 ### Fixed
 
@@ -28,9 +31,3 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Protocol 3.0.0: every peer message is sealed under per-direction HKDF keys with a counter nonce, and key confirmation is bound to role and direction. An on-path attacker without the code could previously forge a "verified" zero-length transfer, fake delivery confirmations, and pass key confirmation by reflection. 2.x clients and servers are refused. Formal model in `formal/`.
 
 - Initial release
-
-### Changed
-
-- Light theme: every screen and the speed graph use theme colors instead of fixed ones, all text reaches 4.5 to 1 in both themes, keyboard focus is visible, and the spinner and waiting dot stop under reduced motion. Padding and margin utilities now apply (an unlayered reset had been cancelling them).
-- Keyboard and screen reader: each new screen, an incoming offer included, takes the focus to its title; word suggestions work with the arrow keys and Enter; the progress bar has a name and a value. Escape on an offer declines it, so the sender is told.
-- The speed graph shows its numbers in full, chosen files no longer claim "0 B", and a typed dash does not stay in the number field.
