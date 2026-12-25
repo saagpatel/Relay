@@ -31,8 +31,9 @@ export default function App() {
       e.preventDefault();
       e.stopPropagation();
       if (e.dataTransfer) {
-        e.dataTransfer.dropEffect = "copy";
+        e.dataTransfer.dropEffect = transfer.starting ? "none" : "copy";
       }
+      if (transfer.starting) return;
       setIsDragActive(true);
     };
 
@@ -46,6 +47,9 @@ export default function App() {
       e.preventDefault();
       e.stopPropagation();
       setIsDragActive(false);
+
+      // The files of a start that is on its way are fixed.
+      if (transfer.starting) return;
 
       // Only handle drops when in idle or selecting phase
       if (transfer.phase !== "idle" && transfer.phase !== "selecting") {
@@ -109,7 +113,8 @@ export default function App() {
         e.preventDefault();
         if (transfer.phase === "idle") {
           const selected = await open({ multiple: true, directory: false });
-          if (selected) {
+          // Something else may be on screen by now, or even starting.
+          if (selected && transfer.phase === "idle") {
             const paths = Array.isArray(selected) ? selected : [selected];
             setTransfer("phase", "selecting");
             setTransfer("role", "sender");
@@ -124,7 +129,7 @@ export default function App() {
           e.preventDefault();
           try {
             const clipboardText = await navigator.clipboard.readText();
-            if (clipboardText) {
+            if (clipboardText && transfer.phase === "idle") {
               // Check if it matches transfer code format (number-word-word)
               const codePattern = /^[1-9]\d{0,4}-[a-z]+-[a-z]+$/i;
               if (codePattern.test(clipboardText.trim())) {

@@ -11,11 +11,11 @@ export default function Settings(props: Props) {
   const unknown = () => lockRule.required() === undefined;
   const status = () => {
     const saving = lockRule.saving() && lockRule.error() === undefined;
-    if (!unknown()) return saving && "The last change is still being saved.";
+    if (!unknown()) return saving && "Relay is waiting to hear whether the last change holds.";
     return (
       "It is not known whether this is on. " +
       (saving
-        ? "The last change is still being saved. Relay asks again when it has its answer."
+        ? "Relay is still waiting to hear about the last change, and asks again after that."
         : "Relay asks again when its window comes to the front.")
     );
   };
