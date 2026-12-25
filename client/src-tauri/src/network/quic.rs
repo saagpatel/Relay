@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use quinn::{Connection, Endpoint, ServerConfig};
@@ -36,6 +37,9 @@ pub struct QuicEndpoint {
     expected_client: Arc<RwLock<Option<[u8; 32]>>>,
     /// Which key-exchange groups this endpoint offers and accepts.
     policy: KxPolicy,
+    /// Set when a handshake failed because no key-exchange group was shared.
+    /// That comes before the pin check, so it may have been anybody.
+    no_shared_group: AtomicBool,
 }
 
 impl QuicEndpoint {
@@ -44,6 +48,13 @@ impl QuicEndpoint {
     /// `pin_peer` names the client certificate to accept.
     pub async fn new(port: u16) -> AppResult<Self> {
         Self::with_policy(port, KxPolicy::Preferred).await
+    }
+
+    /// Like `new`. With `require_post_quantum` the endpoint offers and accepts
+    /// only the hybrid X25519MLKEM768 key exchange, so a peer that cannot use
+    /// it fails the handshake instead of connecting the older way.
+    pub async fn new_with(port: u16, require_post_quantum: bool) -> AppResult<Self> {
+        Self::with_policy(port, KxPolicy::require_post_quantum(require_post_quantum)).await
     }
 
     /// Like `new`, with an explicit key-exchange policy.
@@ -98,6 +109,7 @@ impl QuicEndpoint {
             cert_fingerprint,
             expected_client,
             policy,
+            no_shared_group: AtomicBool::new(false),
         })
     }
 
@@ -139,15 +151,43 @@ impl QuicEndpoint {
             match incoming.await {
                 Ok(conn) => {
                     let group = negotiated_group(&conn);
+                    if self.lacks_required_lock(group) {
+                        warn!("refused QUIC connection from {remote}: not a post-quantum lock");
+                        conn.close(1u32.into(), b"post-quantum lock required");
+                        continue;
+                    }
                     info!(
                         "accepted pinned QUIC connection from {} ({group:?})",
                         conn.remote_address()
                     );
                     return Ok((conn, group));
                 }
-                Err(e) => warn!("rejected QUIC connection from {remote}: {e}"),
+                Err(e) => {
+                    // A network interruption says nothing about what the
+                    // other side supports; only this error does.
+                    if e.to_string().contains("NoKxGroupsInCommon") {
+                        self.no_shared_group.store(true, Ordering::SeqCst);
+                    }
+                    warn!("rejected QUIC connection from {remote}: {e}");
+                }
             }
         }
+    }
+
+    /// True once someone without the post-quantum lock was turned away because
+    /// this endpoint requires it. It may have been a stranger: for the log only.
+    pub fn refused_older_lock(&self) -> bool {
+        self.requires_post_quantum() && self.no_shared_group.load(Ordering::SeqCst)
+    }
+
+    /// Whether this endpoint refuses anything but the post-quantum lock.
+    pub fn requires_post_quantum(&self) -> bool {
+        self.policy.requires_post_quantum()
+    }
+
+    /// The group list already rules this out; the record is checked all the same.
+    fn lacks_required_lock(&self, group: Option<NamedGroup>) -> bool {
+        self.requires_post_quantum() && KeyLock::from_group(group) != KeyLock::PostQuantum
     }
 
     /// Connect to the peer at `addr`, accepting only a server certificate with
@@ -207,6 +247,10 @@ impl QuicEndpoint {
             .map_err(|e| AppError::Network(format!("connection failed: {e}")))?;
 
         let group = negotiated_group(&conn);
+        if self.lacks_required_lock(group) {
+            conn.close(1u32.into(), b"post-quantum lock required");
+            return Err(AppError::PostQuantumRequired);
+        }
         info!("connected to pinned peer at {addr} ({group:?})");
         Ok((conn, group))
     }

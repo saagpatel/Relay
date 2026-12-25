@@ -69,9 +69,26 @@ pub enum KxPolicy {
     /// The hybrid post-quantum group first, X25519 as the fallback.
     #[default]
     Preferred,
+    /// The hybrid group only: "Require post-quantum lock". A peer without it
+    /// fails the handshake instead of falling back to X25519.
+    PostQuantumOnly,
     /// X25519 only, like a build from before the hybrid group. For tests and
     /// for deliberately blocking the new lock.
     ClassicalOnly,
+}
+
+impl KxPolicy {
+    pub fn require_post_quantum(require: bool) -> Self {
+        if require {
+            KxPolicy::PostQuantumOnly
+        } else {
+            KxPolicy::Preferred
+        }
+    }
+
+    pub fn requires_post_quantum(self) -> bool {
+        self == KxPolicy::PostQuantumOnly
+    }
 }
 
 thread_local! {
@@ -106,6 +123,7 @@ pub(crate) fn recording_provider(policy: KxPolicy) -> CryptoProvider {
         .iter()
         .filter(|group| match policy {
             KxPolicy::Preferred => true,
+            KxPolicy::PostQuantumOnly => group.name() == NamedGroup::X25519MLKEM768,
             KxPolicy::ClassicalOnly => group.name() == NamedGroup::X25519,
         })
         .map(|group| group as &'static dyn SupportedKxGroup)

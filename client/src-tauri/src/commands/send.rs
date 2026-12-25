@@ -40,6 +40,7 @@ pub async fn start_send(
     app: AppHandle,
     file_paths: Vec<String>,
     signal_server_url: Option<String>,
+    require_post_quantum: Option<bool>,
 ) -> Result<SendStarted, String> {
     let input_paths: Vec<PathBuf> = file_paths.into_iter().map(PathBuf::from).collect();
 
@@ -51,7 +52,9 @@ pub async fn start_send(
     }
 
     // Set up QUIC endpoint (OS-assigned port)
-    let quic = QuicEndpoint::new(0).await.map_err(|e| e.to_string())?;
+    let quic = QuicEndpoint::new_with(0, require_post_quantum.unwrap_or(false))
+        .await
+        .map_err(|e| e.to_string())?;
     let port = quic.local_addr().map_err(|e| e.to_string())?.port();
     let local_addr = quic.local_addr().map_err(|e| e.to_string())?;
 
@@ -196,44 +199,77 @@ pub async fn run_send_with_signaling(
         SENDER_QUIC_TIMEOUT.as_secs()
     );
 
-    let race_outcome: RaceOutcome = tokio::select! {
-        result = async {
-            tokio::time::timeout(SENDER_QUIC_TIMEOUT, quic.accept_peer_with_lock()).await
-        } => {
-            match result {
-                Ok(Ok((conn, lock))) => {
+    let accept = tokio::time::timeout(SENDER_QUIC_TIMEOUT, quic.accept_peer_with_lock());
+    tokio::pin!(accept);
+    // Once the signaling connection ends (the receiver disconnects as soon as
+    // its direct connection is up) only the QUIC accept can still decide the
+    // race; a departure is not a request for the relay.
+    let mut signaling_open = true;
+    let race_outcome: RaceOutcome = loop {
+        tokio::select! {
+            result = &mut accept => {
+                let direct = match result {
+                    Ok(Ok(connected)) => Some(connected),
+                    Ok(Err(e)) => {
+                        warn!("send: QUIC accept failed: {e}");
+                        None
+                    }
+                    Err(_) => {
+                        warn!("send: QUIC accept timed out");
+                        None
+                    }
+                };
+                if let Some((conn, lock)) = direct {
                     info!("send: direct QUIC connection established");
-                    RaceOutcome::QuicConnected(conn, lock)
+                    break RaceOutcome::QuicConnected(conn, lock);
                 }
-                Ok(Err(e)) => {
-                    warn!("send: QUIC accept failed: {e}, falling back to relay");
-                    RaceOutcome::FallbackToRelay
+                if signaling_open {
+                    info!("send: falling back to relay");
+                    break RaceOutcome::FallbackToRelay;
                 }
-                Err(_) => {
-                    warn!("send: QUIC accept timed out, falling back to relay");
-                    RaceOutcome::FallbackToRelay
+                // The receiver left and no direct connection came: there is
+                // nobody to relay to.
+                signaling.disconnect().await.ok();
+                return Err(if quic.requires_post_quantum() {
+                    crate::error::AppError::PostQuantumRequired
+                } else {
+                    crate::error::AppError::Network(
+                        "signaling ended before a direct connection was made (the other side left, or the signaling server dropped)".into(),
+                    )
+                });
+            }
+
+            signal = signaling.watch_for_relay_request(), if signaling_open => {
+                match signal {
+                    Ok(RelaySignal::Requested) => {
+                        info!("send: peer requested relay");
+                        break RaceOutcome::FallbackToRelay;
+                    }
+                    Ok(RelaySignal::Other) => {}
+                    Ok(RelaySignal::PeerLeft) | Err(_) => {
+                        info!("send: signaling ended; waiting for the direct connection");
+                        signaling_open = false;
+                    }
                 }
             }
-        }
 
-        result = signaling.watch_for_relay_request() => {
-            match result {
-                Ok(RelaySignal::Requested) => {
-                    info!("send: peer requested relay");
-                    RaceOutcome::FallbackToRelay
-                }
-                Ok(RelaySignal::PeerLeft | RelaySignal::Other) | Err(_) => {
-                    warn!("send: signaling message during QUIC wait, falling back to relay");
-                    RaceOutcome::FallbackToRelay
-                }
+            _ = cancel.cancelled() => {
+                signaling.disconnect().await.ok();
+                return Err(crate::error::AppError::Cancelled);
             }
-        }
-
-        _ = cancel.cancelled() => {
-            signaling.disconnect().await.ok();
-            return Err(crate::error::AppError::Cancelled);
         }
     };
+
+    // "Require post-quantum lock" means no older lock and no relay: refuse
+    // before anything is sent.
+    if quic.requires_post_quantum() && matches!(race_outcome, RaceOutcome::FallbackToRelay) {
+        warn!(
+            "send: post-quantum lock required; refusing the older lock and the relay (someone without the new lock tried: {})",
+            quic.refused_older_lock()
+        );
+        signaling.disconnect().await.ok();
+        return Err(crate::error::AppError::PostQuantumRequired);
+    }
 
     // 7. Build transport based on race outcome.
     let mut transport = match race_outcome {

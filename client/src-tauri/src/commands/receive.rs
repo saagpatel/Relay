@@ -31,6 +31,7 @@ pub async fn start_receive(
     code: String,
     save_dir: String,
     signal_server_url: Option<String>,
+    require_post_quantum: Option<bool>,
 ) -> Result<String, String> {
     let _parsed_code = TransferCode::parse(&code).map_err(|e| e.to_string())?;
     let save_path = PathBuf::from(&save_dir);
@@ -79,6 +80,7 @@ pub async fn start_receive(
         }
     });
 
+    let policy = KxPolicy::require_post_quantum(require_post_quantum.unwrap_or(false));
     let code_clone = code.clone();
     let receive_session_id = session_id.clone();
     let cleanup_id = session_id.clone();
@@ -98,7 +100,7 @@ pub async fn start_receive(
             _ = cancel_wait.cancelled() => Err(crate::error::AppError::Cancelled),
             result = run_receive_with_signaling(
                 receive_session_id, save_path, &code_clone, &server_url,
-                progress_tx.clone(), accept_rx, cancel_token, KxPolicy::Preferred,
+                progress_tx.clone(), accept_rx, cancel_token, policy,
             ) => result,
         };
 
@@ -201,16 +203,35 @@ pub async fn run_receive_with_signaling(
                     Transport::Direct { send, recv }
                 }
                 Ok(Err(e)) => {
+                    if policy.requires_post_quantum() {
+                        warn!("receive: QUIC connect failed: {e}; post-quantum lock required, no relay");
+                        signaling.disconnect().await.ok();
+                        return Err(crate::error::AppError::PostQuantumRequired);
+                    }
                     warn!("receive: QUIC connect failed: {e}, falling back to relay");
                     activate_relay(signaling, &progress_tx, &session_id).await?
                 }
                 Err(_) => {
+                    if policy.requires_post_quantum() {
+                        warn!(
+                            "receive: QUIC connect timed out; post-quantum lock required, no relay"
+                        );
+                        signaling.disconnect().await.ok();
+                        return Err(crate::error::AppError::PostQuantumRequired);
+                    }
                     warn!("receive: QUIC connect timed out, falling back to relay");
                     activate_relay(signaling, &progress_tx, &session_id).await?
                 }
             }
         }
         Err(e) => {
+            if policy.requires_post_quantum() {
+                warn!(
+                    "receive: no usable peer address ({e}); post-quantum lock required, no relay"
+                );
+                signaling.disconnect().await.ok();
+                return Err(crate::error::AppError::PostQuantumRequired);
+            }
             warn!("receive: no usable peer address ({e}), going direct to relay");
             activate_relay(signaling, &progress_tx, &session_id).await?
         }

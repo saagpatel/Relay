@@ -303,6 +303,44 @@ async fn relay_to_relay_records_post_quantum_on_both_ends() {
     assert_eq!(accept.await.unwrap(), KeyLock::PostQuantum);
 }
 
+/// Strict mode: a client that requires the new lock does not connect to a
+/// server that lacks it, and never falls back to X25519.
+#[tokio::test]
+async fn strict_client_refuses_a_classical_only_server() {
+    let strict = QuicEndpoint::new_with(0, true).await.unwrap();
+    assert_eq!(relay_client_connects_to_with(&strict, X25519).await, None);
+}
+
+/// Strict mode still connects to a peer that has the new lock.
+#[tokio::test]
+async fn strict_client_connects_to_a_hybrid_server() {
+    let strict = QuicEndpoint::new_with(0, true).await.unwrap();
+    assert_eq!(
+        relay_client_connects_to_with(&strict, X25519MLKEM768).await,
+        Some(NamedGroup::X25519MLKEM768)
+    );
+}
+
+/// Strict mode: a server that requires the new lock turns away a
+/// classical-only client and says it did.
+#[tokio::test]
+async fn strict_server_refuses_a_classical_only_client() {
+    let strict = QuicEndpoint::new_with(0, true).await.unwrap();
+    let (group, strict) = relay_server_accepts_with(strict, X25519, Duration::from_secs(2)).await;
+    assert_eq!(group, None);
+    assert!(strict.refused_older_lock());
+}
+
+/// A strict server accepts a client that offers the new lock.
+#[tokio::test]
+async fn strict_server_accepts_a_hybrid_client() {
+    let strict = QuicEndpoint::new_with(0, true).await.unwrap();
+    let (group, strict) =
+        relay_server_accepts_with(strict, X25519MLKEM768, Duration::from_secs(5)).await;
+    assert_eq!(group, Some(NamedGroup::X25519MLKEM768));
+    assert!(!strict.refused_older_lock());
+}
+
 /// Only the hybrid group reads as post-quantum. Any other group, or no record
 /// at all, reads as the older lock, and so does every relayed transfer.
 #[test]
