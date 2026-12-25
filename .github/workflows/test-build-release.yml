@@ -58,7 +58,7 @@ jobs:
         with:
           workspaces: client/src-tauri
           cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: true
       - name: Install Linux dependencies
         run: |
           sudo apt-get update
@@ -90,7 +90,7 @@ jobs:
         with:
           workspaces: client/src-tauri
           cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: true
       # Some tests start the real server, which they build first.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
