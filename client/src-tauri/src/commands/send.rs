@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
@@ -37,8 +37,8 @@ pub struct SendStarted {
 
 /// Start a send operation: generate code, connect to signaling, exchange keys, transfer.
 #[tauri::command]
-pub async fn start_send(
-    app: AppHandle,
+pub async fn start_send<R: Runtime>(
+    app: AppHandle<R>,
     file_paths: Vec<String>,
     signal_server_url: Option<String>,
 ) -> Result<SendStarted, String> {

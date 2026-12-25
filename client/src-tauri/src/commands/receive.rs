@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info, warn};
 
@@ -27,8 +27,8 @@ const RECEIVER_QUIC_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 
 /// Start receiving: parse code, connect to signaling server, discover sender, transfer.
 #[tauri::command]
-pub async fn start_receive(
-    app: AppHandle,
+pub async fn start_receive<R: Runtime>(
+    app: AppHandle<R>,
     code: String,
     save_dir: String,
     signal_server_url: Option<String>,

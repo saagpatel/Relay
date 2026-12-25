@@ -11,7 +11,7 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Manager, Runtime};
 
 const FILE: &str = "require-post-quantum";
 
@@ -115,7 +115,7 @@ fn is_required(folders: &[PathBuf], mut is_on: impl FnMut(&Path) -> bool) -> boo
         .any(|folder| is_on(folder))
 }
 
-fn folders(app: &AppHandle) -> tauri::Result<Vec<PathBuf>> {
+fn folders<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Vec<PathBuf>> {
     let mut folders = vec![app.path().app_data_dir()?, app.path().app_config_dir()?];
     folders.dedup();
     Ok(folders)
@@ -123,12 +123,15 @@ fn folders(app: &AppHandle) -> tauri::Result<Vec<PathBuf>> {
 
 /// The rule for a transfer that starts now.
 #[tauri::command]
-pub fn get_require_post_quantum(app: AppHandle) -> bool {
+pub fn get_require_post_quantum<R: Runtime>(app: AppHandle<R>) -> bool {
     folders(&app).map_or(true, |all| is_required(&all, is_on))
 }
 
 #[tauri::command]
-pub fn set_require_post_quantum(app: AppHandle, required: bool) -> Result<(), String> {
+pub fn set_require_post_quantum<R: Runtime>(
+    app: AppHandle<R>,
+    required: bool,
+) -> Result<(), String> {
     let folders = folders(&app).map_err(|e| e.to_string())?;
     switch_all(&folders, required).map_err(|e| e.to_string())
 }
