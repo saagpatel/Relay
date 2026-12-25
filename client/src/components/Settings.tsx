@@ -5,15 +5,16 @@ import {
   updateSetting,
 } from "../stores/settings";
 import { transfer } from "../stores/transfer";
+import { settingLocked } from "../lib/require-post-quantum.mjs";
 
 interface Props {
   onClose: () => void;
 }
 
 export default function Settings(props: Props) {
-  // The setting applies from the next transfer, so it is locked while one is
-  // running or a code is waiting.
-  const transferActive = () => transfer.phase !== "idle";
+  // Opening Settings also drops a start still in flight, so what is read here
+  // is all that can be running.
+  const transferActive = () => settingLocked(transfer.phase);
   const [saveFailed, setSaveFailed] = createSignal(false);
 
   return (

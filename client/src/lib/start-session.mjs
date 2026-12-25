@@ -12,7 +12,8 @@ export function newSession(sessionId) {
 }
 
 /**
- * Run `start` under `guard` and hand its session id to `apply`. If the start
+ * Run `start` under `guard` and hand the new session, and the backend's whole
+ * answer, to `apply`. The answer is the session id, or has it in `session_id`. If the start
  * was abandoned meanwhile, the session is cancelled instead, and a late error
  * is dropped.
  */
@@ -20,8 +21,9 @@ export async function startSession(guard, start, { apply, cancel, fail }) {
   const token = guard.begin();
   if (token === null) return;
   try {
-    const sessionId = await start();
-    if (guard.isCurrent(token)) apply(newSession(sessionId));
+    const answer = await start();
+    const sessionId = typeof answer === "string" ? answer : answer.session_id;
+    if (guard.isCurrent(token)) apply(newSession(sessionId), answer);
     else await cancel(sessionId).catch(() => undefined);
   } catch (e) {
     if (guard.isCurrent(token)) fail(e);

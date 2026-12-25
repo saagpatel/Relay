@@ -30,6 +30,16 @@ test("a new session does not keep the lock of the one before it", async () => {
   });
 });
 
+test("the sender's answer carries the session id and more", async () => {
+  const { state, on } = screen();
+  let answer;
+  const apply = (session, a) => (on.apply(session), (answer = a));
+  await startSession(createStartGuard(), async () => ({ session_id: "s2", code: "7-a-b" }), { ...on, apply });
+  assert.equal(state.sessionId, "s2");
+  assert.equal(state.connectionLock, "unknown");
+  assert.equal(answer.code, "7-a-b");
+});
+
 test("a start cancelled before its answer is cancelled, not applied", async () => {
   const guard = createStartGuard();
   const { state, cancelled, on } = screen();
