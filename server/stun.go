@@ -98,11 +98,15 @@ func stunReply(packet []byte, from netip.AddrPort) []byte {
 	return append(reply, address...)
 }
 
-// serveAddresses answers until ctx ends. It logs no addresses. A single failed
-// read is retried, because it must not end the service for everyone.
+// serveAddresses answers until ctx ends, and closes conn. It logs no addresses.
+// A single failed read is retried, because it must not end the service for
+// everyone.
 func serveAddresses(ctx context.Context, conn addressConn, limiter *addressLimiter) error {
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stop()
+	defer func() {
+		stop()
+		_ = conn.Close()
+	}()
 
 	packet := make([]byte, stunMaxRequestBytes+1)
 	for failed := 0; ; {

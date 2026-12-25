@@ -44,7 +44,7 @@ With `RELAY_STUN_ADDR` set, the server also answers over UDP. It tells a client 
 
 - The host must let UDP in on that port. An HTTP reverse proxy does not forward UDP, so clients reach this port directly.
 - In each one-second window a source gets at most 10 answers, and the server gives at most 2,000 in all. Anything else is dropped without an answer. Someone who forges many senders can use up those 2,000, and then real clients wait for the next window or use the relay.
-- It keeps and logs no client addresses.
+- It never logs or stores client addresses. It holds the ones from the latest one-second window in memory, only to count answers.
 
 ## Health check
 

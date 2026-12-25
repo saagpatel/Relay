@@ -161,6 +161,23 @@ func TestAddressResponderOverRealSockets(t *testing.T) {
 			if got := ask(oversized); got != nil {
 				t.Fatalf("expected silence for an oversized request, got %x", got)
 			}
+			// The limit here is three answers, and one has been given. All
+			// requests go out at once, well inside the same window.
+			for range 5 {
+				if _, err := client.Write(request); err != nil {
+					t.Fatal(err)
+				}
+			}
+			answers := 0
+			_ = client.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+			for buffer := make([]byte, 128); ; answers++ {
+				if _, err := client.Read(buffer); err != nil {
+					break
+				}
+			}
+			if answers != 2 {
+				t.Fatalf("expected two more answers before the limit, got %d", answers)
+			}
 
 			cancel()
 			select {
@@ -189,6 +206,7 @@ type flakyConn struct {
 	failures int
 	request  []byte
 	replies  int
+	closed   bool
 }
 
 func (c *flakyConn) ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort, error) {
@@ -206,7 +224,10 @@ func (c *flakyConn) WriteToUDPAddrPort(b []byte, _ netip.AddrPort) (int, error) 
 	return len(b), nil
 }
 
-func (c *flakyConn) Close() error { return nil }
+func (c *flakyConn) Close() error {
+	c.closed = true
+	return nil
+}
 
 func TestAFailedReadDoesNotEndTheService(t *testing.T) {
 	conn := &flakyConn{failures: 3, request: mustHex(t, stunVectorRequest)}
@@ -216,5 +237,8 @@ func TestAFailedReadDoesNotEndTheService(t *testing.T) {
 	}
 	if err == nil || !strings.Contains(err.Error(), "20 reads in a row failed") {
 		t.Fatalf("a socket that keeps failing must be reported, got %v", err)
+	}
+	if !conn.closed {
+		t.Fatal("the port must not stay taken with nobody reading")
 	}
 }
