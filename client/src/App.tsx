@@ -279,7 +279,7 @@ export default function App() {
         </div>
       </main>
       <Show when={mayStillRun()}>
-        <p role="alert" class="px-6 py-3 text-sm text-center text-error">
+        <p role="alert" class="px-6 py-3 text-sm text-center text-bad">
           The transfer could not be stopped and may still be running.{" "}
           <button class="underline" onClick={() => leaveTransfer()}>
             Try again
