@@ -182,7 +182,8 @@ test("an answer that is the same is told again, because a click has moved the bo
   await rule.refresh();
   const told = [];
   const dispose = createRoot((end) => (createEffect(() => told.push(rule.required())), end));
-  backend.set = refuse;
+  // Another copy of Relay switches it off again at once.
+  backend.set = async () => {};
   await rule.change(true);
   dispose();
   assert.deepEqual(told, [false, false]);
@@ -235,4 +236,145 @@ test("a start does not wait for ever, and says what to do", async (t) => {
   await start;
   await answer();
   await rule.settled();
+});
+
+/** A window that knew "off", in one of its states, and a backend that ends each call by hand. */
+async function inState(t, state) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const open = [];
+  const call = (name) => new Promise((resolve, reject) => {
+    const end = (how) => async (value) => {
+      open.splice(open.findIndex((c) => c.name === name && c.answer === answer), 1);
+      how(value);
+      await settle();
+    };
+    const answer = end(resolve);
+    open.push({ name, answer, refuse: end(reject) });
+  });
+  const rule = createLockRule({ get: () => call("get"), set: (on) => call(`set ${on}`) });
+  rule.refresh();
+  await open[0].answer(false);
+  let started = "no";
+  const window = {
+    rule,
+    open,
+    click: (on) => (rule.change(on), settle()),
+    focus: () => (rule.refresh(), settle()),
+    start: () => (rule.settled().then(() => (started = "yes"), () => (started = "refused")), settle()),
+    ms: (n) => (t.mock.timers.tick(n), settle()),
+    now: () => [rule.required(), rule.saving() ? "saving" : "", rule.error() ?? "", open.map((c) => c.name).join()],
+    started: () => started,
+  };
+  if (state === "question" || state === "both") await window.focus();
+  if (state === "change" || state === "both") await window.click(true);
+  if (state === "failed") {
+    await window.click(true);
+    await open[0].refuse("E");
+  }
+  return window;
+}
+
+// Each state, what happens in it, and then: the rule, the saving, the error, the open calls.
+for (const [state, what, act, ...after] of [
+  ["question", "answer", (w) => w.open[0].answer(true), true, "", "", ""],
+  ["question", "error", (w) => w.open[0].refuse("x"), undefined, "", "", ""],
+  ["question", "2 seconds", (w) => w.ms(2000), undefined, "", "", "get"],
+  ["question", "click", (w) => w.click(true), false, "saving", "", "get,set true"],
+  ["question", "focus", (w) => w.focus(), false, "", "", "get,get"],
+  ["change", "answer", (w) => w.open[0].answer(), false, "saving", "", "get"],
+  ["change", "error", (w) => w.open[0].refuse("E"), undefined, "saving", "E", "get"],
+  ["change", "2 seconds", (w) => w.ms(2000), undefined, "saving", "", "set true"],
+  ["change", "click", (w) => w.click(false), false, "saving", "", "set true"],
+  ["change", "focus", (w) => w.focus(), false, "saving", "", "set true"],
+  ["failed", "answer", (w) => w.open[0].answer(true), true, "", "E", ""],
+  ["failed", "error", (w) => w.open[0].refuse("x"), undefined, "", "E", ""],
+  ["failed", "2 seconds", (w) => w.ms(2000), undefined, "", "E", "get"],
+  ["failed", "click", (w) => w.click(true), undefined, "saving", "", "get,set true"],
+  ["failed", "focus", (w) => w.focus(), undefined, "saving", "E", "get,get"],
+  // "Both" is a question from before a click. Its answer does not count.
+  ["both", "answer", (w) => w.open[0].answer(false), false, "saving", "", "set true"],
+  ["both", "error", (w) => w.open[0].refuse("x"), false, "saving", "", "set true"],
+  ["both", "answer to the change", (w) => w.open[1].answer(), false, "saving", "", "get,get"],
+  ["both", "error of the change", (w) => w.open[1].refuse("E"), undefined, "saving", "E", "get,get"],
+  ["both", "2 seconds", (w) => w.ms(2000), undefined, "saving", "", "get,set true"],
+  ["both", "click", (w) => w.click(false), false, "saving", "", "get,set true"],
+  ["both", "focus", (w) => w.focus(), false, "saving", "", "get,set true"],
+]) {
+  test(`state "${state}": ${what}`, async (t) => {
+    const window = await inState(t, state);
+    await act(window);
+    assert.deepEqual(window.now(), after);
+  });
+}
+
+for (const [state, started, later] of [
+  ["question", "yes"],
+  ["change", "no", "refused"],
+  ["failed", "yes"],
+  ["both", "no", "refused"],
+]) {
+  test(`state "${state}": start`, async (t) => {
+    const window = await inState(t, state);
+    const before = window.now();
+    await window.start();
+    assert.equal(window.started(), started);
+    assert.deepEqual(window.now(), before, "it changes nothing here");
+    await window.ms(2000);
+    assert.equal(window.started(), later ?? started);
+  });
+}
+
+test("the limit of an older question does not reach a click whose change still waits", async (t) => {
+  const window = await inState(t, "question");
+  await window.ms(1990);
+  await window.click(true);
+  await window.ms(1999);
+  assert.deepEqual(window.now(), [false, "saving", "", "get,set true"]);
+  await window.ms(1);
+  assert.deepEqual(window.now(), [undefined, "saving", "", "get,set true"]);
+});
+
+test("the limit of an older question does not end a newer change", async (t) => {
+  const window = await inState(t, "question");
+  await window.ms(1990);
+  await window.click(true);
+  await window.open[1].answer();
+  await window.ms(10);
+  assert.deepEqual(window.now(), [false, "saving", "", "get,get"]);
+  await window.ms(1989);
+  assert.equal(window.rule.saving(), true);
+  await window.ms(1);
+  assert.deepEqual(window.now(), [undefined, "", "", "get,get"]);
+});
+
+test("each change has the whole time for its answer, and so has the question after it", async (t) => {
+  const window = await inState(t, "change");
+  await window.click(false);
+  for (const next of ["set false", "get"]) {
+    await window.ms(1990);
+    await window.open[0].answer();
+    assert.deepEqual(window.now(), [false, "saving", "", next]);
+  }
+  await window.ms(1990);
+  await window.open[0].answer(false);
+  await window.ms(60_000);
+  assert.deepEqual(window.now(), [false, "", "", ""]);
+});
+
+test("asking again and again, or clicking, does not make an old answer stand for longer", async (t) => {
+  for (const [state, again] of [["question", (w) => w.focus()], ["change", (w) => w.click(true)]]) {
+    const window = await inState(t, state);
+    await window.ms(1500);
+    await again(window);
+    await window.ms(500);
+    assert.equal(window.rule.required(), undefined, state);
+    t.mock.timers.reset();
+  }
+});
+
+test("while another change waits, one that fails says nothing about what holds", async (t) => {
+  const window = await inState(t, "change");
+  await window.click(true);
+  await window.open[0].refuse("E");
+  assert.deepEqual(window.now(), [false, "saving", "", "set true"]);
 });
