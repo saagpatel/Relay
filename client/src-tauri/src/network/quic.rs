@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 use crate::error::{AppError, AppResult};
-use crate::network::lock::{recording_provider, KeyLock, KxPolicy, KxRecorder};
+use crate::network::lock::{lease_provider, KeyLock, KxPolicy, KxRecorder};
 
 /// SHA-256 of a DER certificate: what peers exchange during key confirmation.
 pub fn fingerprint(cert: &CertificateDer<'_>) -> [u8; 32] {
@@ -38,9 +38,11 @@ pub struct QuicEndpoint {
     accepted_kx: KxRecorder,
     /// Key exchange of the last connection this endpoint made.
     connected_kx: KxRecorder,
-    /// Provider for connections this endpoint makes; built once so its
-    /// recording wrappers are not rebuilt per connection.
+    /// Provider for connections this endpoint makes.
     client_provider: Arc<rustls::crypto::CryptoProvider>,
+    /// The two provider loans (see `lease_provider`); returned when the
+    /// endpoint is dropped.
+    _leases: (Arc<()>, Arc<()>),
     /// One handshake at a time per direction: the recorded group belongs to
     /// the handshake in flight, so overlapping calls must not share the slot.
     accept_gate: tokio::sync::Mutex<()>,
@@ -71,19 +73,19 @@ impl QuicEndpoint {
         let cert_fingerprint = fingerprint(&cert_der);
 
         let expected_client = Arc::new(RwLock::new(None));
-        let accepted_kx = KxRecorder::new();
-        let connected_kx = KxRecorder::new();
-        let client_provider = recording_provider(&connected_kx, policy);
-        let server_crypto =
-            rustls::ServerConfig::builder_with_provider(recording_provider(&accepted_kx, policy))
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .map_err(|e| AppError::Crypto(format!("server TLS versions: {e}")))?
-                .with_client_cert_verifier(Arc::new(PinnedClientVerifier {
-                    expected: expected_client.clone(),
-                    algorithms: algorithms(),
-                }))
-                .with_single_cert(vec![cert_der.clone()], key_der.clone_key().into())
-                .map_err(|e| AppError::Crypto(format!("server TLS config: {e}")))?;
+        let accepted = lease_provider(policy);
+        let connected = lease_provider(policy);
+        let (accepted_kx, connected_kx) = (accepted.recorder.clone(), connected.recorder.clone());
+        let client_provider = connected.provider.clone();
+        let server_crypto = rustls::ServerConfig::builder_with_provider(accepted.provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| AppError::Crypto(format!("server TLS versions: {e}")))?
+            .with_client_cert_verifier(Arc::new(PinnedClientVerifier {
+                expected: expected_client.clone(),
+                algorithms: algorithms(),
+            }))
+            .with_single_cert(vec![cert_der.clone()], key_der.clone_key().into())
+            .map_err(|e| AppError::Crypto(format!("server TLS config: {e}")))?;
 
         let server_config = ServerConfig::with_crypto(Arc::new(
             quinn::crypto::rustls::QuicServerConfig::try_from(server_crypto)
@@ -112,6 +114,7 @@ impl QuicEndpoint {
             accepted_kx,
             connected_kx,
             client_provider,
+            _leases: (accepted.lease, connected.lease),
             accept_gate: tokio::sync::Mutex::new(()),
             connect_gate: tokio::sync::Mutex::new(()),
         })
@@ -219,6 +222,18 @@ impl QuicEndpoint {
             self.connected_kx.group()
         );
         Ok((conn, lock))
+    }
+
+    /// The key-exchange group of the last connection this endpoint made, if
+    /// one completed.
+    pub fn connected_group(&self) -> Option<rustls::NamedGroup> {
+        self.connected_kx.group()
+    }
+
+    /// The key-exchange group of the last handshake this endpoint accepted, if
+    /// one completed.
+    pub fn accepted_group(&self) -> Option<rustls::NamedGroup> {
+        self.accepted_kx.group()
     }
 
     /// Our certificate (public; its fingerprint is what peers pin).
