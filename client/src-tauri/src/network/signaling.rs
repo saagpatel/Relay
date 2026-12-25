@@ -370,6 +370,14 @@ impl SignalingClient {
     /// Request relay mode from the signaling server.
     /// Sends a relay_request, waits for relay_active confirmation.
     pub async fn request_relay(&mut self) -> AppResult<()> {
+        // The other peer must opt in too, so one deadline covers the whole
+        // exchange, writes included: a peer that never does cannot hold this open.
+        tokio::time::timeout(RELAY_SETUP_TIMEOUT, self.request_relay_exchange())
+            .await
+            .map_err(|_| AppError::ConnectionTimeout)?
+    }
+
+    async fn request_relay_exchange(&mut self) -> AppResult<()> {
         let msg = SignalMessage {
             msg_type: "relay_request".into(),
             role: None,
@@ -382,13 +390,9 @@ impl SignalingClient {
         self.send_json(&msg).await?;
         info!("signaling: sent relay_request");
 
-        // Wait for relay_active. The other peer must opt in too, so a peer that
-        // never does cannot hold this open forever.
-        let deadline = tokio::time::Instant::now() + RELAY_SETUP_TIMEOUT;
+        // Wait for relay_active.
         loop {
-            let msg = tokio::time::timeout_at(deadline, self.recv_json())
-                .await
-                .map_err(|_| AppError::ConnectionTimeout)??;
+            let msg = self.recv_json().await?;
             match msg.msg_type.as_str() {
                 "relay_active" => {
                     info!("signaling: relay mode activated");
