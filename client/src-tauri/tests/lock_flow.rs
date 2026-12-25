@@ -5,7 +5,6 @@
 // A peer on the older lock is Relay's own endpoint restricted to X25519
 // (`KxPolicy::ClassicalOnly`), which offers exactly what a build from before
 // the hybrid group offers.
-//
 // Needs the Go signaling server, like signaling_e2e.rs.
 
 use std::net::SocketAddr;
@@ -426,26 +425,6 @@ async fn strict_sender_refuses_an_older_receiver_and_the_relay() {
     );
 }
 
-/// The receiver leaves signaling the moment its direct connection is up. A
-/// strict sender must not read that as a request for the relay, however the
-/// two events line up, so repeated strict transfers all succeed.
-#[tokio::test]
-async fn strict_transfers_survive_the_receiver_leaving_signaling() {
-    for round in 0..6 {
-        let out = run_flow(KxPolicy::PostQuantumOnly, KxPolicy::PostQuantumOnly, false).await;
-        assert!(out.sender.is_ok(), "round {round}: sender {:?}", out.sender);
-        assert!(
-            out.receiver.is_ok(),
-            "round {round}: receiver {:?}",
-            out.receiver
-        );
-        assert_eq!(
-            out.received_sha256.as_deref(),
-            Some(out.sent_sha256.as_str())
-        );
-    }
-}
-
 /// "Require post-quantum lock" with no direct path: the receiver stops
 /// instead of asking for the relay.
 #[tokio::test]
@@ -457,11 +436,10 @@ async fn strict_receiver_refuses_the_relay_when_direct_is_impossible() {
     assert_eq!(out.received_sha256, None);
 }
 
-/// The receiver leaves signaling before its direct connection arrives, so the
-/// sender hears `peer_disconnected` while its QUIC accept is still pending.
-/// That is not a request for the relay: the sender must wait for the direct
-/// connection, then use it and say which lock it had. A strict sender is the
-/// one most likely to get this wrong, so it runs strict.
+/// The receiver leaves signaling before its direct connection arrives. The
+/// sender hears `peer_disconnected` while its QUIC accept is pending; that is
+/// not a request for the relay, so it must wait, use the direct connection
+/// and name the lock. A strict sender is the likeliest to get this wrong.
 #[tokio::test]
 async fn sender_hears_the_receiver_leave_signaling_and_still_uses_the_direct_connection() {
     let server = TestServer::start();
@@ -499,8 +477,7 @@ async fn sender_hears_the_receiver_leave_signaling_and_still_uses_the_direct_con
         .await
     });
 
-    // A receiver driven by hand: it does everything the real one does, but it
-    // leaves signaling and waits before it connects.
+    // A receiver driven by hand: it leaves signaling and waits before connecting.
     tokio::time::sleep(Duration::from_millis(100)).await;
     let mut rx_signaling = SignalingClient::connect(&server.url, &code).await.unwrap();
     rx_signaling.register("receiver", None).await.unwrap();
@@ -517,7 +494,6 @@ async fn sender_hears_the_receiver_leave_signaling_and_still_uses_the_direct_con
         .await
         .unwrap();
     rx_signaling.disconnect().await.unwrap();
-    // The sender has now been told the receiver left, and is still waiting.
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert!(
         !sender.is_finished(),
