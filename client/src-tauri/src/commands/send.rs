@@ -266,7 +266,7 @@ pub async fn run_send_with_signaling(
     // before anything is sent.
     if quic.requires_post_quantum() && matches!(race_outcome, RaceOutcome::FallbackToRelay) {
         warn!(
-            "send: post-quantum lock required; refusing the older lock and the relay (peer refused: {})",
+            "send: post-quantum lock required; refusing the older lock and the relay (someone without the new lock tried: {})",
             quic.refused_older_lock()
         );
         signaling.disconnect().await.ok();

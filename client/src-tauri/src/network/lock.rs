@@ -1,17 +1,32 @@
 //! Which key exchange secured a QUIC connection.
 //!
-//! quinn does not report the key-exchange group a handshake settled on, so
-//! Relay wraps every group in its rustls provider. The wrapper forwards each
-//! call to the real group and notes which group completed. A group completes
-//! on the connecting side through `ActiveKeyExchange::complete` (or
-//! `complete_hybrid_component` when the peer picks the classical half of a
-//! hybrid offer) and on the accepting side through `start_and_complete`, so
-//! the note names the group that produced the session secret, not a group
-//! that was merely offered.
+//! rustls knows the group a handshake settled on, but quinn keeps its rustls
+//! session private and does not report it. So Relay wraps both ends of quinn's
+//! crypto interface:
+//!
+//! - Every key-exchange group is wrapped once per process. The wrapper forwards
+//!   each call to the real group and, when an exchange completes, notes the
+//!   group in a thread-local. A group completes on the connecting side through
+//!   `ActiveKeyExchange::complete` (or `complete_hybrid_component` when the peer
+//!   picks the classical half of a hybrid offer) and on the accepting side
+//!   through `start_and_complete`, so the note names the group that produced the
+//!   session secret, not one that was merely offered.
+//! - Every connection's crypto session is wrapped. rustls completes a key
+//!   exchange only while it reads handshake bytes, on the calling thread. The
+//!   session clears the note just before that call and takes it right after, so
+//!   the group it keeps is its own and is dropped with the connection.
 
-use std::sync::{Arc, Mutex};
+use std::any::Any;
+use std::cell::Cell;
+use std::sync::{Arc, LazyLock};
 
-use rustls::crypto::aws_lc_rs::kx_group::{X25519, X25519MLKEM768};
+use quinn::crypto::rustls::{NoInitialCipherSuite, QuicClientConfig, QuicServerConfig};
+use quinn::crypto::{
+    self, ExportKeyingMaterialError, HeaderKey, KeyPair, Keys, PacketKey, Session,
+    UnsupportedVersion,
+};
+use quinn::{ConnectError, ConnectionId, Side};
+use quinn_proto::{transport_parameters::TransportParameters, TransportError};
 use rustls::crypto::{
     ActiveKeyExchange, CompletedKeyExchange, CryptoProvider, SharedSecret, SupportedKxGroup,
 };
@@ -54,7 +69,8 @@ pub enum KxPolicy {
     /// The hybrid post-quantum group first, X25519 as the fallback.
     #[default]
     Preferred,
-    /// The hybrid group only: "Require post-quantum lock".
+    /// The hybrid group only: "Require post-quantum lock". A peer without it
+    /// fails the handshake instead of falling back to X25519.
     PostQuantumOnly,
     /// X25519 only, like a build from before the hybrid group. For tests and
     /// for deliberately blocking the new lock.
@@ -75,115 +91,218 @@ impl KxPolicy {
     }
 }
 
-/// The key-exchange group one handshake completed with.
-///
-/// Each handshake has its own record (see `recording_provider`), so nothing
-/// another connection does can reach it. As a second guard a record only moves
-/// toward the older lock: once a group other than the hybrid one completed, a
-/// later hybrid completion does not replace it, and a record is never cleared.
-#[derive(Debug, Clone, Default)]
-pub struct KxRecorder(Arc<Mutex<Option<NamedGroup>>>);
+thread_local! {
+    /// The group that completed during the handshake call now running on this thread.
+    static COMPLETED: Cell<Option<NamedGroup>> = const { Cell::new(None) };
+}
 
-impl KxRecorder {
-    /// The group the handshake completed with, if one completed.
-    pub fn group(&self) -> Option<NamedGroup> {
-        self.0.lock().map(|g| *g).unwrap_or(None)
-    }
-
-    pub fn lock(&self) -> KeyLock {
-        KeyLock::from_group(self.group())
-    }
-
-    fn note(&self, group: NamedGroup) {
-        if let Ok(mut slot) = self.0.lock() {
-            if matches!(*slot, None | Some(NamedGroup::X25519MLKEM768)) {
-                *slot = Some(group);
-            }
-        }
+/// Two completions seen for one connection: the older lock wins. One handshake
+/// completes one exchange, so this is only a second guard.
+fn older_of(first: Option<NamedGroup>, next: Option<NamedGroup>) -> Option<NamedGroup> {
+    match (first, next) {
+        (None | Some(NamedGroup::X25519MLKEM768), Some(next)) => Some(next),
+        _ => first,
     }
 }
 
-/// aws-lc-rs with every key-exchange group wrapped to report to a new record.
-///
-/// Use the provider for one handshake only: the record is that handshake's.
-///
-/// With `KxPolicy::PostQuantumOnly` the provider offers and accepts the hybrid
-/// group only, so a peer without it fails the handshake instead of falling
-/// back to X25519.
-///
-/// rustls wants `&'static` groups, so the wrappers and the record are never
-/// freed. That costs at most about 200 bytes for each handshake (24 for each of
-/// the four groups, and the record). Sharing them between handshakes would save
-/// that, but a late handshake could then write into another one's record.
-pub(crate) fn recording_provider(policy: KxPolicy) -> (Arc<CryptoProvider>, KxRecorder) {
-    let recorder = KxRecorder::default();
+fn note(group: NamedGroup) {
+    COMPLETED.set(older_of(COMPLETED.get(), Some(group)));
+}
+
+/// The wrapped groups of aws-lc-rs, in its order of preference. Made once.
+static GROUPS: LazyLock<Vec<RecordingGroup>> = LazyLock::new(|| {
+    let groups = rustls::crypto::aws_lc_rs::default_provider().kx_groups;
+    groups.into_iter().map(RecordingGroup).collect()
+});
+
+/// aws-lc-rs with every key-exchange group wrapped to note its completion.
+/// Use it with `client_config` and `server_config`, which read the note.
+pub(crate) fn recording_provider(policy: KxPolicy) -> CryptoProvider {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-    match policy {
-        KxPolicy::Preferred => {}
-        KxPolicy::PostQuantumOnly => provider.kx_groups = vec![X25519MLKEM768],
-        KxPolicy::ClassicalOnly => provider.kx_groups = vec![X25519],
-    }
-    provider.kx_groups = provider
-        .kx_groups
+    provider.kx_groups = GROUPS
         .iter()
-        .map(|inner| {
-            let wrapped: &'static dyn SupportedKxGroup = Box::leak(Box::new(RecordingGroup {
-                inner: *inner,
-                recorder: recorder.clone(),
-            }));
-            wrapped
+        .filter(|group| match policy {
+            KxPolicy::Preferred => true,
+            KxPolicy::PostQuantumOnly => group.name() == NamedGroup::X25519MLKEM768,
+            KxPolicy::ClassicalOnly => group.name() == NamedGroup::X25519,
         })
+        .map(|group| group as &'static dyn SupportedKxGroup)
         .collect();
-    (Arc::new(provider), recorder)
+    provider
+}
+
+/// quinn's client crypto for `tls`, with sessions that keep their group.
+pub(crate) fn client_config(
+    tls: rustls::ClientConfig,
+) -> Result<Arc<dyn crypto::ClientConfig>, NoInitialCipherSuite> {
+    Ok(Arc::new(RecordingClient(Arc::new(tls.try_into()?))))
+}
+
+/// quinn's server crypto for `tls`, with sessions that keep their group.
+pub(crate) fn server_config(
+    tls: rustls::ServerConfig,
+) -> Result<Arc<dyn crypto::ServerConfig>, NoInitialCipherSuite> {
+    Ok(Arc::new(RecordingServer(Arc::new(tls.try_into()?))))
+}
+
+/// The group that secured `conn`, from the record in its own session. None if
+/// there is no record, which reads as the older lock.
+pub fn negotiated_group(conn: &quinn::Connection) -> Option<NamedGroup> {
+    completed_group(conn.handshake_data())
+}
+
+fn completed_group(data: Option<Box<dyn Any>>) -> Option<NamedGroup> {
+    data?.downcast::<CompletedGroup>().ok()?.0
+}
+
+/// What a `RecordingSession` hands out as quinn's handshake data.
+struct CompletedGroup(Option<NamedGroup>);
+
+struct RecordingClient(Arc<QuicClientConfig>);
+
+impl crypto::ClientConfig for RecordingClient {
+    fn start_session(
+        self: Arc<Self>,
+        version: u32,
+        server_name: &str,
+        params: &TransportParameters,
+    ) -> Result<Box<dyn Session>, ConnectError> {
+        let inner = self.0.clone().start_session(version, server_name, params)?;
+        Ok(Box::new(RecordingSession { inner, group: None }))
+    }
+}
+
+struct RecordingServer(Arc<QuicServerConfig>);
+
+impl crypto::ServerConfig for RecordingServer {
+    fn initial_keys(
+        &self,
+        version: u32,
+        dst_cid: &ConnectionId,
+    ) -> Result<Keys, UnsupportedVersion> {
+        self.0.initial_keys(version, dst_cid)
+    }
+
+    fn retry_tag(&self, version: u32, orig_dst_cid: &ConnectionId, packet: &[u8]) -> [u8; 16] {
+        self.0.retry_tag(version, orig_dst_cid, packet)
+    }
+
+    fn start_session(
+        self: Arc<Self>,
+        version: u32,
+        params: &TransportParameters,
+    ) -> Box<dyn Session> {
+        let inner = self.0.clone().start_session(version, params);
+        Box::new(RecordingSession { inner, group: None })
+    }
+}
+
+/// One connection's crypto session, and the group it completed with.
+struct RecordingSession {
+    inner: Box<dyn Session>,
+    group: Option<NamedGroup>,
+}
+
+impl Session for RecordingSession {
+    fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
+        COMPLETED.set(None);
+        let result = self.inner.read_handshake(buf);
+        self.group = older_of(self.group, COMPLETED.take());
+        result
+    }
+
+    /// Ready when quinn's own data is, but the group is named only once the
+    /// whole handshake is done.
+    fn handshake_data(&self) -> Option<Box<dyn Any>> {
+        self.inner.handshake_data()?;
+        let group = self.group.filter(|_| !self.inner.is_handshaking());
+        Some(Box::new(CompletedGroup(group)))
+    }
+
+    fn initial_keys(&self, dst_cid: &ConnectionId, side: Side) -> Keys {
+        self.inner.initial_keys(dst_cid, side)
+    }
+
+    fn peer_identity(&self) -> Option<Box<dyn Any>> {
+        self.inner.peer_identity()
+    }
+
+    fn early_crypto(&self) -> Option<(Box<dyn HeaderKey>, Box<dyn PacketKey>)> {
+        self.inner.early_crypto()
+    }
+
+    fn early_data_accepted(&self) -> Option<bool> {
+        self.inner.early_data_accepted()
+    }
+
+    fn is_handshaking(&self) -> bool {
+        self.inner.is_handshaking()
+    }
+
+    fn transport_parameters(&self) -> Result<Option<TransportParameters>, TransportError> {
+        self.inner.transport_parameters()
+    }
+
+    fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<Keys> {
+        self.inner.write_handshake(buf)
+    }
+
+    fn next_1rtt_keys(&mut self) -> Option<KeyPair<Box<dyn PacketKey>>> {
+        self.inner.next_1rtt_keys()
+    }
+
+    fn is_valid_retry(&self, orig_dst_cid: &ConnectionId, header: &[u8], payload: &[u8]) -> bool {
+        self.inner.is_valid_retry(orig_dst_cid, header, payload)
+    }
+
+    fn export_keying_material(
+        &self,
+        output: &mut [u8],
+        label: &[u8],
+        context: &[u8],
+    ) -> Result<(), ExportKeyingMaterialError> {
+        self.inner.export_keying_material(output, label, context)
+    }
 }
 
 #[derive(Debug)]
-struct RecordingGroup {
-    inner: &'static dyn SupportedKxGroup,
-    recorder: KxRecorder,
-}
+struct RecordingGroup(&'static dyn SupportedKxGroup);
 
 impl SupportedKxGroup for RecordingGroup {
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
-        Ok(Box::new(RecordingExchange {
-            inner: self.inner.start()?,
-            recorder: self.recorder.clone(),
-        }))
+        Ok(Box::new(RecordingExchange(self.0.start()?)))
     }
 
     fn start_and_complete(&self, peer_pub_key: &[u8]) -> Result<CompletedKeyExchange, Error> {
-        let done = self.inner.start_and_complete(peer_pub_key)?;
-        self.recorder.note(done.group);
+        let done = self.0.start_and_complete(peer_pub_key)?;
+        note(done.group);
         Ok(done)
     }
 
     fn ffdhe_group(&self) -> Option<FfdheGroup<'static>> {
-        self.inner.ffdhe_group()
+        self.0.ffdhe_group()
     }
 
     fn name(&self) -> NamedGroup {
-        self.inner.name()
+        self.0.name()
     }
 
     fn fips(&self) -> bool {
-        self.inner.fips()
+        self.0.fips()
     }
 
     fn usable_for_version(&self, version: ProtocolVersion) -> bool {
-        self.inner.usable_for_version(version)
+        self.0.usable_for_version(version)
     }
 }
 
-struct RecordingExchange {
-    inner: Box<dyn ActiveKeyExchange>,
-    recorder: KxRecorder,
-}
+struct RecordingExchange(Box<dyn ActiveKeyExchange>);
 
 impl ActiveKeyExchange for RecordingExchange {
     fn complete(self: Box<Self>, peer_pub_key: &[u8]) -> Result<SharedSecret, Error> {
-        let group = self.inner.group();
-        let secret = self.inner.complete(peer_pub_key)?;
-        self.recorder.note(group);
+        let group = self.0.group();
+        let secret = self.0.complete(peer_pub_key)?;
+        note(group);
         Ok(secret)
     }
 
@@ -192,16 +311,14 @@ impl ActiveKeyExchange for RecordingExchange {
         peer_pub_key: &[u8],
         tls_version: &SupportedProtocolVersion,
     ) -> Result<SharedSecret, Error> {
-        let group = self.inner.group();
-        let secret = self
-            .inner
-            .complete_for_tls_version(peer_pub_key, tls_version)?;
-        self.recorder.note(group);
+        let group = self.0.group();
+        let secret = self.0.complete_for_tls_version(peer_pub_key, tls_version)?;
+        note(group);
         Ok(secret)
     }
 
     fn hybrid_component(&self) -> Option<(NamedGroup, &[u8])> {
-        self.inner.hybrid_component()
+        self.0.hybrid_component()
     }
 
     fn complete_hybrid_component(
@@ -209,24 +326,24 @@ impl ActiveKeyExchange for RecordingExchange {
         peer_pub_key: &[u8],
     ) -> Result<SharedSecret, Error> {
         // The peer chose the classical half of our hybrid offer.
-        let group = self.inner.hybrid_component().map(|(group, _)| group);
-        let secret = self.inner.complete_hybrid_component(peer_pub_key)?;
+        let group = self.0.hybrid_component().map(|(group, _)| group);
+        let secret = self.0.complete_hybrid_component(peer_pub_key)?;
         if let Some(group) = group {
-            self.recorder.note(group);
+            note(group);
         }
         Ok(secret)
     }
 
     fn pub_key(&self) -> &[u8] {
-        self.inner.pub_key()
+        self.0.pub_key()
     }
 
     fn ffdhe_group(&self) -> Option<FfdheGroup<'static>> {
-        self.inner.ffdhe_group()
+        self.0.ffdhe_group()
     }
 
     fn group(&self) -> NamedGroup {
-        self.inner.group()
+        self.0.group()
     }
 }
 
@@ -234,42 +351,169 @@ impl ActiveKeyExchange for RecordingExchange {
 mod tests {
     use super::*;
 
-    /// Finish `exchange` against a peer that uses `group`.
-    fn finish(exchange: Box<dyn ActiveKeyExchange>, group: &dyn SupportedKxGroup) {
-        let peer = group.start_and_complete(exchange.pub_key()).unwrap();
-        exchange.complete(&peer.pub_key).unwrap();
+    const V1: u32 = 1;
+
+    /// Both ends of one handshake, without a network, so that a test decides
+    /// when each of its messages is read. All of it runs on the test's thread.
+    struct Handshake {
+        server_config: Arc<dyn crypto::ServerConfig>,
+        ends: [Box<dyn Session>; 2],
+        turn: usize,
     }
 
-    /// An old handshake that outlives its endpoint finishes its hybrid exchange
-    /// after a new handshake finished a classical one.
-    #[test]
-    fn a_late_exchange_cannot_change_another_handshakes_record() {
-        let (old_provider, old_record) = recording_provider(KxPolicy::Preferred);
-        let old_exchange = old_provider.kx_groups[0].start().unwrap();
-        drop(old_provider);
+    impl Handshake {
+        fn new(client: CryptoProvider, server: CryptoProvider) -> Self {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let cert = rcgen::CertificateParams::new(vec!["relay.local".to_string()])
+                .unwrap()
+                .self_signed(&key)
+                .unwrap();
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(cert.der().clone()).unwrap();
+            let client = rustls::ClientConfig::builder_with_provider(Arc::new(client))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der());
+            let server = rustls::ServerConfig::builder_with_provider(Arc::new(server))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.der().clone()], key.into())
+                .unwrap();
+            let params = TransportParameters::read(Side::Client, &mut &[][..]).unwrap();
+            let server_config = server_config(server).unwrap();
+            let client = client_config(client)
+                .unwrap()
+                .start_session(V1, "relay.local", &params);
+            let server = server_config.clone().start_session(V1, &params);
+            Self {
+                server_config,
+                ends: [client.unwrap(), server],
+                turn: 0,
+            }
+        }
 
-        let (new_provider, new_record) = recording_provider(KxPolicy::ClassicalOnly);
-        finish(new_provider.kx_groups[0].start().unwrap(), X25519);
-        assert_eq!(new_record.group(), Some(NamedGroup::X25519));
+        /// One end writes what it has for one encryption level, the other reads it.
+        fn step(&mut self) {
+            let mut bytes = Vec::new();
+            self.ends[self.turn].write_handshake(&mut bytes);
+            self.turn = 1 - self.turn;
+            if !bytes.is_empty() {
+                self.ends[self.turn].read_handshake(&bytes).unwrap();
+            }
+        }
 
-        finish(old_exchange, X25519MLKEM768);
-        assert_eq!(old_record.lock(), KeyLock::PostQuantum);
-        assert_eq!(new_record.group(), Some(NamedGroup::X25519));
-        assert_eq!(new_record.lock(), KeyLock::Classical);
+        fn done(&self) -> bool {
+            self.ends.iter().all(|end| !end.is_handshaking())
+        }
+
+        /// The group each end names: the client's, then the server's.
+        fn groups(&self) -> [Option<NamedGroup>; 2] {
+            [0, 1].map(|end| completed_group(self.ends[end].handshake_data()))
+        }
+
+        fn finish(mut self) -> Self {
+            for _ in 0..20 {
+                self.step();
+            }
+            assert!(self.done());
+            self
+        }
     }
 
-    /// Even two exchanges on one record cannot turn the older lock into the new one.
+    /// Complete an exchange on this thread that belongs to no session.
+    fn stray_exchange(group: NamedGroup) {
+        let group = GROUPS.iter().find(|g| g.name() == group).unwrap();
+        let peer = group.0.start().unwrap();
+        group.start_and_complete(peer.pub_key()).unwrap();
+    }
+
+    /// Two handshakes take turns on one thread, one hybrid and one classical,
+    /// and before every message the other group completes somewhere else.
     #[test]
-    fn a_record_never_goes_back_to_post_quantum() {
-        let (provider, record) = recording_provider(KxPolicy::Preferred);
-        let hybrid = provider.kx_groups[0].start().unwrap();
-        let classical = provider
-            .kx_groups
-            .iter()
-            .find(|g| g.name() == NamedGroup::X25519)
-            .unwrap();
-        finish(classical.start().unwrap(), X25519);
-        finish(hybrid, X25519MLKEM768);
-        assert_eq!(record.lock(), KeyLock::Classical);
+    fn interleaved_handshakes_each_keep_their_own_group() {
+        let preferred = || recording_provider(KxPolicy::Preferred);
+        let mut hybrid = Handshake::new(preferred(), preferred());
+        let mut classical =
+            Handshake::new(recording_provider(KxPolicy::ClassicalOnly), preferred());
+        for _ in 0..20 {
+            stray_exchange(NamedGroup::X25519);
+            hybrid.step();
+            stray_exchange(NamedGroup::X25519MLKEM768);
+            classical.step();
+        }
+        assert!(hybrid.done() && classical.done());
+        assert_eq!(hybrid.groups(), [Some(NamedGroup::X25519MLKEM768); 2]);
+        assert_eq!(classical.groups(), [Some(NamedGroup::X25519); 2]);
+    }
+
+    /// The client's first hello has a share for P-384 only. The server takes
+    /// nothing but the hybrid group, so it asks again (HelloRetryRequest).
+    #[test]
+    fn a_hello_retry_names_the_group_of_the_second_hello() {
+        let mut client = recording_provider(KxPolicy::Preferred);
+        client.kx_groups.reverse();
+        assert_eq!(client.kx_groups[0].name(), NamedGroup::secp384r1);
+        let mut server = recording_provider(KxPolicy::Preferred);
+        server.kx_groups.truncate(1);
+        let handshake = Handshake::new(client, server).finish();
+        assert_eq!(handshake.groups(), [Some(NamedGroup::X25519MLKEM768); 2]);
+    }
+
+    /// Groups that are not wrapped leave no note, even for a hybrid exchange,
+    /// and no group is named before the handshake is done.
+    #[test]
+    fn no_note_and_no_finished_handshake_name_no_group() {
+        let plain = rustls::crypto::aws_lc_rs::default_provider;
+        assert_eq!(
+            Handshake::new(plain(), plain()).finish().groups(),
+            [None; 2]
+        );
+
+        let preferred = || recording_provider(KxPolicy::Preferred);
+        let mut handshake = Handshake::new(preferred(), preferred());
+        while !handshake.done() {
+            for (end, group) in handshake.ends.iter().zip(handshake.groups()) {
+                assert!(group.is_none() || !end.is_handshaking());
+            }
+            handshake.step();
+        }
+    }
+
+    #[test]
+    fn the_older_lock_wins_over_a_second_completion() {
+        let (new, old) = (NamedGroup::X25519MLKEM768, NamedGroup::X25519);
+        assert_eq!(older_of(Some(old), Some(new)), Some(old));
+        assert_eq!(older_of(Some(new), Some(old)), Some(old));
+        assert_eq!(older_of(Some(new), None), Some(new));
+        assert_eq!(older_of(None, None), None);
+    }
+
+    /// The calls that a plain transfer does not make reach the real session too.
+    #[test]
+    fn the_wrapped_session_answers_like_the_real_one() {
+        let preferred = || recording_provider(KxPolicy::Preferred);
+        let handshake = Handshake::new(preferred(), preferred()).finish();
+        let [client, server] = &handshake.ends;
+
+        let mut secrets = [[0; 32]; 2];
+        for (end, secret) in handshake.ends.iter().zip(&mut secrets) {
+            assert!(end.export_keying_material(secret, b"label", b"").is_ok());
+        }
+        assert_eq!(secrets[0], secrets[1]);
+        assert_ne!(secrets[0], [0; 32]);
+
+        let cid = ConnectionId::new(&[7; 8]);
+        let tag = handshake.server_config.retry_tag(V1, &cid, b"headertoken");
+        let payload = [&b"token"[..], &tag].concat();
+        assert!(client.is_valid_retry(&cid, b"header", &payload));
+        assert!(!client.is_valid_retry(&cid, b"Header", &payload));
+
+        assert!(client.peer_identity().is_some() && server.peer_identity().is_none());
+        assert_eq!(client.early_data_accepted(), Some(false));
+        assert_eq!(server.early_data_accepted(), None);
+        assert!(client.early_crypto().is_none());
     }
 }

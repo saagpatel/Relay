@@ -264,6 +264,48 @@ func TestRelayRequestWithNobodyThereIsAnError(t *testing.T) {
 	}
 }
 
+// A refused relay request is over. If the peer that made it stays connected and
+// the other side joins later, the newcomer's request alone starts nothing: the
+// relay needs a fresh request from both.
+func TestARefusedRelayRequestDoesNotCountLater(t *testing.T) {
+	for _, r := range [][2]string{{"sender", "receiver"}, {"receiver", "sender"}} {
+		firstRole, secondRole := r[0], r[1]
+		t.Run(firstRole+" asks alone", func(t *testing.T) {
+			_, ts := newTestServer(t, 100, 10*time.Minute)
+			defer ts.Close()
+
+			first := dialWS(t, ts, "refused-then-joined")
+			defer first.Close()
+			register(first, firstRole)
+			if got := releasedCopyWaitsForRelay(t, first, 3*time.Second); got != "error" {
+				t.Fatalf("a relay request with no peer ended with %q, want \"error\"", got)
+			}
+
+			second := dialWS(t, ts, "refused-then-joined")
+			defer second.Close()
+			register(second, secondRole)
+			for _, conn := range []*websocket.Conn{first, second} {
+				_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+				readMsg(t, conn)
+			}
+
+			// Forwarded as a request, not answered with a running relay.
+			_ = second.WriteJSON(SignalMessage{Type: "relay_request"})
+			if msg := readMsg(t, first); msg.Type != "relay_request" {
+				t.Fatalf("after a refused request the newcomer's request gave %q, want \"relay_request\"", msg.Type)
+			}
+
+			// The fresh request from the first peer is what starts it.
+			_ = first.WriteJSON(SignalMessage{Type: "relay_request"})
+			for _, conn := range []*websocket.Conn{first, second} {
+				if msg := readMsg(t, conn); msg.Type != "relay_active" {
+					t.Fatalf("after a request from both got %q, want \"relay_active\"", msg.Type)
+				}
+			}
+		})
+	}
+}
+
 // A peer that leaves someone who never asked for the relay still gets only the
 // plain notice; the error is for those who are waiting on the relay.
 func TestLeavingWithoutARelayRequestSendsNoError(t *testing.T) {

@@ -1,28 +1,31 @@
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
-use quinn::{Connection, Endpoint, ServerConfig};
+use quinn::{Connection, Endpoint, Incoming, ServerConfig};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, NamedGroup, SignatureScheme};
 use sha2::{Digest, Sha256};
+use tokio::sync::{mpsc, Mutex, OwnedSemaphorePermit, Semaphore};
 use tracing::{info, warn};
 
 use crate::error::{AppError, AppResult};
-use crate::network::lock::{recording_provider, KeyLock, KxPolicy, KxRecorder};
+use crate::network::lock::{self, negotiated_group, recording_provider, KeyLock, KxPolicy};
 
-/// How many incoming handshakes one endpoint takes in its lifetime. The real
-/// peer needs one. A stranger who reaches the port can start handshakes that
-/// fail the pin, and each leaves a little memory behind (see
-/// `recording_provider`), so past this many the endpoint refuses them all. The
-/// right peer is then refused too and goes to the relay, with the older lock.
-/// Only addresses that answered a retry count, so forged ones cannot do this
-/// unless the sender can read the replies: someone on the network path can take
-/// the token from a retry.
-pub const MAX_INCOMING_HANDSHAKES: u64 = 32;
+/// How many incoming handshakes one endpoint runs at once. Each gives its place
+/// back when it ends, however it ends.
+pub const MAX_HANDSHAKES: usize = 32;
+
+/// How long one incoming handshake may take. A peer that starts one and falls
+/// silent would otherwise keep its place for quinn's idle limit, 30 seconds.
+/// From here on a handshake needs one round trip (two after a hello retry) and
+/// about 8 KB, post-quantum keys and padding included. QUIC repeats a lost
+/// flight after one second, so a slow line that also loses one still fits.
+pub const HANDSHAKE_LIMIT: Duration = Duration::from_secs(3);
 
 /// SHA-256 of a DER certificate: what peers exchange during key confirmation.
 pub fn fingerprint(cert: &CertificateDer<'_>) -> [u8; 32] {
@@ -47,10 +50,79 @@ pub struct QuicEndpoint {
     expected_client: Arc<RwLock<Option<[u8; 32]>>>,
     /// Which key-exchange groups this endpoint offers and accepts.
     policy: KxPolicy,
-    /// Set when a peer was turned away for lacking the post-quantum lock.
-    refused_older_lock: Arc<AtomicBool>,
-    /// Incoming connections seen so far (see `MAX_INCOMING_HANDSHAKES`).
-    incoming_seen: AtomicU64,
+    incoming: IncomingHandshakes,
+}
+
+/// The incoming handshakes of one endpoint, shared by all callers that wait in
+/// `accept_peer`, so that none of them drops a connection meant for another.
+struct IncomingHandshakes {
+    places: Arc<Semaphore>,
+    callers: Arc<AtomicUsize>,
+    done: mpsc::UnboundedSender<Connection>,
+    /// Connections whose handshake and pin check succeeded.
+    accepted: Mutex<mpsc::UnboundedReceiver<Connection>>,
+    /// Set when a handshake failed because no key-exchange group was shared.
+    /// That comes before the pin check, so it may have been anybody.
+    no_shared_group: Arc<AtomicBool>,
+}
+
+impl IncomingHandshakes {
+    fn new() -> Self {
+        let (done, accepted) = mpsc::unbounded_channel();
+        Self {
+            places: Arc::new(Semaphore::new(MAX_HANDSHAKES)),
+            callers: Arc::default(),
+            done,
+            accepted: Mutex::new(accepted),
+            no_shared_group: Arc::default(),
+        }
+    }
+
+    /// Finish this handshake beside the others, in the place it was given.
+    fn run(&self, incoming: Incoming, place: OwnedSemaphorePermit) {
+        let (callers, done) = (self.callers.clone(), self.done.clone());
+        let no_shared_group = self.no_shared_group.clone();
+        tokio::spawn(async move {
+            let _place = place;
+            let remote = incoming.remote_address();
+            match tokio::time::timeout(HANDSHAKE_LIMIT, incoming).await {
+                // Dropping a connection nobody waits for closes it.
+                Ok(Ok(conn)) if callers.load(Ordering::SeqCst) > 0 => drop(done.send(conn)),
+                Ok(Ok(_)) => info!("closed QUIC connection from {remote}: nobody waits for it"),
+                Ok(Err(e)) => {
+                    // A network interruption says nothing about what the
+                    // other side supports; only this error does.
+                    if e.to_string().contains("NoKxGroupsInCommon") {
+                        no_shared_group.store(true, Ordering::SeqCst);
+                    }
+                    warn!("rejected QUIC connection from {remote}: {e}");
+                }
+                Err(_) => warn!("gave up on a QUIC handshake from {remote}: too slow"),
+            }
+        });
+    }
+}
+
+/// Counts one caller for as long as it waits.
+struct Caller<'a>(&'a IncomingHandshakes);
+
+impl<'a> Caller<'a> {
+    fn new(handshakes: &'a IncomingHandshakes) -> Self {
+        handshakes.callers.fetch_add(1, Ordering::SeqCst);
+        Self(handshakes)
+    }
+}
+
+impl Drop for Caller<'_> {
+    /// The last one to leave closes what is left, so that no peer holds a
+    /// connection that nobody here will use.
+    fn drop(&mut self) {
+        if self.0.callers.fetch_sub(1, Ordering::SeqCst) == 1 {
+            if let Ok(mut accepted) = self.0.accepted.try_lock() {
+                while accepted.try_recv().is_ok() {}
+            }
+        }
+    }
 }
 
 impl QuicEndpoint {
@@ -84,14 +156,26 @@ impl QuicEndpoint {
         let cert_fingerprint = fingerprint(&cert_der);
 
         let expected_client = Arc::new(RwLock::new(None));
-        // quinn needs a config to listen with. Every handshake gets its own in
-        // `accept_peer_with_group`, so this one's record is never read.
-        let (listen_config, _) = server_config(&cert_der, &key_der, &expected_client, policy)?;
+        let provider = Arc::new(recording_provider(policy));
+        let server_crypto = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| AppError::Crypto(format!("server TLS versions: {e}")))?
+            .with_client_cert_verifier(Arc::new(PinnedClientVerifier {
+                expected: expected_client.clone(),
+                algorithms: algorithms(),
+            }))
+            .with_single_cert(vec![cert_der.clone()], key_der.clone_key().into())
+            .map_err(|e| AppError::Crypto(format!("server TLS config: {e}")))?;
+
+        let server_config = ServerConfig::with_crypto(
+            lock::server_config(server_crypto)
+                .map_err(|e| AppError::Crypto(format!("QUIC server config: {e}")))?,
+        );
 
         let addr: SocketAddr = format!("0.0.0.0:{port}")
             .parse()
             .map_err(|e| AppError::Network(format!("bad bind address: {e}")))?;
-        let endpoint = Endpoint::server(listen_config, addr)
+        let endpoint = Endpoint::server(server_config, addr)
             .map_err(|e| AppError::Network(format!("failed to bind QUIC endpoint: {e}")))?;
 
         info!(
@@ -108,8 +192,7 @@ impl QuicEndpoint {
             cert_fingerprint,
             expected_client,
             policy,
-            refused_older_lock: Arc::new(AtomicBool::new(false)),
-            incoming_seen: AtomicU64::new(0),
+            incoming: IncomingHandshakes::new(),
         })
     }
 
@@ -125,8 +208,9 @@ impl QuicEndpoint {
     }
 
     /// Accept the next connection from the pinned peer. Handshakes that fail
-    /// pinning (an impostor or a stray client) are logged and skipped; callers
-    /// bound the wait with a timeout.
+    /// pinning (an impostor or a stray client) or take too long are logged and
+    /// skipped, and do not hold up the others; callers bound the wait with a
+    /// timeout. Several callers may wait at once: each gets its own connection.
     pub async fn accept_peer(&self) -> AppResult<Connection> {
         self.accept_peer_with_lock().await.map(|(conn, _)| conn)
     }
@@ -138,48 +222,28 @@ impl QuicEndpoint {
     }
 
     /// Like `accept_peer`, and names the key-exchange group that secured the
-    /// connection. Each handshake has its own record, so a rejected or
-    /// overlapping one cannot be mistaken for this one.
+    /// connection. The record is part of the connection, so a rejected or
+    /// overlapping handshake cannot be mistaken for this one.
     pub async fn accept_peer_with_group(&self) -> AppResult<(Connection, Option<NamedGroup>)> {
+        let _caller = Caller::new(&self.incoming);
+        let next = || async {
+            let place = self.incoming.places.clone().acquire_owned().await;
+            (place, self.endpoint.accept().await)
+        };
+        let accepted = || async { self.incoming.accepted.lock().await.recv().await };
         loop {
-            let incoming = self
-                .endpoint
-                .accept()
-                .await
-                .ok_or_else(|| AppError::Network("endpoint closed".into()))?;
-            let remote = incoming.remote_address();
-            // A forged address never answers this, so it costs nothing here.
-            if !incoming.remote_address_validated() {
-                incoming.retry().ok();
-                continue;
-            }
-            // Counted before anything is made for this handshake.
-            let seen = self.incoming_seen.fetch_add(1, Ordering::SeqCst);
-            if seen >= MAX_INCOMING_HANDSHAKES {
-                if seen == MAX_INCOMING_HANDSHAKES {
-                    warn!("too many incoming QUIC handshakes; refusing any more");
-                }
-                incoming.refuse();
-                continue;
-            }
-            let (config, record) = server_config(
-                &self.cert_der,
-                &self.key_der,
-                &self.expected_client,
-                self.policy,
-            )?;
-            let accepted = match incoming.accept_with(Arc::new(config)) {
-                Ok(connecting) => connecting.await,
-                Err(e) => Err(e),
-            };
-            match accepted {
-                Ok(conn) => {
-                    let group = record.group();
-                    if self.policy.requires_post_quantum()
-                        && KeyLock::from_group(group) != KeyLock::PostQuantum
-                    {
-                        warn!("refused QUIC connection from {remote}: not a post-quantum lock");
-                        self.refused_older_lock.store(true, Ordering::SeqCst);
+            tokio::select! {
+                (place, incoming) = next() => match (place, incoming) {
+                    (Ok(place), Some(incoming)) => self.incoming.run(incoming, place),
+                    _ => return Err(AppError::Network("endpoint closed".into())),
+                },
+                Some(conn) = accepted() => {
+                    let group = negotiated_group(&conn);
+                    if self.lacks_required_lock(group) {
+                        warn!(
+                            "refused QUIC connection from {}: not a post-quantum lock",
+                            conn.remote_address()
+                        );
                         conn.close(1u32.into(), b"post-quantum lock required");
                         continue;
                     }
@@ -189,31 +253,24 @@ impl QuicEndpoint {
                     );
                     return Ok((conn, group));
                 }
-                Err(e) => {
-                    // Only a handshake that failed because no key-exchange group
-                    // was shared counts as turning away an older peer; a network
-                    // interruption says nothing about what the peer supports.
-                    if self.policy.requires_post_quantum()
-                        && record.group().is_none()
-                        && e.to_string().contains("NoKxGroupsInCommon")
-                    {
-                        self.refused_older_lock.store(true, Ordering::SeqCst);
-                    }
-                    warn!("rejected QUIC connection from {remote}: {e}");
-                }
             }
         }
     }
 
-    /// True once a peer has been turned away for lacking the post-quantum
-    /// lock (only meaningful when the endpoint requires it).
+    /// True once someone without the post-quantum lock was turned away because
+    /// this endpoint requires it. It may have been a stranger: for the log only.
     pub fn refused_older_lock(&self) -> bool {
-        self.refused_older_lock.load(Ordering::SeqCst)
+        self.requires_post_quantum() && self.incoming.no_shared_group.load(Ordering::SeqCst)
     }
 
     /// Whether this endpoint refuses anything but the post-quantum lock.
     pub fn requires_post_quantum(&self) -> bool {
         self.policy.requires_post_quantum()
+    }
+
+    /// The group list already rules this out; the record is checked all the same.
+    fn lacks_required_lock(&self, group: Option<NamedGroup>) -> bool {
+        self.requires_post_quantum() && KeyLock::from_group(group) != KeyLock::PostQuantum
     }
 
     /// Connect to the peer at `addr`, accepting only a server certificate with
@@ -239,13 +296,13 @@ impl QuicEndpoint {
     }
 
     /// Like `connect`, and names the key-exchange group that secured the
-    /// connection, from a record that belongs to this handshake alone.
+    /// connection, from the record in that connection alone.
     pub async fn connect_with_group(
         &self,
         addr: SocketAddr,
         peer_fingerprint: [u8; 32],
     ) -> AppResult<(Connection, Option<NamedGroup>)> {
-        let (provider, record) = recording_provider(self.policy);
+        let provider = Arc::new(recording_provider(self.policy));
         let client_crypto = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|e| AppError::Crypto(format!("client TLS versions: {e}")))?
@@ -260,10 +317,10 @@ impl QuicEndpoint {
             )
             .map_err(|e| AppError::Crypto(format!("client TLS config: {e}")))?;
 
-        let client_config = quinn::ClientConfig::new(Arc::new(
-            quinn::crypto::rustls::QuicClientConfig::try_from(client_crypto)
+        let client_config = quinn::ClientConfig::new(
+            lock::client_config(client_crypto)
                 .map_err(|e| AppError::Crypto(format!("QUIC client config: {e}")))?,
-        ));
+        );
 
         let conn = self
             .endpoint
@@ -272,9 +329,8 @@ impl QuicEndpoint {
             .await
             .map_err(|e| AppError::Network(format!("connection failed: {e}")))?;
 
-        let group = record.group();
-        if self.policy.requires_post_quantum() && KeyLock::from_group(group) != KeyLock::PostQuantum
-        {
+        let group = negotiated_group(&conn);
+        if self.lacks_required_lock(group) {
             conn.close(1u32.into(), b"post-quantum lock required");
             return Err(AppError::PostQuantumRequired);
         }
@@ -306,30 +362,6 @@ impl Drop for QuicEndpoint {
         // The connection should drain naturally via QUIC's protocol.
         self.endpoint.close(0u32.into(), b"done");
     }
-}
-
-/// A server config for one handshake, and the record of its key exchange.
-fn server_config(
-    cert: &CertificateDer<'static>,
-    key: &PrivatePkcs8KeyDer<'static>,
-    expected_client: &Arc<RwLock<Option<[u8; 32]>>>,
-    policy: KxPolicy,
-) -> AppResult<(ServerConfig, KxRecorder)> {
-    let (provider, record) = recording_provider(policy);
-    let crypto = rustls::ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|e| AppError::Crypto(format!("server TLS versions: {e}")))?
-        .with_client_cert_verifier(Arc::new(PinnedClientVerifier {
-            expected: expected_client.clone(),
-            algorithms: algorithms(),
-        }))
-        .with_single_cert(vec![cert.clone()], key.clone_key().into())
-        .map_err(|e| AppError::Crypto(format!("server TLS config: {e}")))?;
-    let config = ServerConfig::with_crypto(Arc::new(
-        quinn::crypto::rustls::QuicServerConfig::try_from(crypto)
-            .map_err(|e| AppError::Crypto(format!("QUIC server config: {e}")))?,
-    ));
-    Ok((config, record))
 }
 
 /// The rustls provider behind every QUIC handshake, on both sides.
@@ -457,5 +489,46 @@ impl ServerCertVerifier for PinnedServerVerifier {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.algorithms.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A handshake that ends when its caller has gone, and one that ended but
+    /// was not taken before the caller left: both connections are closed, so
+    /// the peer does not go on believing in one that nobody here uses.
+    #[tokio::test]
+    async fn a_connection_nobody_waits_for_is_closed() {
+        for leaves_first in [true, false] {
+            let sender = QuicEndpoint::new(0).await.unwrap();
+            let receiver = QuicEndpoint::new(0).await.unwrap();
+            sender.pin_peer(receiver.cert_fingerprint()).unwrap();
+            let port = sender.local_addr().unwrap().port();
+            let addr = format!("127.0.0.1:{port}").parse().unwrap();
+
+            let caller = (!leaves_first).then(|| Caller::new(&sender.incoming));
+            let accepting = async {
+                let place = sender.incoming.places.clone().acquire_owned().await;
+                let incoming = sender.endpoint.accept().await.unwrap();
+                sender.incoming.run(incoming, place.unwrap());
+                while caller.is_some() && sender.incoming.accepted.lock().await.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                drop(caller);
+            };
+            let connecting = async {
+                if let Ok(conn) = receiver.connect(addr, sender.cert_fingerprint()).await {
+                    conn.closed().await;
+                }
+            };
+            let both = async { tokio::join!(accepting, connecting) };
+            let ended = tokio::time::timeout(Duration::from_secs(5), both).await;
+            assert!(
+                ended.is_ok(),
+                "left open (caller left first: {leaves_first})"
+            );
+        }
     }
 }
