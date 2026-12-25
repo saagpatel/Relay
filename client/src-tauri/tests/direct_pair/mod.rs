@@ -11,6 +11,7 @@ use relay_lib::crypto::aes_gcm::ChunkEncryptor;
 use relay_lib::crypto::session_keys::{Role, SessionKeys};
 use relay_lib::error::AppResult;
 use relay_lib::network::quic::QuicEndpoint;
+use relay_lib::network::relay::RelayStream;
 use relay_lib::network::secure::SecureChannel;
 use relay_lib::network::transport::Transport;
 use relay_lib::protocol::messages::{FileInfo, PeerMessage};
@@ -19,6 +20,7 @@ use relay_lib::transfer::progress::ProgressEvent;
 use relay_lib::transfer::{receiver, sender};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
+use tokio_tungstenite::MaybeTlsStream;
 use tokio_util::sync::CancellationToken;
 
 pub const KEY: [u8; 32] = [42; 32];
@@ -69,26 +71,53 @@ impl Pair {
 
     /// The app's own sender.
     pub async fn send(&self, files: &[(PathBuf, FileInfo)]) -> AppResult<()> {
-        let mut transport = self.sender_transport().await;
-        let (paths, infos) = files.iter().cloned().unzip();
-        let (tx, _rx) = mpsc::unbounded_channel::<ProgressEvent>();
-        let cancel = CancellationToken::new();
-        sender::run_send("s".into(), paths, infos, &mut transport, KEY, tx, cancel).await
+        send_over(self.sender_transport().await, files).await
     }
 
     /// The app's own receiver; the person accepts after `accept_after`.
     pub async fn receive(&self, into: &Path, accept_after: Duration) -> AppResult<()> {
-        let mut transport = self.receiver_transport().await;
-        let (tx, _rx) = mpsc::unbounded_channel::<ProgressEvent>();
-        let (accept, accepted) = oneshot::channel();
-        tokio::spawn(async move {
-            tokio::time::sleep(accept_after).await;
-            let _ = accept.send(true);
-        });
-        let cancel = CancellationToken::new();
-        let into = into.to_path_buf();
-        receiver::run_receive("r".into(), into, &mut transport, KEY, tx, accepted, cancel).await
+        receive_over(self.receiver_transport().await, into, accept_after).await
     }
+}
+
+pub async fn send_over(mut transport: Transport, files: &[(PathBuf, FileInfo)]) -> AppResult<()> {
+    let (paths, infos) = files.iter().cloned().unzip();
+    let (tx, _rx) = mpsc::unbounded_channel::<ProgressEvent>();
+    let cancel = CancellationToken::new();
+    sender::run_send("s".into(), paths, infos, &mut transport, KEY, tx, cancel).await
+}
+
+pub async fn receive_over(
+    mut transport: Transport,
+    into: &Path,
+    accept_after: Duration,
+) -> AppResult<()> {
+    let (tx, _rx) = mpsc::unbounded_channel::<ProgressEvent>();
+    let (accept, accepted) = oneshot::channel();
+    tokio::spawn(async move {
+        tokio::time::sleep(accept_after).await;
+        let _ = accept.send(true);
+    });
+    let cancel = CancellationToken::new();
+    let into = into.to_path_buf();
+    receiver::run_receive("r".into(), into, &mut transport, KEY, tx, accepted, cancel).await
+}
+
+/// The two ends of a relayed connection, joined without a server.
+pub async fn relay_pair() -> (Transport, Transport) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let accept = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        tokio_tungstenite::accept_async(MaybeTlsStream::Plain(stream))
+            .await
+            .unwrap()
+    };
+    let (sender, receiver) = tokio::join!(tokio_tungstenite::connect_async(url), accept);
+    let end = |ws| Transport::Relayed {
+        ws: Box::new(RelayStream::new(ws)),
+    };
+    (end(sender.unwrap().0), end(receiver))
 }
 
 /// `count` files of `size` bytes in `dir`, each different.

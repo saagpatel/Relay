@@ -49,7 +49,10 @@ pub async fn run_receive(
             let told = channel.send(&note);
             tokio::time::timeout(PARTING_WAIT, told).await.ok();
         }
-        channel.linger(PARTING_WAIT).await;
+        // A sender that said why it stops is waiting for this side to close.
+        if !matches!(e, AppError::SenderStopped(_)) {
+            channel.linger(PARTING_WAIT).await;
+        }
     }
     result
 }
@@ -63,7 +66,7 @@ const PARTING_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 fn reason_for_sender(err: &AppError) -> Option<String> {
     match err {
         // The sender knows already, or there is nobody left to tell.
-        AppError::Cancelled | AppError::ConnectionLost => None,
+        AppError::Cancelled | AppError::ConnectionLost | AppError::SenderStopped(_) => None,
         AppError::IdleTimeout(secs) => {
             Some(format!("the receiver heard nothing for {secs} seconds"))
         }
@@ -75,7 +78,7 @@ fn reason_for_sender(err: &AppError) -> Option<String> {
         }
         // The sender chose this name and has the file.
         AppError::FileNotSaved { name, .. } => Some(format!(
-            "'{name}' arrived damaged or could not be saved, so the receiver stopped"
+            "a file arrived damaged or could not be saved, so the receiver stopped: '{name}'"
         )),
         _ => Some("the receiver stopped because of an error, shown on its screen".into()),
     }
@@ -117,7 +120,7 @@ async fn receive_files(
         }
         PeerMessage::Cancel { reason } => {
             let reason = short_reason(&reason);
-            return Err(AppError::Transfer(format!("sender cancelled: {reason}")));
+            return Err(AppError::SenderStopped(reason));
         }
         _ => return Err(AppError::Transfer("expected FileOffer message".into())),
     };
@@ -141,16 +144,29 @@ async fn receive_files(
         })
         .ok();
 
-    // Wait for user acceptance
-    let accepted = tokio::select! {
-        result = accept_rx => result.unwrap_or(false),
-        _ = cancel.cancelled() => false,
+    // Wait for the person, then look at every destination. That can take a while
+    // for many files on a network drive, so it comes before the accept: until
+    // then the sender waits as long as for a person, and no data is on its way.
+    let answer = async {
+        if !accept_rx.await.unwrap_or(false) {
+            return Ok(None);
+        }
+        progress_tx
+            .send(ProgressEvent::StateChanged {
+                session_id: session_id.clone(),
+                state: "transferring".into(),
+            })
+            .ok();
+        validate_destinations(&save_dir, &files).await.map(Some)
     };
-
-    if !accepted {
+    let destinations = tokio::select! {
+        answer = answer => answer?,
+        _ = cancel.cancelled() => None,
+    };
+    let Some(destinations) = destinations else {
         channel.send(&PeerMessage::FileDecline).await?;
         return Err(AppError::Cancelled);
-    }
+    };
 
     // The offer is sealed, so nobody on the way can make a new sender look old.
     let accept = if sender_knows_additions {
@@ -162,17 +178,10 @@ async fn receive_files(
         PeerMessage::FileAccept
     };
     channel.send(&accept).await?;
-    progress_tx
-        .send(ProgressEvent::StateChanged {
-            session_id: session_id.clone(),
-            state: "transferring".into(),
-        })
-        .ok();
 
     let total_bytes: u64 = files.iter().map(|f| f.size).sum();
     let mut tracker = ProgressTracker::new(total_bytes);
 
-    let destinations = validate_destinations(&save_dir, &files).await?;
     let mut reassemblers: Vec<Option<FileReassembler>> = (0..files.len()).map(|_| None).collect();
     let mut next_chunk = vec![0u32; files.len()];
     let mut verified = vec![false; files.len()];
@@ -228,7 +237,7 @@ async fn receive_files(
                     .await?;
                 if reassembler.bytes_written() > files[idx].size {
                     return Err(AppError::FileNotSaved {
-                        name: files[idx].name.clone(),
+                        name: shown_path(&files[idx]),
                         why: "more arrived than was offered".into(),
                     });
                 }
@@ -270,7 +279,7 @@ async fn receive_files(
                         // Said as it is: it is not about this file.
                         AppError::Io(e) if e.kind() == std::io::ErrorKind::StorageFull => e.into(),
                         e => AppError::FileNotSaved {
-                            name: files[idx].name.clone(),
+                            name: shown_path(&files[idx]),
                             why: e.to_string(),
                         },
                     })?;
@@ -301,8 +310,8 @@ async fn receive_files(
             }
             PeerMessage::Cancel { reason } => {
                 let reason = short_reason(&reason);
-                warn!("receiver: sender cancelled: {reason}");
-                return Err(AppError::Transfer(format!("sender cancelled: {reason}")));
+                warn!("receiver: sender stopped: {reason}");
+                return Err(AppError::SenderStopped(reason));
             }
             _ => {
                 return Err(AppError::Transfer(
@@ -327,6 +336,11 @@ async fn receive_files(
     // sender's goodbye is only awaited so that closing does not cut it off.
     channel.recv().await.ok();
     Ok(())
+}
+
+/// What tells a file from the others: twenty of them can be named index.html.
+fn shown_path(file: &crate::protocol::messages::FileInfo) -> String {
+    file.relative_path.as_ref().unwrap_or(&file.name).clone()
 }
 
 /// Sanitize a relative path for folder transfers.
@@ -593,5 +607,9 @@ mod tests {
         let io = AppError::Io(std::io::Error::other("/home/ada/x: disk full"));
         assert!(!reason_for_sender(&io).unwrap().contains("ada"));
         assert!(reason_for_sender(&AppError::ConnectionLost).is_none());
+        // The sender cuts a reason. A long path does not push out what happened.
+        let (name, why) = ("folder/".repeat(50), String::new());
+        let long = reason_for_sender(&AppError::FileNotSaved { name, why }).unwrap();
+        assert!(short_reason(&long).contains("arrived damaged"), "{long}");
     }
 }

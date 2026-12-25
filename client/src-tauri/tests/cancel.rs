@@ -3,16 +3,22 @@
 
 mod direct_pair;
 
-use std::time::Duration;
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
 
 use direct_pair::{make_files, names, within, Pair, KEY};
+use relay_lib::commands::receive::run_receive_with_signaling;
+use relay_lib::commands::send::run_send_with_signaling;
 use relay_lib::crypto::session_keys::Role;
 use relay_lib::error::{AppError, AppResult};
+use relay_lib::network::lock::KxPolicy;
+use relay_lib::network::quic::QuicEndpoint;
 use relay_lib::network::secure::SecureChannel;
+use relay_lib::network::signaling::SignalingClient;
 use relay_lib::protocol::messages::PeerMessage;
 use relay_lib::transfer::progress::ProgressEvent;
 use relay_lib::transfer::sender;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 /// The app's sender; the person cancels after `wait`.
@@ -131,15 +137,116 @@ async fn a_cancel_before_the_offer_keeps_the_names() {
 async fn the_receiver_hears_it_after_a_late_accept() {
     let out = tempfile::tempdir().unwrap();
     let pair = Pair::new().await;
+    let started = Instant::now();
     let (sent, received) = within(30, async {
         tokio::join!(
-            send_and_cancel(&pair, 1, 1000, Duration::from_millis(300)),
-            pair.receive(out.path(), Duration::from_millis(900))
+            send_and_cancel(&pair, 1, 1000, Duration::from_millis(100)),
+            pair.receive(out.path(), Duration::from_millis(400))
         )
     })
     .await;
+    // The sender waits up to 1.5 seconds for the receiver to close. The receiver
+    // closes as soon as it has heard, so nobody waits that long.
+    let took = started.elapsed();
+    assert!(took < Duration::from_millis(1300), "{took:?}");
     assert!(matches!(sent, Err(AppError::Cancelled)), "{sent:?}");
     let told = received.unwrap_err().to_string();
-    assert!(told.contains("sender cancelled"), "{told}");
+    assert!(told.contains("cancelled by sender"), "{told}");
     assert!(names(out.path()).is_empty());
+}
+
+/// The first file does not open, as when it has to come from the cloud first. A
+/// pipe that nobody writes to behaves the same way.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_that_does_not_open_does_not_hold_cancel_up() {
+    let work = tempfile::tempdir().unwrap();
+    let mut files = make_files(work.path(), 1, 10);
+    files[0].0 = work.path().join("pipe");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&files[0].0)
+        .status();
+    assert!(made.unwrap().success());
+    // Lets the open go in the end, or the test could never leave.
+    let pipe = files[0].0.clone();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(4));
+        std::fs::OpenOptions::new().write(true).open(pipe).unwrap();
+    });
+    let pair = Pair::new().await;
+    let cancel = CancellationToken::new();
+    let sending = async {
+        let mut transport = pair.sender_transport().await;
+        let (paths, infos) = files.into_iter().unzip();
+        let (tx, _rx) = mpsc::unbounded_channel::<ProgressEvent>();
+        let heard = cancel.clone();
+        sender::run_send("s".into(), paths, infos, &mut transport, KEY, tx, heard).await
+    };
+    let person = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        cancel.cancel();
+    };
+    let started = Instant::now();
+    let (sent, reason, ()) = within(20, async {
+        tokio::join!(sending, heard(&pair, Duration::ZERO), person)
+    })
+    .await;
+    assert!(matches!(sent, Err(AppError::Cancelled)), "{sent:?}");
+    assert_eq!(reason.as_deref(), Some("cancelled by sender"));
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    release.join().unwrap();
+}
+
+/// Alone, before the other side has joined, there is nobody to tell. Both sides
+/// leave at once, and their connection to the server closes.
+#[tokio::test]
+async fn cancelling_alone_leaves_the_server_at_once() {
+    for sends in [true, false] {
+        // A server that accepts and never says anything.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let left = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(_)) = futures_util::StreamExt::next(&mut ws).await {}
+        });
+        let work = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let person = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            person.cancel();
+        });
+        let (tx, _rx) = mpsc::unbounded_channel::<ProgressEvent>();
+        let code = "7-guitar-tiger";
+        let alone = async {
+            if sends {
+                let quic = QuicEndpoint::new(0).await.unwrap();
+                let mut signaling = SignalingClient::connect(&url, code).await.unwrap();
+                let nowhere = SocketAddr::from(([127, 0, 0, 1], 1));
+                signaling.register("sender", Some(nowhere)).await.unwrap();
+                run_send_with_signaling(vec![], quic, code, signaling, ("s".into(), tx), cancel)
+                    .await
+            } else {
+                let (_accept, accepted) = oneshot::channel();
+                let into = work.path().to_path_buf();
+                let policy = KxPolicy::Preferred;
+                run_receive_with_signaling(
+                    "r".into(),
+                    into,
+                    code,
+                    &url,
+                    tx,
+                    accepted,
+                    cancel,
+                    policy,
+                )
+                .await
+            }
+        };
+        let ended = within(10, alone).await;
+        assert!(matches!(ended, Err(AppError::Cancelled)), "{ended:?}");
+        within(1, left).await.unwrap();
+    }
 }
