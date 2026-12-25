@@ -11,7 +11,8 @@ export default function Settings(props: Props) {
   const unknown = () => lockRule.required() === undefined;
   const status = () => {
     const saving = lockRule.saving() && lockRule.error() === undefined;
-    if (!unknown()) return saving && "Relay is waiting to hear whether the last change holds.";
+    // Short, so that it fits beside the box and nothing below jumps with a click.
+    if (!unknown()) return saving && "Not confirmed yet.";
     return (
       "It is not known whether this is on. " +
       (saving
