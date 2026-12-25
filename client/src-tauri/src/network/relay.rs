@@ -7,8 +7,8 @@
 // Wire format: same as QUIC — 4-byte big-endian length prefix + sealed frame
 // (network/secure.rs). The relay only ever sees ciphertext.
 
-use futures_util::{SinkExt, StreamExt};
-use tokio_tungstenite::tungstenite::Message;
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tracing::debug;
 
 use crate::error::{AppError, AppResult};
@@ -30,63 +30,12 @@ impl RelayStream {
 
     /// Send one sealed frame as a binary WebSocket message.
     pub async fn send_frame(&mut self, payload: Vec<u8>) -> AppResult<()> {
-        let len = u32::try_from(payload.len())
-            .map_err(|_| AppError::Transfer("frame too large".into()))?;
-        let mut frame = Vec::with_capacity(4 + payload.len());
-        frame.extend_from_slice(&len.to_be_bytes());
-        frame.extend_from_slice(&payload);
-
-        self.ws
-            .send(Message::Binary(frame.into()))
-            .await
-            .map_err(|e| lost("send", e))
+        send_to(&mut self.ws, payload).await
     }
 
     /// Receive one sealed frame from a binary WebSocket message.
     pub async fn recv_frame(&mut self) -> AppResult<Vec<u8>> {
-        loop {
-            let raw = self
-                .ws
-                .next()
-                .await
-                .ok_or(AppError::ConnectionLost)?
-                .map_err(|e| lost("recv", e))?;
-
-            match raw {
-                Message::Binary(data) => {
-                    if data.len() < 4 {
-                        return Err(AppError::Transfer(
-                            "relay message too short (< 4 bytes)".into(),
-                        ));
-                    }
-
-                    let len = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
-                    if len > crate::protocol::messages::MAX_FRAME_BYTES {
-                        return Err(AppError::Transfer(format!(
-                            "relay message too large: {len} bytes"
-                        )));
-                    }
-
-                    if data.len() != 4 + len {
-                        return Err(AppError::Transfer(format!(
-                            "relay message length mismatch: header says {len}, got {} payload bytes",
-                            data.len() - 4
-                        )));
-                    }
-
-                    return Ok(data[4..].to_vec());
-                }
-                Message::Close(_) => return Err(AppError::ConnectionLost),
-                Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {
-                    continue;
-                }
-                Message::Text(text) => {
-                    // During relay mode, we might get a JSON error from the server
-                    debug!("relay: ignoring text message: {text}");
-                    continue;
-                }
-            }
-        }
+        recv_from(&mut self.ws).await
     }
 
     /// Close the relay WebSocket connection.
@@ -96,8 +45,70 @@ impl RelayStream {
     }
 }
 
+async fn send_to(
+    sink: &mut (impl Sink<Message, Error = WsError> + Unpin),
+    payload: Vec<u8>,
+) -> AppResult<()> {
+    let len =
+        u32::try_from(payload.len()).map_err(|_| AppError::Transfer("frame too large".into()))?;
+    let mut frame = Vec::with_capacity(4 + payload.len());
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(&payload);
+
+    sink.send(Message::Binary(frame.into()))
+        .await
+        .map_err(|e| lost("send", e))
+}
+
+async fn recv_from(
+    stream: &mut (impl Stream<Item = Result<Message, WsError>> + Unpin),
+) -> AppResult<Vec<u8>> {
+    loop {
+        let raw = stream
+            .next()
+            .await
+            .ok_or(AppError::ConnectionLost)?
+            .map_err(|e| lost("recv", e))?;
+
+        match raw {
+            Message::Binary(data) => {
+                if data.len() < 4 {
+                    return Err(AppError::Transfer(
+                        "relay message too short (< 4 bytes)".into(),
+                    ));
+                }
+
+                let len = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+                if len > crate::protocol::messages::MAX_FRAME_BYTES {
+                    return Err(AppError::Transfer(format!(
+                        "relay message too large: {len} bytes"
+                    )));
+                }
+
+                if data.len() != 4 + len {
+                    return Err(AppError::Transfer(format!(
+                        "relay message length mismatch: header says {len}, got {} payload bytes",
+                        data.len() - 4
+                    )));
+                }
+
+                return Ok(data[4..].to_vec());
+            }
+            Message::Close(_) => return Err(AppError::ConnectionLost),
+            Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {
+                continue;
+            }
+            Message::Text(text) => {
+                // During relay mode, we might get a JSON error from the server
+                debug!("relay: ignoring text message: {text}");
+                continue;
+            }
+        }
+    }
+}
+
 /// The connection is gone. The log keeps the detail; people get one clear line.
-fn lost(step: &str, e: tokio_tungstenite::tungstenite::Error) -> AppError {
+fn lost(step: &str, e: WsError) -> AppError {
     debug!("relay {step}: {e}");
     AppError::ConnectionLost
 }
