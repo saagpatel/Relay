@@ -14,6 +14,12 @@ QUIC uses self-signed peer certificates, pinned in both directions to the finger
 
 QUIC's TLS 1.3 handshake runs on the aws-lc-rs provider and offers the hybrid X25519MLKEM768 key exchange first (classical X25519 combined with ML-KEM-768), so a direct-path session recorded today stays sealed unless both are broken. A peer built before this change negotiates plain X25519 instead. This post-quantum layer covers the direct QUIC path only. SPAKE2 is classical, and relay mode carries frames over the signaling WebSocket without QUIC, so a relayed transfer that is recorded now rests on SPAKE2 alone until a post-quantum PAKE is available.
 
+Relay records which key exchange completed each direct connection, on both ends, by wrapping the key-exchange groups in its own rustls provider (`network/lock.rs`), because quinn does not report it. The transfer screen and the log then say one of three things: "Direct, post-quantum lock" (X25519MLKEM768 completed), "Direct, older lock" (anything else completed, usually X25519 with a peer built before the hybrid group) or "Relayed, older lock". The screen claims the post-quantum lock only when the record says so; a missing or unknown record reads as the older lock. By default Relay connects the older way when the other copy cannot do better, and says so.
+
+The setting "Require post-quantum lock" (off by default) makes Relay offer and accept the hybrid group only. A peer without it fails the handshake instead of falling back to X25519, and Relay never falls back to the relay either, because the relay path is classical: the transfer stops before anything is sent and the screen says why. Both ends can set it. If only one end sets it, that end refuses an older peer, and the other end sees the connection fail.
+
+What this does not cover: SPAKE2 pairing and the relay path stay classical, and the QUIC handshake signatures and the self-signed certificates are classical too, so this protects recorded traffic from being decrypted later, not a live attacker who can break classical signatures. A network that blocks direct connections therefore also removes the new lock. This design has not been reviewed by an outside cryptographer.
+
 The ProVerif models in `formal/` check these properties; see `formal/README.md` for what is proved and under which abstractions.
 
 ## File encryption and integrity
@@ -32,6 +38,7 @@ The receiver writes incoming files to the selected save directory. When no direc
 ## Known limitations
 
 - Post-quantum key exchange protects the direct QUIC path only; relay mode and the SPAKE2 step remain classical.
+- With "Require post-quantum lock" on, a network that blocks direct connections stops the transfer instead of relaying it, and an older copy cannot connect at all.
 - There is no certificate authority: certificates are pinned to fingerprints confirmed under the SPAKE2 key, so peer authentication still rests entirely on the transfer code.
 - Anyone told the whole code can join in the receiver's place; share it only through a channel you trust.
 - The signaling server sees participant IP addresses and nameplates. Relay mode also exposes timing and message sizes.
