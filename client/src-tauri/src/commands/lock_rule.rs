@@ -16,10 +16,15 @@ const FILE: &str = ".relay-require-post-quantum";
 /// The folder of the rule, which the app is given once when it starts.
 pub struct RuleFolder(pub PathBuf);
 
-/// Off only when the folder was read to its end and the file is not in it. Any error means that
-/// nobody knows, and then the lock is required. The names are read in one go, because a disk can
-/// go away or come back between two looks.
+/// Off only when the disk does not find the file, and the folder was then read to its end without
+/// it. The disk is asked first, because on some disks a name in other letters is the same file.
+/// The names are read as well, because a folder that is gone does not have the file either. Any
+/// other error means that nobody knows, and then the lock is required.
 fn is_on(folder: &Path) -> bool {
+    match fs::symlink_metadata(folder.join(FILE)) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        _ => return true,
+    }
     match fs::read_dir(folder) {
         Ok(mut names) => !names.all(|entry| entry.is_ok_and(|e| e.file_name() != FILE)),
         Err(_) => true,
@@ -83,14 +88,18 @@ fn switch_and(folder: &Path, on: bool, flush: impl Fn() -> io::Result<()>) -> io
     Err(io::Error::new(error.kind(), told))
 }
 
-/// The rule for a transfer that starts now. Looking it up must not stop the window either.
-#[tauri::command(async)]
-pub fn get_require_post_quantum<R: Runtime>(app: AppHandle<R>) -> bool {
-    app.try_state::<RuleFolder>()
-        .is_none_or(|folder| is_on(&folder.0))
+/// The rule for a transfer that starts now. A slow disk must not hold up the window or the
+/// transfers that are running, so this looks beside them.
+#[tauri::command]
+pub async fn get_require_post_quantum<R: Runtime>(app: AppHandle<R>) -> bool {
+    let Some(folder) = app.try_state::<RuleFolder>().map(|f| f.0.clone()) else {
+        return true;
+    };
+    let look = tauri::async_runtime::spawn_blocking(move || is_on(&folder));
+    look.await.unwrap_or(true)
 }
 
-/// A slow disk must not stop the window, so this runs beside it. Two calls at once can end in
+/// This runs beside the window as well. Two calls at once can end in
 /// either order, so a window has to wait for the answer to one before it makes the next.
 #[tauri::command]
 pub async fn set_require_post_quantum<R: Runtime>(
@@ -98,7 +107,7 @@ pub async fn set_require_post_quantum<R: Runtime>(
     required: bool,
 ) -> Result<(), String> {
     let folder = app.try_state::<RuleFolder>().map(|folder| folder.0.clone());
-    let folder = folder.ok_or("the home folder was not found")?;
+    let folder = folder.ok_or_else(|| format!("{FILE}: the home folder was not found"))?;
     tauri::async_runtime::spawn_blocking(move || switch(&folder, required))
         .await
         .map_err(|e| e.to_string())?
@@ -122,6 +131,19 @@ mod tests {
         // A home folder is always there. If not, nobody knows the rule.
         let missing = dir.path().join("not there");
         assert!(is_on(&missing) && switch(&missing, true).is_err());
+    }
+
+    #[test]
+    fn a_name_in_other_letters_counts_where_the_disk_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join(FILE.to_uppercase());
+        fs::write(&other, "").unwrap();
+        // Usual on a Mac and on Windows, but not on Linux.
+        let is_the_same = dir.path().join(FILE).exists();
+        assert_eq!(is_on(dir.path()), is_the_same);
+        switch(dir.path(), false).unwrap();
+        assert!(!is_on(dir.path()));
+        assert_eq!(other.exists(), !is_the_same);
     }
 
     #[test]

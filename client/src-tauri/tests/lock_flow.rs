@@ -603,9 +603,9 @@ impl Relay {
 #[tokio::test]
 async fn without_a_home_folder_the_lock_is_required() {
     let app = mock_builder().build(mock_context(noop_assets())).unwrap();
-    assert!(get_require_post_quantum(app.handle().clone()));
+    assert!(get_require_post_quantum(app.handle().clone()).await);
     let changed = set_require_post_quantum(app.handle().clone(), false).await;
-    assert!(changed.is_err());
+    assert!(changed.unwrap_err().contains(".relay-require-post-quantum"));
 }
 
 /// With a peer that knows only the older lock: whether the rule is stored, and what follows.

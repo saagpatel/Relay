@@ -43,7 +43,7 @@ pub async fn start_send<R: Runtime>(
     signal_server_url: Option<String>,
 ) -> Result<SendStarted, String> {
     // Read once: this transfer keeps the rule it starts with.
-    let require_post_quantum = get_require_post_quantum(app.clone());
+    let require_post_quantum = get_require_post_quantum(app.clone()).await;
     let input_paths: Vec<PathBuf> = file_paths.into_iter().map(PathBuf::from).collect();
 
     // Validate paths exist

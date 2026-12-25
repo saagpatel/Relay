@@ -34,7 +34,7 @@ pub async fn start_receive<R: Runtime>(
     signal_server_url: Option<String>,
 ) -> Result<String, String> {
     // Read once: this transfer keeps the rule it starts with.
-    let require_post_quantum = get_require_post_quantum(app.clone());
+    let require_post_quantum = get_require_post_quantum(app.clone()).await;
     let _parsed_code = TransferCode::parse(&code).map_err(|e| e.to_string())?;
     let save_path = PathBuf::from(&save_dir);
 
