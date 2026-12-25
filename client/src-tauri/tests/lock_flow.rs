@@ -138,7 +138,7 @@ fn capture_logs() -> (LogCapture, tracing::subscriber::DefaultGuard) {
     let capture = LogCapture::default();
     let writer = capture.clone();
     let subscriber = tracing_subscriber::fmt()
-        .with_env_filter("relay=debug")
+        .with_env_filter(relay_lib::log_filter())
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
