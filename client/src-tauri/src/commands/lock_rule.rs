@@ -11,18 +11,19 @@ use tauri::{AppHandle, Manager};
 const FILE: &str = "require-post-quantum";
 
 /// Off only when there is certainly nothing at this name. Whatever is there, or an error
-/// while looking, means that the lock is required.
+/// while looking, means that the lock is required. So does a folder that is a link to a
+/// disk that is away: the first name on the way up that exists has to be a real folder.
 fn is_on(folder: &Path) -> bool {
-    match fs::symlink_metadata(folder.join(FILE)) {
-        Ok(_) => true,
-        Err(error) => error.kind() != ErrorKind::NotFound,
-    }
+    let nothing_at = |path: &Path| {
+        fs::symlink_metadata(path).is_err_and(|error| error.kind() == ErrorKind::NotFound)
+    };
+    let first = folder.ancestors().find(|path| !nothing_at(path));
+    !nothing_at(&folder.join(FILE)) || !first.is_some_and(Path::is_dir)
 }
 
 /// After an error the rule may have changed all the same, and nobody knows whether it
 /// would survive a power cut. So ask `is_on` then.
 fn switch(folder: &Path, on: bool) -> io::Result<()> {
-    let new_folders = folder.ancestors().take_while(|f| !f.exists()).count();
     let done = if on {
         fs::create_dir_all(folder)?;
         File::create_new(folder.join(FILE)).map(drop)
@@ -32,12 +33,12 @@ fn switch(folder: &Path, on: bool) -> io::Result<()> {
     match done {
         // It was like that already.
         Err(error) if on && error.kind() == ErrorKind::AlreadyExists => {}
-        Err(error) if !on && error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) if !on && error.kind() == ErrorKind::NotFound && !is_on(folder) => return Ok(()),
         done => done?,
     }
-    // A name lasts once the folder it is in is on the disk. That goes for new folders, too.
+    // A name lasts once the folder it is in is on the disk. The folder may be new, too.
     if cfg!(unix) {
-        for changed in folder.ancestors().take(new_folders + 1) {
+        for changed in folder.ancestors().take(2) {
             File::open(changed)?.sync_all()?;
         }
     }
@@ -97,6 +98,13 @@ mod tests {
         let file = dir.path().join("file");
         fs::write(&file, "").unwrap();
         assert!(is_on(&file), "nobody can look into a file");
+        // The folder itself, or one above it, is on a disk that is away.
+        let away = dir.path().join("linked");
+        std::os::unix::fs::symlink(dir.path().join("disk"), &away).unwrap();
+        for folder in [away.clone(), away.join("deeper")] {
+            assert!(is_on(&folder), "{folder:?}");
+            assert!(switch(&folder, false).is_err());
+        }
     }
 
     #[cfg(unix)]
