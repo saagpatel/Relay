@@ -5,7 +5,7 @@
 //! and can be faulted, by direction and message number.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -33,8 +33,11 @@ struct Shared {
     applied: Mutex<Vec<Applied>>,
     /// Cancelled when the schedule cuts the network.
     cut: CancellationToken,
-    /// Set when the schedule silences the network: later frames vanish.
-    silent: AtomicBool,
+    /// Cancelled when the schedule silences the network. From then on nothing is
+    /// read or passed on, closes included, and both connections stay open.
+    silent: CancellationToken,
+    /// How fast messages leave in each direction, if the link is slow.
+    bytes_per_sec: Option<u32>,
 }
 
 pub struct Middleman {
@@ -45,7 +48,11 @@ pub struct Middleman {
 
 impl Middleman {
     /// Listen on a free local port and forward to `upstream` (`ws://host:port`).
-    pub async fn start(upstream: String, schedule: Schedule) -> std::io::Result<Self> {
+    pub async fn start(
+        upstream: String,
+        schedule: Schedule,
+        bytes_per_sec: Option<u32>,
+    ) -> std::io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let shared = Arc::new(Shared {
@@ -53,7 +60,8 @@ impl Middleman {
             seen: [AtomicU32::new(0), AtomicU32::new(0)],
             applied: Mutex::new(Vec::new()),
             cut: CancellationToken::new(),
-            silent: AtomicBool::new(false),
+            silent: CancellationToken::new(),
+            bytes_per_sec,
         });
         let stop = CancellationToken::new();
         let (accept_shared, accept_stop) = (shared.clone(), stop.clone());
@@ -138,23 +146,27 @@ async fn handle(
         false,
     )
     .await?;
-    let (mut down_tx, mut down_rx) = down.split();
-    let (mut up_tx, mut up_rx) = up.split();
+    let (down_sink, mut down_rx) = down.split();
+    let (up_sink, mut up_rx) = up.split();
+    let mut down_tx = Delivery::start(down_sink, shared.bytes_per_sec);
+    let mut up_tx = Delivery::start(up_sink, shared.bytes_per_sec);
 
     // Server to client: everything passes, in order.
     let to_client = {
-        let cut = shared.cut.clone();
+        let (cut, silent) = (shared.cut.clone(), shared.silent.clone());
         let stop = stop.clone();
         async move {
             loop {
                 let msg = tokio::select! {
-                    m = up_rx.next() => m,
-                    _ = cut.cancelled() => None,
+                    biased;
                     _ = stop.cancelled() => None,
+                    _ = cut.cancelled() => None,
+                    _ = silent.cancelled() => { stop.cancelled().await; None }
+                    m = up_rx.next() => m,
                 };
                 match msg {
                     Some(Ok(m)) => {
-                        if down_tx.send(m).await.is_err() {
+                        if down_tx.send(m).is_err() {
                             break;
                         }
                     }
@@ -170,21 +182,20 @@ async fn handle(
         async move {
             loop {
                 let msg = tokio::select! {
-                    m = down_rx.next() => m,
-                    _ = shared.cut.cancelled() => None,
+                    biased;
                     _ = stop.cancelled() => None,
+                    _ = shared.cut.cancelled() => None,
+                    _ = shared.silent.cancelled() => { stop.cancelled().await; None }
+                    m = down_rx.next() => m,
                 };
                 let Some(Ok(msg)) = msg else { break };
                 if !matches!(msg, Message::Binary(_)) {
-                    if up_tx.send(msg).await.is_err() {
+                    if up_tx.send(msg).is_err() {
                         break;
                     }
                     continue;
                 }
                 let n = shared.seen[dir.index()].fetch_add(1, Ordering::SeqCst);
-                if shared.silent.load(Ordering::SeqCst) {
-                    continue;
-                }
                 // A fault counts once it has taken effect, not when it is planned.
                 let applied = |kind| {
                     let fault = Applied { dir, msg: n, kind };
@@ -192,19 +203,19 @@ async fn handle(
                 };
                 let fault = shared.schedule.fault_at(dir, n);
                 let delivered = match fault {
-                    None => up_tx.send(msg).await,
+                    None => up_tx.send(msg),
                     Some(Kind::Drop) => Ok(()),
                     Some(Kind::Silence) => {
-                        shared.silent.store(true, Ordering::SeqCst);
+                        shared.silent.cancel();
                         Ok(())
                     }
-                    Some(Kind::Duplicate) => match up_tx.send(msg.clone()).await {
-                        Ok(()) => up_tx.send(msg).await,
-                        lost => lost,
-                    },
+                    Some(Kind::Duplicate) => up_tx.send(msg.clone()).and(up_tx.send(msg)),
                     Some(Kind::Delay { ms }) => {
                         tokio::time::sleep(Duration::from_millis(u64::from(ms))).await;
-                        up_tx.send(msg).await
+                        if shared.silent.is_cancelled() {
+                            continue;
+                        }
+                        up_tx.send(msg)
                     }
                     Some(Kind::Cut) => {
                         // Both ends see the connection die, with no close handshake.
@@ -214,7 +225,7 @@ async fn handle(
                     }
                 };
                 match (delivered, fault) {
-                    (Err(_), _) => break,
+                    (Err(()), _) => break,
                     (Ok(()), Some(kind)) => applied(kind),
                     (Ok(()), None) => {}
                 }
@@ -228,4 +239,45 @@ async fn handle(
         _ = to_server => {}
     }
     Ok(())
+}
+
+/// An ordered way into one side of a connection. Messages queue up before a slow
+/// link, as in the buffers of a real network.
+struct Delivery {
+    queue: tokio::sync::mpsc::UnboundedSender<(tokio::time::Instant, Message)>,
+    bytes_per_sec: Option<u32>,
+    /// When the link has sent everything queued so far.
+    free_at: tokio::time::Instant,
+}
+
+impl Delivery {
+    fn start<S>(mut sink: S, bytes_per_sec: Option<u32>) -> Self
+    where
+        S: futures_util::Sink<Message> + Unpin + Send + 'static,
+    {
+        let (queue, mut rx) =
+            tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Message)>();
+        tokio::spawn(async move {
+            while let Some((due, msg)) = rx.recv().await {
+                tokio::time::sleep_until(due).await;
+                if sink.send(msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            queue,
+            bytes_per_sec,
+            free_at: tokio::time::Instant::now(),
+        }
+    }
+
+    /// Queue a message; fails once the other side is gone.
+    fn send(&mut self, msg: Message) -> Result<(), ()> {
+        self.free_at = self.free_at.max(tokio::time::Instant::now());
+        if let Some(rate) = self.bytes_per_sec {
+            self.free_at += Duration::from_secs_f64(msg.len() as f64 / f64::from(rate));
+        }
+        self.queue.send((self.free_at, msg)).map_err(|_| ())
+    }
 }

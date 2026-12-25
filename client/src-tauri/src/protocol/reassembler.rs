@@ -1,10 +1,21 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
 
 use crate::crypto::aes_gcm::ChunkDecryptor;
 use crate::crypto::checksum::StreamingChecksum;
 use crate::error::{AppError, AppResult};
+
+/// Milliseconds that flushing a file of 64 MiB or more takes longer.
+static SLOWER: AtomicU64 = AtomicU64::new(0);
+
+/// Make the disk of this process slow at flushing big files (tests only).
+#[doc(hidden)]
+pub fn set_slow_flush(by: Duration) {
+    SLOWER.store(by.as_millis() as u64, Ordering::SeqCst);
+}
 
 /// Receives encrypted chunks into an owned same-directory partial file.
 pub struct FileReassembler {
@@ -89,6 +100,10 @@ impl FileReassembler {
             .ok_or_else(|| AppError::Transfer("file is closed".into()))?;
         file.flush().await?;
         file.sync_all().await?;
+        let slower = SLOWER.load(Ordering::SeqCst);
+        if slower > 0 && expected_size >= 64 << 20 {
+            tokio::time::sleep(Duration::from_millis(slower)).await;
+        }
         let metadata = file.metadata().await?;
         if metadata.len() != expected_size || self.bytes_written != expected_size {
             return Err(AppError::Transfer(format!(

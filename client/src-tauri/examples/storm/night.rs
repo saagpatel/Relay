@@ -51,6 +51,19 @@ pub enum Verdict {
 }
 
 impl Verdict {
+    pub const ALL: [Verdict; 10] = [
+        Verdict::Identical,
+        Verdict::ClearError,
+        Verdict::DeliveredSenderUnsure,
+        Verdict::Hang,
+        Verdict::Corrupt,
+        Verdict::HalfFile,
+        Verdict::FalseSent,
+        Verdict::FalseError,
+        Verdict::NeverRan,
+        Verdict::Crashed,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             Verdict::Identical => "identical",
@@ -85,9 +98,10 @@ pub struct NightConfig {
     pub server_url: String,
 }
 
-/// What a night saw, for the report and the map.
+/// What a night saw, for the report.
 #[derive(Clone, Debug)]
 pub struct Night {
+    pub seed: u64,
     pub files: u32,
     pub file_bytes: usize,
     pub schedule: String,
@@ -156,15 +170,16 @@ pub struct Transfer {
 }
 
 /// Send `files` through the middleman on the relay route and wait for both
-/// sides, or for `limit`.
+/// sides, or for `limit`. A slow link carries only so many bytes per second.
 pub async fn relayed_transfer(
     server_url: &str,
     schedule: Schedule,
+    bytes_per_sec: Option<u32>,
     files: Vec<PathBuf>,
     recv_dir: PathBuf,
     limit: Duration,
 ) -> Result<Transfer, String> {
-    let mid = Middleman::start(server_url.to_string(), schedule)
+    let mid = Middleman::start(server_url.to_string(), schedule, bytes_per_sec)
         .await
         .map_err(|e| format!("middleman: {e}"))?;
 
@@ -264,6 +279,7 @@ pub async fn run_night(cfg: NightConfig) -> Night {
     }
 
     let mut night = Night {
+        seed: cfg.seed,
         files: cfg.files,
         file_bytes: cfg.file_bytes,
         schedule: cfg.schedule.describe(),
@@ -277,6 +293,7 @@ pub async fn run_night(cfg: NightConfig) -> Night {
     match relayed_transfer(
         &cfg.server_url,
         cfg.schedule,
+        None,
         paths,
         recv_dir.clone(),
         cfg.deadline,
@@ -363,7 +380,7 @@ pub fn classify(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schedule::{Dir, Shape};
+    use crate::schedule::{Dir, Fault, Shape};
     use crate::server::Server;
 
     const SIZE: usize = 300 * 1024;
@@ -379,7 +396,8 @@ mod tests {
             seed: schedule.seed,
             files: FILES,
             file_bytes: SIZE,
-            deadline: Duration::from_secs(40),
+            // The sender gives data that may be on its way about 40 seconds.
+            deadline: Duration::from_secs(60),
             schedule,
             server_url: server.url.clone(),
         })
@@ -469,6 +487,108 @@ mod tests {
             assert_eq!(night.applied[0].dir, Dir::SenderToReceiver);
             assert_eq!(night.applied[0].kind, Kind::Cut);
             assert_eq!(night.applied[0].msg, schedule.faults[0].msg);
+        }
+    }
+
+    /// A network that goes quiet, but keeps its connections open. Neither side
+    /// learns that the other has given up, so each has to notice by itself. No
+    /// half file is left.
+    #[tokio::test]
+    async fn a_silent_network_ends_in_a_named_error_on_both_sides() {
+        let server = Server::start().unwrap();
+        let night = night(&server, Schedule::one_silence(11, shape(), 50)).await;
+        assert_eq!(night.verdict, Verdict::ClearError, "{night:?}");
+        for said in [&night.sender, &night.receiver] {
+            assert!(said.contains("went silent"), "{night:?}");
+        }
+    }
+
+    /// The network fails at the sender's very last message, in every way. Every
+    /// file is verified and saved by then, and both sides must say so.
+    #[tokio::test]
+    async fn a_network_that_fails_at_the_goodbye_changes_nothing() {
+        let server = Server::start().unwrap();
+        for kind in [Kind::Drop, Kind::Duplicate, Kind::Cut, Kind::Silence] {
+            let last = Fault {
+                dir: Dir::SenderToReceiver,
+                msg: shape().s2r - 1,
+                kind,
+            };
+            let schedule = Schedule {
+                seed: 12,
+                faults: vec![last],
+            };
+            let night = night(&server, schedule).await;
+            assert_eq!(night.applied.len(), 1, "{night:?}");
+            assert_eq!(night.verdict, Verdict::Identical, "{night:?}");
+        }
+    }
+
+    /// The sender hands over its last byte long before a slow link has carried
+    /// it. That is not silence, and the transfer must arrive.
+    #[tokio::test]
+    async fn a_slow_link_is_not_taken_for_a_silent_one() {
+        relay_lib::network::secure::set_idle_limit(Duration::from_secs(3));
+        let server = Server::start().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let file = work.path().join("slow.bin");
+        std::fs::write(&file, file_contents(1, 0, 2048 * 1024)).unwrap();
+        let slow = Some(128 * 1024);
+        let started = Instant::now();
+        let (files, into) = (vec![file.clone()], out.path().to_path_buf());
+        let limit = Duration::from_secs(90);
+        let done = relayed_transfer(&server.url, Schedule::none(1), slow, files, into, limit)
+            .await
+            .unwrap();
+        assert_eq!((done.sender, done.receiver), (Some(Ok(())), Some(Ok(()))));
+        assert!(started.elapsed() > Duration::from_secs(12));
+        let arrived = std::fs::read(out.path().join("slow.bin")).unwrap();
+        assert_eq!(arrived, std::fs::read(&file).unwrap());
+    }
+
+    /// The server gives up on a receiver that takes nothing for ten seconds.
+    /// Flushing the big file takes 16 here, and 32 MiB wait behind it. Without
+    /// the middleman, which would take all of that.
+    #[tokio::test]
+    async fn a_slow_flush_does_not_end_a_transfer_through_the_relay() {
+        relay_lib::protocol::reassembler::set_slow_flush(Duration::from_secs(16));
+        let server = Server::start().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let sizes = [64 << 20, 8 << 20, 8 << 20, 8 << 20, 8 << 20];
+        let path = |i: usize| work.path().join(format!("{i}.bin"));
+        for (i, size) in sizes.into_iter().enumerate() {
+            std::fs::write(path(i), vec![i as u8 + 1; size]).unwrap();
+        }
+        let (policy, route) = (KxPolicy::Preferred, Route::RelayOnly);
+        let quic = QuicEndpoint::with_policy(0, policy).await.unwrap();
+        let mut signaling = SignalingClient::allocate(&server.url).await.unwrap();
+        let nowhere = SocketAddr::from(([127, 0, 0, 1], 1));
+        signaling.register("sender", Some(nowhere)).await.unwrap();
+        let nameplate = signaling.wait_for_allocation().await.unwrap();
+        let code = TransferCode::generate(nameplate).to_code_string();
+        let (events, _shown) = mpsc::unbounded_channel::<ProgressEvent>();
+        let (accept, accepted) = oneshot::channel::<bool>();
+        accept.send(true).unwrap();
+        let (files, screen) = ((0..5).map(path).collect(), ("s".into(), events.clone()));
+        let (cancel, into) = (CancellationToken::new(), out.path().to_path_buf());
+        let send =
+            run_send_with_route(files, quic, &code, signaling, screen, cancel.clone(), route);
+        let (id, url) = ("r".into(), &server.url);
+        let receive = run_receive_with_route(
+            id, into, &code, url, events, accepted, cancel, policy, route,
+        );
+        let started = Instant::now();
+        let both = async { tokio::join!(send, receive) };
+        let limit = Duration::from_secs(180);
+        let (sent, received) = tokio::time::timeout(limit, both).await.unwrap();
+        sent.unwrap();
+        received.unwrap();
+        assert!(started.elapsed() > Duration::from_secs(16));
+        for (i, size) in sizes.into_iter().enumerate() {
+            let arrived = std::fs::read(out.path().join(format!("{i}.bin"))).unwrap();
+            assert!(arrived == vec![i as u8 + 1; size], "{i}");
         }
     }
 }
