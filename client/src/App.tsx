@@ -1,10 +1,11 @@
 import { createSignal, onMount, onCleanup, Switch, Match, Show } from "solid-js";
 import { transfer, setTransfer, resetTransfer, addSpeedDataPoint } from "./stores/transfer";
 import { settings, applyTheme } from "./stores/settings";
-import { acceptTransfer, onTransferProgress, cancelTransfer, type ProgressEvent } from "./lib/tauri-bridge";
+import { onTransferProgress, type ProgressEvent } from "./lib/tauri-bridge";
 import { open } from "@tauri-apps/plugin-dialog";
-import { phaseForState } from "./lib/phase-transition.mjs";
+import { eventFate, phaseForState } from "./lib/phase-transition.mjs";
 import { connectionForEvent } from "./lib/connection-line.mjs";
+import { leaveTransfer, mayStillRun } from "./lib/leave-transfer";
 import { escapeAction } from "./lib/escape-action.mjs";
 import { earlyEvents } from "./lib/start-session.mjs";
 import SendView from "./components/SendView";
@@ -140,15 +141,8 @@ export default function App() {
       // Escape: cancel the transfer, decline the offer, or go back
       if (escape !== "none" && !e.repeat) {
         e.preventDefault();
-        if (transfer.sessionId) {
-          try {
-            if (escape === "cancel") await cancelTransfer(transfer.sessionId);
-            if (escape === "decline") await acceptTransfer(transfer.sessionId, false);
-          } catch (err) {
-            console.warn("Telling the other side failed:", err);
-          }
-        }
-        resetTransfer();
+        if (escape === "leave") resetTransfer();
+        else await leaveTransfer(escape);
       }
 
       // Cmd+, / Ctrl+,: Open settings
@@ -173,10 +167,9 @@ export default function App() {
   });
 
   function handleProgressEvent(event: ProgressEvent) {
-    if (!transfer.sessionId || event.session_id !== transfer.sessionId) {
-      earlyEvents.keep(event);
-      return;
-    }
+    const fate = eventFate(transfer.phase, transfer.sessionId, event);
+    if (fate === "keep") earlyEvents.keep(event);
+    if (fate !== "apply") return;
     switch (event.type) {
       case "transferProgress":
         setTransfer("phase", "transferring");
@@ -274,6 +267,14 @@ export default function App() {
         </Switch>
         </div>
       </main>
+      <Show when={mayStillRun()}>
+        <p role="alert" class="px-6 py-3 text-sm text-center text-error">
+          The transfer could not be stopped and may still be running.{" "}
+          <button class="underline" onClick={() => leaveTransfer()}>
+            Try again
+          </button>
+        </p>
+      </Show>
       <ConnectionStatus />
 
       {/* Drag-and-drop overlay */}

@@ -1,9 +1,6 @@
 import { createStore } from "solid-js/store";
-import {
-  parseRequirePostQuantum,
-  saveRequirePostQuantum,
-  REQUIRE_POST_QUANTUM_KEY,
-} from "../lib/require-post-quantum.mjs";
+import { saveRequirePostQuantum } from "../lib/require-post-quantum.mjs";
+import { loadSettings } from "../lib/stored-settings.mjs";
 
 export interface SettingsStore {
   signalServerUrl: string;
@@ -13,15 +10,7 @@ export interface SettingsStore {
   requirePostQuantum: boolean;
 }
 
-const stored = {
-  signalServerUrl:
-    localStorage.getItem("relay:signalServerUrl") || "ws://localhost:8080",
-  defaultSaveDir: localStorage.getItem("relay:defaultSaveDir") || "",
-  theme: (localStorage.getItem("relay:theme") as "dark" | "light" | "system") || "system",
-  requirePostQuantum: parseRequirePostQuantum(
-    localStorage.getItem(REQUIRE_POST_QUANTUM_KEY)
-  ),
-};
+const stored = loadSettings(() => localStorage);
 
 export const [settings, setSettings] = createStore<SettingsStore>(stored);
 
@@ -41,7 +30,11 @@ export function updateSetting<K extends Exclude<keyof SettingsStore, "requirePos
   value: SettingsStore[K]
 ) {
   setSettings(key, value);
-  localStorage.setItem(`relay:${key}`, String(value));
+  try {
+    localStorage.setItem(`relay:${key}`, String(value));
+  } catch (err) {
+    console.warn("This setting holds until the app closes:", err);
+  }
 
   // Apply theme when it changes
   if (key === "theme") {

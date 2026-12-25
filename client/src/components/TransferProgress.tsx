@@ -1,19 +1,10 @@
 import { Show } from "solid-js";
-import { transfer, resetTransfer } from "../stores/transfer";
-import { cancelTransfer } from "../lib/tauri-bridge";
+import { transfer } from "../stores/transfer";
+import { leaveTransfer } from "../lib/leave-transfer";
 import { formatBytes, formatSpeed, formatETA } from "../lib/format";
 import SpeedGraph from "./SpeedGraph";
 
 export default function TransferProgress() {
-  async function handleCancel() {
-    try {
-      await cancelTransfer(transfer.sessionId);
-    } catch {
-      // ignore
-    }
-    resetTransfer();
-  }
-
   return (
     <div class="w-full max-w-md space-y-6">
       <h2 class="text-xl font-semibold text-center">
@@ -79,7 +70,7 @@ export default function TransferProgress() {
       <div class="text-center">
         <button
           class="px-6 py-2 text-sm text-muted hover:text-bad border border-line hover:border-bad/50 rounded-lg transition-colors"
-          onClick={handleCancel}
+          onClick={() => leaveTransfer()}
         >
           Cancel Transfer
         </button>
