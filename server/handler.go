@@ -231,6 +231,11 @@ func (s *Server) forwardLoop(sess *Session, peer *Peer, code string) {
 		sess.mu.Lock()
 		relayActive := sess.RelayActive
 		other := sess.OtherPeer(peer)
+		// Did the peer that stays behind ask for the relay? Released clients
+		// wait for it and ignore peer_disconnected, so they need an error.
+		otherWantsRelay := other != nil &&
+			((other.Role == "sender" && sess.SenderWantsRelay) ||
+				(other.Role == "receiver" && sess.ReceiverWantsRelay))
 		sess.mu.Unlock()
 
 		// Don't close connections or clear peers if relay will take ownership.
@@ -257,6 +262,11 @@ func (s *Server) forwardLoop(sess *Session, peer *Peer, code string) {
 				Message:         peer.Role + " disconnected",
 				ProtocolVersion: signalingProtocolVersion,
 			})
+			if otherWantsRelay {
+				// Released clients ignore peer_disconnected while they wait
+				// for the relay, and treat an error as final.
+				sendError(other, "PEER_LEFT", peer.Role+" left before the relay started")
+			}
 		}
 
 		if empty {
@@ -309,6 +319,13 @@ func (s *Server) forwardLoop(sess *Session, peer *Peer, code string) {
 			bothWant := sess.SenderWantsRelay && sess.ReceiverWantsRelay
 			other := sess.OtherPeer(peer)
 			sess.mu.Unlock()
+
+			if other == nil {
+				// Nobody is there to opt in: say so instead of letting the
+				// requester wait for a relay that cannot start.
+				sendError(peer, "NO_PEER", "the other side is not connected, so there is no relay to start")
+				continue
+			}
 
 			if bothWant {
 				sess.mu.Lock()

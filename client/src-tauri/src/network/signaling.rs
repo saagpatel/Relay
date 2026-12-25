@@ -370,9 +370,15 @@ impl SignalingClient {
     /// Request relay mode from the signaling server.
     /// Sends a relay_request, waits for relay_active confirmation.
     pub async fn request_relay(&mut self) -> AppResult<()> {
+        self.request_relay_within(RELAY_SETUP_TIMEOUT).await
+    }
+
+    /// `request_relay` with the limit given; tests pass a short one.
+    #[doc(hidden)]
+    pub async fn request_relay_within(&mut self, limit: std::time::Duration) -> AppResult<()> {
         // The other peer must opt in too, so one deadline covers the whole
         // exchange, writes included: a peer that never does cannot hold this open.
-        tokio::time::timeout(RELAY_SETUP_TIMEOUT, self.request_relay_exchange())
+        tokio::time::timeout(limit, self.request_relay_exchange())
             .await
             .map_err(|_| AppError::ConnectionTimeout)?
     }
