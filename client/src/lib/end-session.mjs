@@ -37,6 +37,9 @@ export async function acceptOffer(sessionId, backend) {
     await backend.answer(sessionId, true);
     return null;
   } catch (error) {
-    return { error, ended: await endSession(sessionId, backend) };
+    const ended = await endSession(sessionId, backend);
+    // It is still on screen, and Accept with it.
+    if (!ended) accepted = "";
+    return { error, ended };
   }
 }

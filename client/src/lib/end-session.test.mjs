@@ -43,4 +43,7 @@ test("an Accept that does not arrive ends the session, or says that it did not",
   assert.match(String(ended.error), /answer refused/);
   assert.equal(ended.ended, true);
   assert.equal((await acceptOffer("a4", backend("answer", "cancel"))).ended, false);
+  const again = backend();
+  assert.equal(await acceptOffer("a4", again), null);
+  assert.deepEqual(again.calls, [["answer", "a4", true]]);
 });

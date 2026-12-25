@@ -38,7 +38,7 @@ export default function ReceiveView() {
         ),
       {
         apply: (session) => setTransfer(session),
-        cancel: cancelAbandoned,
+        cancel: (id) => cancelAbandoned(id, "receiver"),
         fail: (e) => {
           setTransfer("phase", "error");
           setTransfer("error", String(e));
