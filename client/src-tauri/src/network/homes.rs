@@ -145,7 +145,8 @@ pub fn seal(address: SocketAddrV4, keys: &SessionKeys, role: Role) -> AppResult<
 }
 
 /// The other side's address, or None if the text is not one from the person
-/// with the code. `role` is this side's.
+/// with the code. `role` is this side's. It can be any address at all, also one
+/// inside a home: whoever uses it has to check it first.
 pub fn unseal(text: &str, keys: &SessionKeys, role: Role) -> Option<SocketAddrV4> {
     let packed = BASE64_STANDARD.decode(text).ok()?;
     let (nonce, sealed) = packed.split_first_chunk()?;
@@ -274,6 +275,8 @@ mod tests {
         };
         let fingerprint = seal_other(&[1; 6], b"relay/3.0.0 confirm sender");
         assert_eq!(unseal(&fingerprint, &ours, receiver), None);
+        let own_role = seal_other(&[1; 6], &address_aad(receiver));
+        assert_eq!(unseal(&own_role, &ours, receiver), None);
         let long = seal_other(&[1; 7], &address_aad(sender));
         assert_eq!(unseal(&long, &ours, receiver), None);
     }
