@@ -47,3 +47,19 @@ test("an Accept that does not arrive ends the session, or says that it did not",
   assert.equal(await acceptOffer("a4", again), null);
   assert.deepEqual(again.calls, [["answer", "a4", true]]);
 });
+
+test("a late failure of one offer does not open the next one again", async () => {
+  let refuse;
+  const slow = {
+    answer: () => Promise.reject(new Error("lost")),
+    cancel: () => new Promise((_, reject) => (refuse = reject)),
+  };
+  const first = acceptOffer("a5", slow);
+  await new Promise((resolve) => setTimeout(resolve));
+  const on = backend();
+  await acceptOffer("a6", on);
+  refuse(new Error("lost"));
+  assert.equal((await first).ended, false);
+  await acceptOffer("a6", on);
+  assert.deepEqual(on.calls, [["answer", "a6", true]]);
+});

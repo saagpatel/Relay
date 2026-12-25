@@ -4,4 +4,3 @@ export declare function saveRequirePostQuantum(
   storage: () => { setItem(key: string, value: string): void },
   value: boolean
 ): boolean;
-export declare function settingLocked(phase: string): boolean;

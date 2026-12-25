@@ -5,7 +5,7 @@ import { onTransferProgress, type ProgressEvent } from "./lib/tauri-bridge";
 import { open } from "@tauri-apps/plugin-dialog";
 import { eventFate, phaseForState } from "./lib/phase-transition.mjs";
 import { connectionForEvent } from "./lib/connection-line.mjs";
-import { leaveTransfer, mayStillRun } from "./lib/leave-transfer";
+import { hasEnded, leaveTransfer, stopAgain, unstopped } from "./lib/leave-transfer";
 import { escapeAction } from "./lib/escape-action.mjs";
 import { earlyEvents } from "./lib/start-session.mjs";
 import SendView from "./components/SendView";
@@ -178,6 +178,7 @@ export default function App() {
   });
 
   function handleProgressEvent(event: ProgressEvent) {
+    if (event.type === "error" || event.type === "transferComplete") hasEnded(event.session_id);
     const fate = eventFate(transfer.phase, transfer.sessionId, event);
     if (fate === "keep") earlyEvents.keep(event);
     if (fate !== "apply") return;
@@ -278,10 +279,10 @@ export default function App() {
         </Switch>
         </div>
       </main>
-      <Show when={mayStillRun()}>
+      <Show when={unstopped().length > 0}>
         <p role="alert" class="px-6 py-3 text-sm text-center text-bad">
-          The transfer could not be stopped and may still be running.{" "}
-          <button class="underline" onClick={() => leaveTransfer()}>
+          A transfer could not be stopped and may still be running.{" "}
+          <button class="underline" onClick={() => stopAgain()}>
             Try again
           </button>
         </p>

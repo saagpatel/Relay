@@ -46,8 +46,6 @@ export interface TransferStore {
   progress: TransferProgress;
   summary: TransferSummary;
   error: string;
-  /** Cancelling did not arrive, so the transfer may still be running. */
-  stopFailed: boolean;
   connectionType: "direct" | "relay" | "other" | "negotiating";
   /** Key exchange of the connection; anything but "post_quantum" is shown as the older lock. */
   connectionLock: "post_quantum" | "classical" | "unknown";
@@ -82,7 +80,6 @@ export const [transfer, setTransfer] = createStore<TransferStore>({
   progress: { ...defaultProgress },
   summary: { ...defaultSummary },
   error: "",
-  stopFailed: false,
   connectionType: "negotiating",
   connectionLock: "unknown",
 });
@@ -99,7 +96,6 @@ export function resetTransfer() {
     progress: { ...defaultProgress },
     summary: { ...defaultSummary },
     error: "",
-    stopFailed: false,
     connectionType: "negotiating",
     connectionLock: "unknown",
   });

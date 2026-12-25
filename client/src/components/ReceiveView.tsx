@@ -6,7 +6,7 @@ import { formatBytes } from "../lib/format";
 import { useStartGuard } from "../lib/start-guard.mjs";
 import { startSession } from "../lib/start-session.mjs";
 import { acceptOffer } from "../lib/end-session.mjs";
-import { backend, cancelAbandoned, leaveTransfer } from "../lib/leave-transfer";
+import { backend, cancelAbandoned, couldNotStop, leaveTransfer } from "../lib/leave-transfer";
 import CodeInput from "./CodeInput";
 import FileList from "./FileList";
 
@@ -38,7 +38,7 @@ export default function ReceiveView() {
         ),
       {
         apply: (session) => setTransfer(session),
-        cancel: (id) => cancelAbandoned(id, "receiver"),
+        cancel: cancelAbandoned,
         fail: (e) => {
           setTransfer("phase", "error");
           setTransfer("error", String(e));
@@ -50,8 +50,9 @@ export default function ReceiveView() {
   async function handleAccept() {
     const sessionId = transfer.sessionId;
     const failed = await acceptOffer(sessionId, backend);
-    if (!failed || transfer.sessionId !== sessionId) return;
-    if (!failed.ended) return setTransfer("stopFailed", true);
+    if (!failed) return;
+    if (!failed.ended) return couldNotStop(sessionId);
+    if (transfer.sessionId !== sessionId) return;
     setTransfer("phase", "error");
     setTransfer("error", String(failed.error));
   }
