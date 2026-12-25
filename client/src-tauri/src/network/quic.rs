@@ -42,6 +42,21 @@ pub struct QuicEndpoint {
     no_shared_group: AtomicBool,
 }
 
+/// For the log: why a connection failed, without the words that the other side gave for it.
+pub(crate) fn kind(error: &quinn::ConnectionError) -> String {
+    use quinn::ConnectionError::*;
+    match error {
+        VersionMismatch => "no common QUIC version".into(),
+        TransportError(e) => format!("transport error {}", u64::from(e.code)),
+        ConnectionClosed(close) => format!("closed with code {}", u64::from(close.error_code)),
+        ApplicationClosed(close) => format!("closed by the app with code {}", close.error_code),
+        Reset => "reset".into(),
+        TimedOut => "timed out".into(),
+        LocallyClosed => "closed here".into(),
+        CidsExhausted => "no connection ids left".into(),
+    }
+}
+
 impl QuicEndpoint {
     /// Create a new QUIC endpoint bound to `0.0.0.0:{port}`.
     /// Use port 0 for OS-assigned. It rejects every incoming connection until
@@ -197,7 +212,7 @@ impl QuicEndpoint {
                     if e.to_string().contains("NoKxGroupsInCommon") {
                         self.no_shared_group.store(true, Ordering::SeqCst);
                     }
-                    warn!("rejected QUIC connection: {e}");
+                    warn!("rejected QUIC connection: {}", kind(&e));
                 }
             }
         }
@@ -280,7 +295,10 @@ impl QuicEndpoint {
                 e => AppError::Network(format!("connect: {e}")),
             })?
             .await
-            .map_err(|e| AppError::Network(format!("connection failed: {e}")))?;
+            .map_err(|e| {
+                warn!("QUIC connection failed: {}", kind(&e));
+                AppError::Network(format!("connection failed: {e}"))
+            })?;
 
         let group = negotiated_group(&conn);
         if self.lacks_required_lock(group) {
@@ -318,7 +336,8 @@ impl Drop for QuicEndpoint {
 }
 
 /// QUIC drops a connection after 30 quiet seconds. A person may take longer to
-/// press Accept, so an open connection sends a small packet now and then.
+/// press Accept, so an open connection sends a small packet now and then. The
+/// limits on a silent transfer are in `network/secure.rs`.
 fn keep_alive() -> Arc<quinn::TransportConfig> {
     let mut transport = quinn::TransportConfig::default();
     transport.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
@@ -450,5 +469,21 @@ impl ServerCertVerifier for PinnedServerVerifier {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.algorithms.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_reason_that_the_other_side_gives_is_not_logged() {
+        let reason = quinn::ApplicationClose {
+            error_code: 7u32.into(),
+            reason: b"no room for 198.51.100.7".as_slice().into(),
+        };
+        let error = quinn::ConnectionError::ApplicationClosed(reason);
+        assert!(error.to_string().contains("198.51.100.7"));
+        assert_eq!(kind(&error), "closed by the app with code 7");
     }
 }

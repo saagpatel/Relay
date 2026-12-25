@@ -10,8 +10,9 @@ use crate::crypto::spake::KeyExchange;
 use crate::network::lock::{KeyLock, KxPolicy};
 use crate::network::quic::QuicEndpoint;
 use crate::network::relay::RelayStream;
+use crate::network::secure::{source_wait, within, within_idle_limit};
 use crate::network::signaling::{PeerInfo, SignalingClient};
-use crate::network::transport::Transport;
+use crate::network::transport::{Route, Transport};
 use crate::transfer::code::TransferCode;
 use crate::transfer::progress::ProgressEvent;
 use crate::transfer::receiver;
@@ -98,20 +99,24 @@ pub async fn start_receive<R: Runtime>(
             cleanup_id.clone(),
         );
         let cancel_wait = cancel_token.clone();
-        let result = tokio::select! {
-            _ = cancel_wait.cancelled() => Err(crate::error::AppError::Cancelled),
-            result = run_receive_with_signaling(
-                receive_session_id, save_path, &code_clone, &server_url,
-                progress_tx.clone(), accept_rx, cancel_token, policy,
-            ) => result,
-        };
+        let transfer = run_receive_with_signaling(
+            receive_session_id,
+            save_path,
+            &code_clone,
+            &server_url,
+            progress_tx.clone(),
+            accept_rx,
+            cancel_token,
+            policy,
+        );
+        let result = crate::commands::transfer::until_cancelled(cancel_wait, transfer).await;
 
         match result {
             Ok(()) => {
                 info!("receive pipeline completed successfully");
             }
             Err(e) => {
-                error!("receive pipeline failed: {e}");
+                error!("receive pipeline failed: {}", e.kind());
                 app_handle2
                     .emit(
                         "transfer:progress",
@@ -145,6 +150,35 @@ pub async fn run_receive_with_signaling(
     cancel: tokio_util::sync::CancellationToken,
     policy: KxPolicy,
 ) -> Result<(), crate::error::AppError> {
+    run_receive_with_route(
+        session_id,
+        save_dir,
+        code,
+        server_url,
+        progress_tx,
+        accept_rx,
+        cancel,
+        policy,
+        Route::Auto,
+    )
+    .await
+}
+
+/// `run_receive_with_signaling` with an explicit route; `Route::RelayOnly`
+/// asks for the relay without trying a direct connection.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn run_receive_with_route(
+    session_id: String,
+    save_dir: PathBuf,
+    code: &str,
+    server_url: &str,
+    progress_tx: mpsc::UnboundedSender<ProgressEvent>,
+    accept_rx: oneshot::Receiver<bool>,
+    cancel: tokio_util::sync::CancellationToken,
+    policy: KxPolicy,
+    route: Route,
+) -> Result<(), crate::error::AppError> {
     progress_tx
         .send(ProgressEvent::StateChanged {
             session_id: session_id.clone(),
@@ -159,13 +193,18 @@ pub async fn run_receive_with_signaling(
     signaling.register("receiver", None).await?;
 
     // 3. Wait for sender to join
-    let peer_info = signaling.wait_for_peer().await?;
+    let peer_info = tokio::select! {
+        peer = signaling.wait_for_peer() => peer?,
+        // Nobody to tell. Leave at once, so that the code is free again.
+        _ = cancel.cancelled() => return Err(crate::error::AppError::Cancelled),
+    };
     info!("receive: sender discovered via signaling");
 
-    // 4. SPAKE2 key exchange
+    // 4. SPAKE2 key exchange. Both programs are there now, so from here on a
+    // silent network ends the attempt.
     let key_exchange = KeyExchange::new(code);
     let outbound = key_exchange.outbound_message().to_vec();
-    let peer_spake2 = signaling.exchange_spake2(&outbound).await?;
+    let peer_spake2 = within_idle_limit(signaling.exchange_spake2(&outbound)).await?;
     let encryption_key = key_exchange.finish(&peer_spake2)?;
     info!("receive: SPAKE2 key exchange complete");
 
@@ -173,13 +212,17 @@ pub async fn run_receive_with_signaling(
     let quic = QuicEndpoint::with_policy(0, policy).await?;
     // The sender's certificate fingerprint, authenticated by key confirmation;
     // the QUIC connection below accepts only that certificate.
-    let peer_fingerprint = signaling
-        .exchange_cert_fingerprint(&quic.cert_fingerprint(), &encryption_key)
-        .await?;
+    let peer_fingerprint = within_idle_limit(
+        signaling.exchange_cert_fingerprint(&quic.cert_fingerprint(), &encryption_key),
+    )
+    .await?;
     info!("receive: cert fingerprint exchange complete");
 
     // 6. Try QUIC connection to sender, fall back to relay on timeout/failure.
-    let peer_addr = resolve_peer_addr(&peer_info);
+    let peer_addr = match route {
+        Route::Auto => resolve_peer_addr(&peer_info),
+        Route::RelayOnly => Err(crate::error::AppError::Network("relay-only route".into())),
+    };
 
     let mut transport = match peer_addr {
         Ok(addr) => {
@@ -199,18 +242,21 @@ pub async fn run_receive_with_signaling(
 
                     announce_connection(&progress_tx, &session_id, "receive", false, lock);
 
-                    let (send, recv) = conn.accept_bi().await.map_err(|e| {
-                        crate::error::AppError::Network(format!("failed to accept stream: {e}"))
-                    })?;
+                    let (send, recv) = within(source_wait(), async {
+                        conn.accept_bi().await.map_err(|e| {
+                            crate::error::AppError::Network(format!("failed to accept stream: {e}"))
+                        })
+                    })
+                    .await?;
                     Transport::Direct { send, recv }
                 }
-                Ok(Err(e)) => {
+                Ok(Err(_)) => {
                     if policy.requires_post_quantum() {
-                        warn!("receive: QUIC connect failed: {e}; post-quantum lock required, no relay");
+                        warn!("receive: QUIC connect failed; post-quantum lock required, no relay");
                         signaling.disconnect().await.ok();
                         return Err(crate::error::AppError::PostQuantumRequired);
                     }
-                    warn!("receive: QUIC connect failed: {e}, falling back to relay");
+                    warn!("receive: QUIC connect failed, falling back to relay");
                     activate_relay(signaling, &progress_tx, &session_id).await?
                 }
                 Err(_) => {
@@ -226,15 +272,13 @@ pub async fn run_receive_with_signaling(
                 }
             }
         }
-        Err(e) => {
+        Err(_) => {
             if policy.requires_post_quantum() {
-                warn!(
-                    "receive: no usable peer address ({e}); post-quantum lock required, no relay"
-                );
+                warn!("receive: no usable peer address; post-quantum lock required, no relay");
                 signaling.disconnect().await.ok();
                 return Err(crate::error::AppError::PostQuantumRequired);
             }
-            warn!("receive: no usable peer address ({e}), going direct to relay");
+            warn!("receive: no usable peer address, going direct to relay");
             activate_relay(signaling, &progress_tx, &session_id).await?
         }
     };

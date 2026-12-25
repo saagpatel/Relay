@@ -202,8 +202,8 @@ impl SignalingClient {
                     let err_msg = msg.message.unwrap_or_else(|| "unknown error".into());
                     return Err(AppError::WebSocket(format!("server error: {err_msg}")));
                 }
-                other => {
-                    debug!("signaling: ignoring '{other}' while waiting for allocation");
+                _ => {
+                    debug!("signaling: ignoring another message while waiting for allocation");
                 }
             }
         }
@@ -225,8 +225,8 @@ impl SignalingClient {
                     let err_msg = msg.message.unwrap_or_else(|| "unknown error".into());
                     return Err(AppError::WebSocket(format!("server error: {err_msg}")));
                 }
-                other => {
-                    debug!("signaling: ignoring message type '{other}' while waiting for peer");
+                _ => {
+                    debug!("signaling: ignoring another message while waiting for peer");
                 }
             }
         }
@@ -270,8 +270,8 @@ impl SignalingClient {
                     let err_msg = msg.message.unwrap_or_else(|| "unknown error".into());
                     return Err(AppError::WebSocket(format!("server error: {err_msg}")));
                 }
-                other => {
-                    debug!("signaling: ignoring '{other}' during SPAKE2 exchange");
+                _ => {
+                    debug!("signaling: ignoring another message during SPAKE2 exchange");
                 }
             }
         }
@@ -361,8 +361,8 @@ impl SignalingClient {
                     let err_msg = msg.message.unwrap_or_else(|| "unknown error".into());
                     return Err(AppError::WebSocket(format!("server error: {err_msg}")));
                 }
-                other => {
-                    debug!("signaling: ignoring '{other}' during fingerprint exchange");
+                _ => {
+                    debug!("signaling: ignoring another message during fingerprint exchange");
                 }
             }
         }
@@ -426,8 +426,8 @@ impl SignalingClient {
                         "the other side left before the relay was ready".into(),
                     ));
                 }
-                other => {
-                    debug!("signaling: ignoring '{other}' while waiting for relay_active");
+                _ => {
+                    debug!("signaling: ignoring another message while waiting for relay_active");
                 }
             }
         }
@@ -447,8 +447,8 @@ impl SignalingClient {
                 let err_msg = msg.message.unwrap_or_else(|| "unknown error".into());
                 Err(AppError::WebSocket(format!("server error: {err_msg}")))
             }
-            other => {
-                debug!("signaling: got '{other}' instead of relay_request");
+            _ => {
+                debug!("signaling: got another message instead of relay_request");
                 Ok(RelaySignal::Other)
             }
         }
@@ -515,8 +515,7 @@ impl SignalingClient {
                         }
                     } else {
                         debug!(
-                            "signaling: protocol_version missing on '{}'; assuming legacy-compatible peer",
-                            msg.msg_type
+                            "signaling: protocol_version missing; assuming legacy-compatible peer"
                         );
                     }
                     return Ok(msg);
