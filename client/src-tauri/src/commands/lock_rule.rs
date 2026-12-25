@@ -16,19 +16,21 @@ const FILE: &str = ".relay-require-post-quantum";
 /// The folder of the rule, which the app is given once when it starts.
 pub struct RuleFolder(pub PathBuf);
 
-/// Off only when the disk does not find the file, and the folder was then read to its end without
-/// it. The disk is asked first, because on some disks a name in other letters is the same file.
-/// The names are read as well, because a folder that is gone does not have the file either. Any
-/// other error means that nobody knows, and then the lock is required.
+/// Off only when the disk does not find the file, before and after the folder was read to its end
+/// without it. The disk is asked because on some disks a name in other letters is the same file.
+/// The names are read because a folder that is gone does not have the file either. Any other error
+/// means that nobody knows, and then the lock is required.
 fn is_on(folder: &Path) -> bool {
-    match fs::symlink_metadata(folder.join(FILE)) {
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        _ => return true,
-    }
-    match fs::read_dir(folder) {
-        Ok(mut names) => !names.all(|entry| entry.is_ok_and(|e| e.file_name() != FILE)),
-        Err(_) => true,
-    }
+    let is_missing = || match fs::symlink_metadata(folder.join(FILE)) {
+        Err(error) => error.kind() == ErrorKind::NotFound,
+        Ok(_) => false,
+    };
+    let is_not_listed = || match fs::read_dir(folder) {
+        Ok(mut names) => names.all(|entry| entry.is_ok_and(|e| e.file_name() != FILE)),
+        Err(_) => false,
+    };
+    // The last look is for a disk that comes back in between.
+    !(is_missing() && is_not_listed() && is_missing())
 }
 
 /// Makes the empty file, or takes the one that is there, and writes it out for good. Windows
@@ -110,7 +112,7 @@ pub async fn set_require_post_quantum<R: Runtime>(
     let folder = folder.ok_or_else(|| format!("{FILE}: the home folder was not found"))?;
     tauri::async_runtime::spawn_blocking(move || switch(&folder, required))
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("{FILE}: {e}"))?
         .map_err(|e| e.to_string())
 }
 
@@ -192,6 +194,12 @@ mod tests {
         }
         rights(0o700);
         assert_eq!(is_on(dir.path()), !root);
+        // Now the names can be read, but nobody can ask for one of them.
+        let _ = fs::remove_file(dir.path().join(FILE));
+        rights(0o600);
+        assert_eq!(is_on(dir.path()), !root);
+        rights(0o700);
+        assert!(!is_on(dir.path()));
         // The same when it was off before.
         switch(dir.path(), false).unwrap();
         assert!(!is_on(dir.path()));
