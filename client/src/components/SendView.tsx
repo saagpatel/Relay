@@ -5,6 +5,7 @@ import { settings } from "../stores/settings";
 import { startSend } from "../lib/tauri-bridge";
 import { cancelTransfer } from "../lib/tauri-bridge";
 import { useStartGuard } from "../lib/start-guard.mjs";
+import { newSession } from "../lib/start-session.mjs";
 import CodeDisplay from "./CodeDisplay";
 import FileList from "./FileList";
 
@@ -54,7 +55,7 @@ export default function SendView() {
         return;
       }
       setTransfer("code", result.code);
-      setTransfer("sessionId", result.session_id);
+      setTransfer(newSession(result.session_id));
       setTransfer("senderPort", result.port);
       setTransfer("phase", "waiting");
     } catch (e) {

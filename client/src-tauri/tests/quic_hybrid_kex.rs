@@ -8,12 +8,12 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use relay_lib::network::lock::{KeyLock, KxRecorder};
+use relay_lib::network::lock::{KeyLock, KxPolicy, KxRecorder};
 use relay_lib::network::quic::{
     crypto_provider, fingerprint, QuicEndpoint, MAX_INCOMING_HANDSHAKES,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::aws_lc_rs::kx_group::{X25519, X25519MLKEM768};
+use rustls::crypto::aws_lc_rs::kx_group::{SECP384R1, X25519, X25519MLKEM768};
 use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, NamedGroup, SignatureScheme};
@@ -86,37 +86,17 @@ async fn relay_client_connects_to_with(
 }
 
 /// Two connects overlapping on one endpoint, one to a hybrid server and one to
-/// a classical-only server, each report their own lock.
+/// a classical-only server, each record their own group.
 #[tokio::test]
-async fn overlapping_connects_each_report_their_own_lock() {
-    let (hybrid, hybrid_fp) = server_with(X25519MLKEM768);
-    let (classical, classical_fp) = server_with(X25519);
-    let (hybrid_addr, classical_addr) = (
-        loopback(hybrid.local_addr().unwrap()),
-        loopback(classical.local_addr().unwrap()),
-    );
-    for server in [hybrid, classical] {
-        tokio::spawn(async move {
-            while let Some(incoming) = server.accept().await {
-                tokio::spawn(async move {
-                    let _ = incoming.await;
-                });
-            }
-        });
-    }
-    let endpoint = Arc::new(QuicEndpoint::new(0).await.unwrap());
+async fn overlapping_connects_each_record_their_own_group() {
+    let endpoint = QuicEndpoint::new(0).await.unwrap();
     for _ in 0..5 {
-        let (a, b) = (endpoint.clone(), endpoint.clone());
-        let hybrid_conn =
-            tokio::spawn(async move { a.connect_with_lock(hybrid_addr, hybrid_fp).await });
-        let classical_conn =
-            tokio::spawn(async move { b.connect_with_lock(classical_addr, classical_fp).await });
-        let (h, c) = (
-            hybrid_conn.await.unwrap().unwrap(),
-            classical_conn.await.unwrap().unwrap(),
+        let (hybrid, classical) = tokio::join!(
+            relay_client_connects_to_with(&endpoint, X25519MLKEM768),
+            relay_client_connects_to_with(&endpoint, X25519),
         );
-        assert_eq!(h.1, KeyLock::PostQuantum);
-        assert_eq!(c.1, KeyLock::Classical);
+        assert_eq!(hybrid, Some(NamedGroup::X25519MLKEM768));
+        assert_eq!(classical, Some(NamedGroup::X25519));
     }
 }
 
@@ -126,26 +106,17 @@ fn hybrid_group_is_offered_first() {
     assert_eq!(provider.kx_groups[0].name(), NamedGroup::X25519MLKEM768);
 }
 
-/// The receiver (QUIC client) completes a handshake with a server that
-/// accepts nothing but X25519MLKEM768.
+/// The receiver (QUIC client) connects to a server that accepts one group only,
+/// and records that group: the hybrid one, X25519 (a peer without ML-KEM), and
+/// one that is in neither half of the first offer, so the server asks again
+/// with a hello retry.
 #[tokio::test]
-async fn client_negotiates_hybrid_key_exchange() {
+async fn client_connects_and_records_the_group_that_completed() {
     let endpoint = QuicEndpoint::new(0).await.unwrap();
-    assert_eq!(
-        relay_client_connects_to_with(&endpoint, X25519MLKEM768).await,
-        Some(NamedGroup::X25519MLKEM768)
-    );
-}
-
-/// A peer without ML-KEM still connects over X25519, so mixed versions
-/// interoperate during an upgrade.
-#[tokio::test]
-async fn client_falls_back_to_x25519() {
-    let endpoint = QuicEndpoint::new(0).await.unwrap();
-    assert_eq!(
-        relay_client_connects_to_with(&endpoint, X25519).await,
-        Some(NamedGroup::X25519)
-    );
+    for group in [X25519MLKEM768, X25519, SECP384R1] {
+        let recorded = relay_client_connects_to_with(&endpoint, group).await;
+        assert_eq!(recorded, Some(group.name()));
+    }
 }
 
 #[derive(Debug)]
@@ -230,34 +201,33 @@ async fn relay_server_accepts_with(
     accept.await.unwrap()
 }
 
-/// A client with the wrong certificate finishes the hybrid key exchange and is
-/// then refused by the pin. The older client accepted after it is named by its
-/// own group, not by the refused one's.
+/// A client with the wrong certificate finishes its key exchange and is then
+/// refused by the pin. The client accepted after it is named by its own group,
+/// whichever of the two was hybrid, so the two cannot share a record.
 #[tokio::test]
 async fn a_refused_clients_group_is_not_given_to_the_next_one() {
-    let sender = QuicEndpoint::new(0).await.unwrap();
-    let (impostor, peer) = (self_signed(), self_signed());
-    sender.pin_peer(fingerprint(&peer.0)).unwrap();
-    let addr = loopback(sender.local_addr().unwrap());
-    let accept = tokio::spawn(async move {
-        tokio::time::timeout(Duration::from_secs(10), sender.accept_peer_with_group())
-            .await
-            .unwrap()
-            .unwrap()
-    });
+    for (refused, accepted) in [(X25519MLKEM768, X25519), (X25519, X25519MLKEM768)] {
+        let sender = QuicEndpoint::new(0).await.unwrap();
+        let (impostor, peer) = (self_signed(), self_signed());
+        sender.pin_peer(fingerprint(&peer.0)).unwrap();
+        let addr = loopback(sender.local_addr().unwrap());
+        let accept = tokio::spawn(async move { sender.accept_peer_with_group().await.unwrap() });
 
-    // The impostor's own side may finish before the refusal reaches it; wait
-    // until the refusal closes the connection.
-    let hybrid = client_with(X25519MLKEM768, &impostor);
-    if let Ok(conn) = hybrid.connect(addr, "relay.local").unwrap().await {
+        be_refused(&client_with(refused, &impostor), addr).await;
+        assert!(!accept.is_finished(), "the impostor was accepted");
+
+        let right = client_with(accepted, &peer);
+        let _conn = right.connect(addr, "relay.local").unwrap().await;
+        let (_accepted, group) = accept.await.unwrap();
+        assert_eq!(group, Some(accepted.name()));
+    }
+}
+
+/// Connect and wait for the refusal: the client's own side may finish first.
+async fn be_refused(client: &quinn::Endpoint, addr: SocketAddr) {
+    if let Ok(conn) = client.connect(addr, "relay.local").unwrap().await {
         conn.closed().await;
     }
-    assert!(!accept.is_finished(), "the impostor was accepted");
-
-    let classical = client_with(X25519, &peer);
-    let _conn = classical.connect(addr, "relay.local").unwrap().await;
-    let (_accepted, group) = accept.await.unwrap();
-    assert_eq!(group, Some(NamedGroup::X25519));
 }
 
 /// Strangers who fail the pin cannot make an endpoint take handshakes without
@@ -272,9 +242,7 @@ async fn an_endpoint_takes_a_limited_number_of_incoming_handshakes() {
 
     let stranger = client_with(X25519, &impostor);
     for _ in 0..MAX_INCOMING_HANDSHAKES {
-        if let Ok(conn) = stranger.connect(addr, "relay.local").unwrap().await {
-            conn.closed().await;
-        }
+        be_refused(&stranger, addr).await;
     }
     let right = client_with(X25519, &peer);
     assert!(right.connect(addr, "relay.local").unwrap().await.is_err());
@@ -282,42 +250,75 @@ async fn an_endpoint_takes_a_limited_number_of_incoming_handshakes() {
     accept.abort();
 }
 
-/// On the connecting side: a hybrid server that fails the pin leaves
-/// nothing behind for the next connection.
+/// First packets whose sender never answers the retry (a forged address) are
+/// not counted: far more of them than the limit, and the right peer connects.
+#[tokio::test]
+async fn first_packets_from_forged_addresses_do_not_use_up_the_limit() {
+    let sender = QuicEndpoint::new(0).await.unwrap();
+    let peer = self_signed();
+    sender.pin_peer(fingerprint(&peer.0)).unwrap();
+    let addr = loopback(sender.local_addr().unwrap());
+    let accept = tokio::spawn(async move { sender.accept_peer().await.unwrap() });
+
+    // Catch a real first packet, then replay it without ever answering.
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = client_with(X25519, &peer);
+    let _dead_end = client.connect(socket.local_addr().unwrap(), "relay.local");
+    let (mut first, mut reply) = ([0; 2048], [0; 2048]);
+    let (len, _) = socket.recv_from(&mut first).await.unwrap();
+    let forger = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    for _ in 0..MAX_INCOMING_HANDSHAKES * 2 {
+        forger.send_to(&first[..len], addr).await.unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(5), forger.recv(&mut reply)).await;
+        answer.expect("no retry came").unwrap();
+    }
+    let right = client.connect(addr, "relay.local").unwrap().await;
+    right.expect("the right peer was shut out");
+    accept.await.unwrap();
+}
+
+/// On the connecting side: a server that fails the pin leaves nothing behind
+/// for the next connection, whichever of the two was hybrid.
 #[tokio::test]
 async fn a_refused_servers_group_is_not_given_to_the_next_one() {
-    let endpoint = QuicEndpoint::new(0).await.unwrap();
-    let (server, _) = server_with(X25519MLKEM768);
-    let addr = loopback(server.local_addr().unwrap());
-    tokio::spawn(async move {
-        if let Some(incoming) = server.accept().await {
-            let _ = incoming.await;
-        }
-    });
-    assert!(endpoint.connect_with_group(addr, [0; 32]).await.is_err());
+    for (refused, accepted) in [(X25519MLKEM768, X25519), (X25519, X25519MLKEM768)] {
+        let endpoint = QuicEndpoint::new(0).await.unwrap();
+        let (server, _) = server_with(refused);
+        let addr = loopback(server.local_addr().unwrap());
+        tokio::spawn(async move {
+            if let Some(incoming) = server.accept().await {
+                let _ = incoming.await;
+            }
+        });
+        assert!(endpoint.connect_with_group(addr, [0; 32]).await.is_err());
+        let group = relay_client_connects_to_with(&endpoint, accepted).await;
+        assert_eq!(group, Some(accepted.name()));
+    }
+}
+
+/// An endpoint held to the older lock cannot reach a hybrid-only server.
+#[tokio::test]
+async fn a_classical_only_endpoint_never_uses_the_hybrid_group() {
+    let old = QuicEndpoint::with_policy(0, KxPolicy::ClassicalOnly);
+    let old = old.await.unwrap();
     assert_eq!(
-        relay_client_connects_to_with(&endpoint, X25519).await,
-        Some(NamedGroup::X25519)
+        relay_client_connects_to_with(&old, X25519MLKEM768).await,
+        None
     );
-}
-
-/// The sender (QUIC server) completes a handshake with a pinned client that
-/// offers nothing but X25519MLKEM768.
-#[tokio::test]
-async fn server_negotiates_hybrid_key_exchange() {
-    let sender = QuicEndpoint::new(0).await.unwrap();
-    let (group, _sender) =
-        relay_server_accepts_with(sender, X25519MLKEM768, Duration::from_secs(5)).await;
-    assert_eq!(group, Some(NamedGroup::X25519MLKEM768));
-}
-
-/// A classical-only client still connects to the sender, and the sender
-/// records the older lock rather than the new one.
-#[tokio::test]
-async fn server_records_x25519_fallback() {
-    let sender = QuicEndpoint::new(0).await.unwrap();
-    let (group, _sender) = relay_server_accepts_with(sender, X25519, Duration::from_secs(5)).await;
+    let group = relay_client_connects_to_with(&old, X25519).await;
     assert_eq!(group, Some(NamedGroup::X25519));
+}
+
+/// The sender (QUIC server) accepts a pinned client that offers only the hybrid
+/// group, and one that offers only X25519, and records which it was.
+#[tokio::test]
+async fn server_accepts_and_records_the_group_that_completed() {
+    for group in [X25519MLKEM768, X25519] {
+        let sender = QuicEndpoint::new(0).await.unwrap();
+        let (recorded, _sender) =
+            relay_server_accepts_with(sender, group, Duration::from_secs(5)).await;
+        assert_eq!(recorded, Some(group.name()));
+    }
 }
 
 /// Two Relay endpoints agree on the new lock, and both ends record it.
@@ -428,8 +429,8 @@ async fn strict_server_accepts_a_hybrid_client() {
     assert!(!strict.refused_older_lock());
 }
 
-/// Blocking the new lock on purpose: with only X25519 allowed on the peer,
-/// Relay never reports the post-quantum lock.
+/// Only the hybrid group reads as post-quantum. Any other group, or no record
+/// at all, reads as the older lock, and so does every relayed transfer.
 #[test]
 fn no_record_is_never_post_quantum() {
     assert_eq!(KeyLock::from_group(None), KeyLock::Classical);

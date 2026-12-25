@@ -1,30 +1,49 @@
-import { createSignal, Show } from "solid-js";
+import { createSignal, onCleanup, Show } from "solid-js";
 import { transfer, setTransfer, resetTransfer } from "../stores/transfer";
 import { settings } from "../stores/settings";
 import { startReceive, acceptTransfer } from "../lib/tauri-bridge";
 import { cancelTransfer } from "../lib/tauri-bridge";
 import { formatBytes } from "../lib/format";
+import { useStartGuard } from "../lib/start-guard.mjs";
+import { startSession } from "../lib/start-session.mjs";
 import CodeInput from "./CodeInput";
 import FileList from "./FileList";
 
 export default function ReceiveView() {
   const [saveDir, setSaveDir] = createSignal("");
 
+  // Cancel, Escape or Settings while start_receive is in flight make its
+  // answer stale: that session is cancelled instead of shown.
+  const guard = useStartGuard();
+  onCleanup(() => {
+    // Settings opened mid-start: come back to the code, not to a spinner
+    // that waits for a session nobody started.
+    if (transfer.phase === "connecting" && !transfer.sessionId) {
+      setTransfer("phase", "entering-code");
+    }
+  });
+
   async function handleCodeSubmit(code: string) {
     setTransfer("phase", "connecting");
-    try {
-      const dir = saveDir() || settings.defaultSaveDir || "/tmp/relay-received";
-      const sessionId = await startReceive(
-        code,
-        dir,
-        settings.signalServerUrl || undefined,
-        settings.requirePostQuantum
-      );
-      setTransfer("sessionId", sessionId);
-    } catch (e) {
-      setTransfer("phase", "error");
-      setTransfer("error", String(e));
-    }
+    const dir = saveDir() || settings.defaultSaveDir || "/tmp/relay-received";
+    await startSession(
+      guard,
+      () =>
+        startReceive(
+          code,
+          dir,
+          settings.signalServerUrl || undefined,
+          settings.requirePostQuantum
+        ),
+      {
+        apply: (session) => setTransfer(session),
+        cancel: cancelTransfer,
+        fail: (e) => {
+          setTransfer("phase", "error");
+          setTransfer("error", String(e));
+        },
+      }
+    );
   }
 
   async function handleAccept(accept: boolean) {
@@ -73,6 +92,7 @@ export default function ReceiveView() {
           <button
             class="text-sm text-muted hover:text-fg transition-colors"
             onClick={async () => {
+              guard.invalidate();
               if (transfer.sessionId) await cancelTransfer(transfer.sessionId).catch(() => undefined);
               resetTransfer();
             }}
