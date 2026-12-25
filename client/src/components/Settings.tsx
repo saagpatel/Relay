@@ -1,11 +1,7 @@
-import { Show, createSignal, onCleanup } from "solid-js";
-import {
-  settings,
-  requirePostQuantumNow,
-  setRequirePostQuantum,
-  updateSetting,
-} from "../stores/settings";
-import { watchRequirePostQuantum } from "../lib/require-post-quantum.mjs";
+import { Show, createSignal, onCleanup, onMount } from "solid-js";
+import { settings, updateSetting } from "../stores/settings";
+import { getRequirePostQuantum, setRequirePostQuantum } from "../lib/tauri-bridge";
+import { lockRule } from "../lib/lock-rule.mjs";
 
 interface Props {
   onClose: () => void;
@@ -13,9 +9,18 @@ interface Props {
 
 export default function Settings(props: Props) {
   const [saveFailed, setSaveFailed] = createSignal(false);
-  // Show what is stored now, also when another copy changes it while this is open.
-  requirePostQuantumNow();
-  onCleanup(watchRequirePostQuantum(window, () => void requirePostQuantumNow()));
+  // Not to be used before it shows what is saved.
+  const [known, setKnown] = createSignal(false);
+  let box!: HTMLInputElement;
+  const rule = lockRule({ get: getRequirePostQuantum, set: setRequirePostQuantum }, (required) => {
+    box.checked = required;
+    setKnown(true);
+  });
+  const refresh = () => void rule.refresh();
+  onMount(refresh);
+  // Another open copy of Relay may have changed it.
+  window.addEventListener("focus", refresh);
+  onCleanup(() => window.removeEventListener("focus", refresh));
 
   return (
     <div class="w-full max-w-md space-y-6">
@@ -59,13 +64,9 @@ export default function Settings(props: Props) {
           <label class="flex items-center gap-2 text-sm">
             <input
               type="checkbox"
-              checked={settings.requirePostQuantum}
-              onChange={(e) => {
-                const wanted = e.currentTarget.checked;
-                const saved = setRequirePostQuantum(wanted);
-                if (!saved) e.currentTarget.checked = requirePostQuantumNow();
-                setSaveFailed(!saved);
-              }}
+              ref={box}
+              disabled={!known()}
+              onChange={async () => setSaveFailed(!(await rule.change(box.checked)))}
             />
             Require post-quantum lock
           </label>
