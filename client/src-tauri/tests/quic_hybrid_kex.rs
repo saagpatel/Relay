@@ -8,10 +8,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use relay_lib::network::lock::{KeyLock, KxPolicy, KxRecorder};
-use relay_lib::network::quic::{
-    crypto_provider, fingerprint, QuicEndpoint, MAX_INCOMING_HANDSHAKES,
-};
+use relay_lib::network::lock::{KeyLock, KxPolicy};
+use relay_lib::network::quic::{crypto_provider, fingerprint, QuicEndpoint};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::aws_lc_rs::kx_group::{SECP384R1, X25519, X25519MLKEM768};
 use rustls::crypto::{CryptoProvider, SupportedKxGroup};
@@ -217,10 +215,27 @@ async fn a_refused_clients_group_is_not_given_to_the_next_one() {
         assert!(!accept.is_finished(), "the impostor was accepted");
 
         let right = client_with(accepted, &peer);
-        let _conn = right.connect(addr, "relay.local").unwrap().await;
-        let (_accepted, group) = accept.await.unwrap();
-        assert_eq!(group, Some(accepted.name()));
+        assert_eq!(accepted_group(&right, addr, accept).await, accepted.name());
     }
+}
+
+/// Connect the right client and wait for the server to name the group. Neither
+/// side may fail or hang, and the client's connection stays open until then.
+async fn accepted_group(
+    client: &quinn::Endpoint,
+    addr: SocketAddr,
+    accept: tokio::task::JoinHandle<(quinn::Connection, Option<NamedGroup>)>,
+) -> NamedGroup {
+    let limit = Duration::from_secs(5);
+    let connecting = client.connect(addr, "relay.local").unwrap();
+    let conn = tokio::time::timeout(limit, connecting).await;
+    let conn = conn
+        .expect("the right client's handshake hung")
+        .expect("the right client was refused");
+    let accepted = tokio::time::timeout(limit, accept).await;
+    let (_accepted, group) = accepted.expect("the server never accepted it").unwrap();
+    drop(conn);
+    group.expect("no group recorded")
 }
 
 /// Connect and wait for the refusal: the client's own side may finish first.
@@ -230,51 +245,24 @@ async fn be_refused(client: &quinn::Endpoint, addr: SocketAddr) {
     }
 }
 
-/// Strangers who fail the pin cannot make an endpoint take handshakes without
-/// end: past the limit even the right certificate is refused.
+/// Failed attempts use nothing up: after many strangers who fail the pin, the
+/// pinned peer still connects directly and gets the new lock.
 #[tokio::test]
-async fn an_endpoint_takes_a_limited_number_of_incoming_handshakes() {
+async fn many_failed_attempts_do_not_shut_out_the_pinned_peer() {
     let sender = QuicEndpoint::new(0).await.unwrap();
     let (impostor, peer) = (self_signed(), self_signed());
     sender.pin_peer(fingerprint(&peer.0)).unwrap();
     let addr = loopback(sender.local_addr().unwrap());
-    let accept = tokio::spawn(async move { sender.accept_peer().await.map(|_| ()) });
+    let accept = tokio::spawn(async move { sender.accept_peer_with_group().await.unwrap() });
 
     let stranger = client_with(X25519, &impostor);
-    for _ in 0..MAX_INCOMING_HANDSHAKES {
+    for _ in 0..100 {
         be_refused(&stranger, addr).await;
     }
-    let right = client_with(X25519, &peer);
-    assert!(right.connect(addr, "relay.local").unwrap().await.is_err());
-    assert!(!accept.is_finished());
-    accept.abort();
-}
-
-/// First packets whose sender never answers the retry (a forged address) are
-/// not counted: far more of them than the limit, and the right peer connects.
-#[tokio::test]
-async fn first_packets_from_forged_addresses_do_not_use_up_the_limit() {
-    let sender = QuicEndpoint::new(0).await.unwrap();
-    let peer = self_signed();
-    sender.pin_peer(fingerprint(&peer.0)).unwrap();
-    let addr = loopback(sender.local_addr().unwrap());
-    let accept = tokio::spawn(async move { sender.accept_peer().await.unwrap() });
-
-    // Catch a real first packet, then replay it without ever answering.
-    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let client = client_with(X25519, &peer);
-    let _dead_end = client.connect(socket.local_addr().unwrap(), "relay.local");
-    let (mut first, mut reply) = ([0; 2048], [0; 2048]);
-    let (len, _) = socket.recv_from(&mut first).await.unwrap();
-    let forger = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    for _ in 0..MAX_INCOMING_HANDSHAKES * 2 {
-        forger.send_to(&first[..len], addr).await.unwrap();
-        let answer = tokio::time::timeout(Duration::from_secs(5), forger.recv(&mut reply)).await;
-        answer.expect("no retry came").unwrap();
-    }
-    let right = client.connect(addr, "relay.local").unwrap().await;
-    right.expect("the right peer was shut out");
-    accept.await.unwrap();
+    assert!(!accept.is_finished(), "a stranger was accepted");
+    let right = client_with(X25519MLKEM768, &peer);
+    let group = accepted_group(&right, addr, accept).await;
+    assert_eq!(group, NamedGroup::X25519MLKEM768);
 }
 
 /// On the connecting side: a server that fails the pin leaves nothing behind
@@ -404,7 +392,6 @@ fn no_record_is_never_post_quantum() {
         KeyLock::from_group(Some(NamedGroup::X25519MLKEM768)),
         KeyLock::PostQuantum
     );
-    assert_eq!(KxRecorder::default().lock(), KeyLock::Classical);
     assert_eq!(KeyLock::Classical.describe(false), "Direct, older lock");
     assert_eq!(
         KeyLock::PostQuantum.describe(false),

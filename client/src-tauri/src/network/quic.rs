@@ -1,5 +1,4 @@
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use quinn::{Connection, Endpoint, ServerConfig};
@@ -12,15 +11,7 @@ use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 use crate::error::{AppError, AppResult};
-use crate::network::lock::{recording_provider, KeyLock, KxPolicy, KxRecorder};
-
-/// How many incoming handshakes one endpoint takes in its lifetime. The real
-/// peer needs one. A stranger who reaches the port can start handshakes that
-/// fail the pin, and each leaves a little memory behind (see
-/// `recording_provider`), so past this many the endpoint refuses them all. The
-/// right peer is then refused too and goes to the relay, with the older lock.
-/// Only addresses that answered a retry count, so forged ones cannot do this.
-pub const MAX_INCOMING_HANDSHAKES: u64 = 32;
+use crate::network::lock::{self, negotiated_group, recording_provider, KeyLock, KxPolicy};
 
 /// SHA-256 of a DER certificate: what peers exchange during key confirmation.
 pub fn fingerprint(cert: &CertificateDer<'_>) -> [u8; 32] {
@@ -45,8 +36,6 @@ pub struct QuicEndpoint {
     expected_client: Arc<RwLock<Option<[u8; 32]>>>,
     /// Which key-exchange groups this endpoint offers and accepts.
     policy: KxPolicy,
-    /// Incoming connections seen so far (see `MAX_INCOMING_HANDSHAKES`).
-    incoming_seen: AtomicU64,
 }
 
 impl QuicEndpoint {
@@ -73,14 +62,26 @@ impl QuicEndpoint {
         let cert_fingerprint = fingerprint(&cert_der);
 
         let expected_client = Arc::new(RwLock::new(None));
-        // quinn needs a config to listen with. Every handshake gets its own in
-        // `accept_peer_with_group`, so this one's record is never read.
-        let (listen_config, _) = server_config(&cert_der, &key_der, &expected_client, policy)?;
+        let provider = Arc::new(recording_provider(policy));
+        let server_crypto = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| AppError::Crypto(format!("server TLS versions: {e}")))?
+            .with_client_cert_verifier(Arc::new(PinnedClientVerifier {
+                expected: expected_client.clone(),
+                algorithms: algorithms(),
+            }))
+            .with_single_cert(vec![cert_der.clone()], key_der.clone_key().into())
+            .map_err(|e| AppError::Crypto(format!("server TLS config: {e}")))?;
+
+        let server_config = ServerConfig::with_crypto(
+            lock::server_config(server_crypto)
+                .map_err(|e| AppError::Crypto(format!("QUIC server config: {e}")))?,
+        );
 
         let addr: SocketAddr = format!("0.0.0.0:{port}")
             .parse()
             .map_err(|e| AppError::Network(format!("bad bind address: {e}")))?;
-        let endpoint = Endpoint::server(listen_config, addr)
+        let endpoint = Endpoint::server(server_config, addr)
             .map_err(|e| AppError::Network(format!("failed to bind QUIC endpoint: {e}")))?;
 
         info!(
@@ -97,7 +98,6 @@ impl QuicEndpoint {
             cert_fingerprint,
             expected_client,
             policy,
-            incoming_seen: AtomicU64::new(0),
         })
     }
 
@@ -126,8 +126,8 @@ impl QuicEndpoint {
     }
 
     /// Like `accept_peer`, and names the key-exchange group that secured the
-    /// connection. Each handshake has its own record, so a rejected or
-    /// overlapping one cannot be mistaken for this one.
+    /// connection. The record is part of the connection, so a rejected or
+    /// overlapping handshake cannot be mistaken for this one.
     pub async fn accept_peer_with_group(&self) -> AppResult<(Connection, Option<NamedGroup>)> {
         loop {
             let incoming = self
@@ -136,42 +136,16 @@ impl QuicEndpoint {
                 .await
                 .ok_or_else(|| AppError::Network("endpoint closed".into()))?;
             let remote = incoming.remote_address();
-            // A forged address never answers this, so it costs nothing here.
-            if !incoming.remote_address_validated() {
-                incoming.retry().ok();
-                continue;
-            }
-            // Counted before anything is made for this handshake.
-            let seen = self.incoming_seen.fetch_add(1, Ordering::SeqCst);
-            if seen >= MAX_INCOMING_HANDSHAKES {
-                if seen == MAX_INCOMING_HANDSHAKES {
-                    warn!("too many incoming QUIC handshakes; refusing any more");
-                }
-                incoming.refuse();
-                continue;
-            }
-            let (config, record) = server_config(
-                &self.cert_der,
-                &self.key_der,
-                &self.expected_client,
-                self.policy,
-            )?;
-            let accepted = match incoming.accept_with(Arc::new(config)) {
-                Ok(connecting) => connecting.await,
-                Err(e) => Err(e),
-            };
-            match accepted {
+            match incoming.await {
                 Ok(conn) => {
-                    let group = record.group();
+                    let group = negotiated_group(&conn);
                     info!(
                         "accepted pinned QUIC connection from {} ({group:?})",
                         conn.remote_address()
                     );
                     return Ok((conn, group));
                 }
-                Err(e) => {
-                    warn!("rejected QUIC connection from {remote}: {e}");
-                }
+                Err(e) => warn!("rejected QUIC connection from {remote}: {e}"),
             }
         }
     }
@@ -199,13 +173,13 @@ impl QuicEndpoint {
     }
 
     /// Like `connect`, and names the key-exchange group that secured the
-    /// connection, from a record that belongs to this handshake alone.
+    /// connection, from the record in that connection alone.
     pub async fn connect_with_group(
         &self,
         addr: SocketAddr,
         peer_fingerprint: [u8; 32],
     ) -> AppResult<(Connection, Option<NamedGroup>)> {
-        let (provider, record) = recording_provider(self.policy);
+        let provider = Arc::new(recording_provider(self.policy));
         let client_crypto = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|e| AppError::Crypto(format!("client TLS versions: {e}")))?
@@ -220,10 +194,10 @@ impl QuicEndpoint {
             )
             .map_err(|e| AppError::Crypto(format!("client TLS config: {e}")))?;
 
-        let client_config = quinn::ClientConfig::new(Arc::new(
-            quinn::crypto::rustls::QuicClientConfig::try_from(client_crypto)
+        let client_config = quinn::ClientConfig::new(
+            lock::client_config(client_crypto)
                 .map_err(|e| AppError::Crypto(format!("QUIC client config: {e}")))?,
-        ));
+        );
 
         let conn = self
             .endpoint
@@ -232,7 +206,7 @@ impl QuicEndpoint {
             .await
             .map_err(|e| AppError::Network(format!("connection failed: {e}")))?;
 
-        let group = record.group();
+        let group = negotiated_group(&conn);
         info!("connected to pinned peer at {addr} ({group:?})");
         Ok((conn, group))
     }
@@ -261,30 +235,6 @@ impl Drop for QuicEndpoint {
         // The connection should drain naturally via QUIC's protocol.
         self.endpoint.close(0u32.into(), b"done");
     }
-}
-
-/// A server config for one handshake, and the record of its key exchange.
-fn server_config(
-    cert: &CertificateDer<'static>,
-    key: &PrivatePkcs8KeyDer<'static>,
-    expected_client: &Arc<RwLock<Option<[u8; 32]>>>,
-    policy: KxPolicy,
-) -> AppResult<(ServerConfig, KxRecorder)> {
-    let (provider, record) = recording_provider(policy);
-    let crypto = rustls::ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|e| AppError::Crypto(format!("server TLS versions: {e}")))?
-        .with_client_cert_verifier(Arc::new(PinnedClientVerifier {
-            expected: expected_client.clone(),
-            algorithms: algorithms(),
-        }))
-        .with_single_cert(vec![cert.clone()], key.clone_key().into())
-        .map_err(|e| AppError::Crypto(format!("server TLS config: {e}")))?;
-    let config = ServerConfig::with_crypto(Arc::new(
-        quinn::crypto::rustls::QuicServerConfig::try_from(crypto)
-            .map_err(|e| AppError::Crypto(format!("QUIC server config: {e}")))?,
-    ));
-    Ok((config, record))
 }
 
 /// The rustls provider behind every QUIC handshake, on both sides.
