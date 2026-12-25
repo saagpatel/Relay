@@ -7,6 +7,7 @@
 // Wire format: same as QUIC — 4-byte big-endian length prefix + sealed frame
 // (network/secure.rs). The relay only ever sees ciphertext.
 
+use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tracing::debug;
@@ -17,6 +18,9 @@ use crate::error::{AppError, AppResult};
 pub type WsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+pub(crate) type RelaySend<'a> = SplitSink<&'a mut WsStream, Message>;
+pub(crate) type RelayRecv<'a> = SplitStream<&'a mut WsStream>;
+
 /// A relay stream wrapping a WebSocket for peer-to-peer message exchange.
 pub struct RelayStream {
     ws: WsStream,
@@ -26,6 +30,11 @@ impl RelayStream {
     /// Wrap an existing WebSocket connection as a relay stream.
     pub fn new(ws: WsStream) -> Self {
         Self { ws }
+    }
+
+    /// Borrow the two directions separately, to use them at the same time.
+    pub(crate) fn halves(&mut self) -> (RelaySend<'_>, RelayRecv<'_>) {
+        (&mut self.ws).split()
     }
 
     /// Send one sealed frame as a binary WebSocket message.
@@ -45,7 +54,7 @@ impl RelayStream {
     }
 }
 
-async fn send_to(
+pub(crate) async fn send_to(
     sink: &mut (impl Sink<Message, Error = WsError> + Unpin),
     payload: Vec<u8>,
 ) -> AppResult<()> {
@@ -60,7 +69,7 @@ async fn send_to(
         .map_err(|e| lost("send", e))
 }
 
-async fn recv_from(
+pub(crate) async fn recv_from(
     stream: &mut (impl Stream<Item = Result<Message, WsError>> + Unpin),
 ) -> AppResult<Vec<u8>> {
     loop {

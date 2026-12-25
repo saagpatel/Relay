@@ -13,9 +13,11 @@ use std::time::Duration;
 
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 
+use tokio::time::Instant;
+
 use crate::crypto::session_keys::{Role, SessionKeys};
 use crate::error::{AppError, AppResult};
-use crate::network::transport::Transport;
+use crate::network::transport::{Transport, TransportRecv, TransportSend};
 use crate::protocol::messages::PeerMessage;
 
 const FRAME_AAD: &[u8] = b"relay/3.0.0 frame";
@@ -78,8 +80,8 @@ pub struct SecureChannel<'a> {
     opening: Direction,
 }
 
-/// The key and the frame counter of one direction. They only ever
-/// move together.
+/// The key and the frame counter of one direction. They only ever move
+/// together, whichever half of a channel uses them.
 struct Direction {
     key: LessSafeKey,
     seq: u64,
@@ -155,6 +157,20 @@ impl<'a> SecureChannel<'a> {
         self.opening.open(frame)
     }
 
+    /// Borrow sending and receiving separately, to do both at the same time.
+    pub(crate) fn split(&mut self) -> (SecureSend<'_>, SecureRecv<'_>) {
+        let (transport_send, transport_recv) = self.transport.halves();
+        let send = SecureSend {
+            transport: transport_send,
+            sealing: &mut self.sealing,
+        };
+        let recv = SecureRecv {
+            transport: transport_recv,
+            opening: &mut self.opening,
+        };
+        (send, recv)
+    }
+
     /// Throw away what still arrives until the other side closes or `limit` is
     /// over. Closing at once, with data unread, could cut off our last message.
     pub async fn linger(&mut self, limit: Duration) {
@@ -164,6 +180,47 @@ impl<'a> SecureChannel<'a> {
 
     pub async fn finish_send(&mut self) -> AppResult<()> {
         within_idle_limit(self.transport.finish_send()).await
+    }
+}
+
+/// The sending half of a channel. It has no time limit of its own: the
+/// receiving half watches both directions (`recv_until`).
+pub(crate) struct SecureSend<'a> {
+    transport: TransportSend<'a>,
+    sealing: &'a mut Direction,
+}
+
+impl SecureSend<'_> {
+    pub(crate) async fn send(&mut self, msg: &PeerMessage) -> AppResult<()> {
+        let frame = self.sealing.seal(msg)?;
+        self.transport.send_frame(frame).await
+    }
+}
+
+/// The receiving half of a channel.
+pub(crate) struct SecureRecv<'a> {
+    transport: TransportRecv<'a>,
+    opening: &'a mut Direction,
+}
+
+impl SecureRecv<'_> {
+    /// Receive the next message, or give up at `deadline`. The deadline is asked
+    /// again when it passes, so progress in the other direction can move it. The
+    /// read itself is never interrupted before that.
+    pub(crate) async fn recv_until(
+        &mut self,
+        deadline: impl Fn() -> Instant,
+    ) -> AppResult<PeerMessage> {
+        let read = self.transport.recv_frame();
+        tokio::pin!(read);
+        let frame = loop {
+            match tokio::time::timeout_at(deadline(), &mut read).await {
+                Ok(frame) => break frame?,
+                Err(_) if deadline() > Instant::now() => {}
+                Err(_) => return Err(AppError::IdleTimeout(idle_limit().as_secs().max(1))),
+            }
+        };
+        self.opening.open(frame)
     }
 }
 
