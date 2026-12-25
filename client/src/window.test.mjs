@@ -47,6 +47,8 @@ async function openRelay() {
   const calls = [];
   /** Commands that fail, by name. */
   const refused = new Set();
+  /** Commands whose answer waits for a promise. */
+  const late = new Map();
   let progress;
   const answers = {
     start_send: { code: "7-cabin-crane", session_id: "s1", port: 5000 },
@@ -60,6 +62,7 @@ async function openRelay() {
       if (command === "plugin:event|listen") progress = callbacks[args.handler];
       // Copied, because objects of another window never count as equal here.
       else calls.push([command, { ...args }]);
+      if (late.has(command)) await late.get(command);
       if (refused.has(command)) throw new Error(`${command} refused`);
       return answers[command] ?? null;
     },
@@ -78,6 +81,7 @@ async function openRelay() {
     document,
     calls,
     refused,
+    late,
     find: (selector) => document.querySelector(selector),
     field: (name) => document.querySelector(`input[aria-label="${name}"]`),
     options: () => [...document.querySelectorAll('[role="option"]')],
@@ -322,3 +326,33 @@ test("an error ends a transfer for good, whatever older event comes after it", a
   await relay.emit("transferProgress", progressAt(10));
   assert.ok(relay.has("Transfer Failed"));
 });
+
+for (const [who, command, begin, shown] of [
+  ["receiving", "start_receive", enterCode, "Connecting to sender..."],
+  [
+    "sending",
+    "start_send",
+    async (relay) => {
+      for (const name of ["Send", "Select Files", "Start Sending"]) await relay.press(name);
+    },
+    "Waiting for receiver...",
+  ],
+]) {
+  test(`${who}: a start that was left early and cannot be cancelled comes back`, async () => {
+    const relay = await openRelay();
+    let answer;
+    relay.late.set(command, new Promise((resolve) => (answer = resolve)));
+    relay.refused.add("cancel_transfer");
+    await begin(relay);
+    await relay.key("Escape");
+    assert.ok(!relay.has(shown));
+    answer();
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    assert.ok(relay.has(shown));
+    assert.match(relay.find('[role="alert"]').textContent, /could not be stopped/);
+    relay.refused.clear();
+    await relay.press("Try again");
+    assert.ok(!relay.has(shown));
+    assert.equal(relay.find('[role="alert"]'), null);
+  });
+}
