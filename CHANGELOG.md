@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- The server can tell clients their outside address over UDP, in the standard STUN format. Off unless `RELAY_STUN_ADDR` is set. No client uses it yet.
+
 ### Security
 
 - QUIC key exchange is now hybrid post-quantum: the TLS 1.3 provider moved from ring to aws-lc-rs, which offers X25519MLKEM768 first and falls back to X25519 for older peers. Relay mode and SPAKE2 are unchanged and still classical.

@@ -24,6 +24,7 @@ The server reads these environment variables. Command-line flags override the en
 | `RELAY_MAX_SESSIONS` | `1000` | `--max-sessions` | Maximum concurrent sessions |
 | `RELAY_SESSION_TTL` | `10m` | `--session-ttl` | Session lifetime, as a Go duration |
 | `RELAY_RATE_LIMIT` | `10485760` | `--relay-rate-limit` | Relay bandwidth limit in bytes per second |
+| `RELAY_STUN_ADDR` | empty, off | `--stun-addr` | UDP address of the address responder, for example `:3478` |
 
 Example:
 
@@ -36,6 +37,14 @@ RELAY_RATE_LIMIT=10485760 \
 ```
 
 The server does not terminate TLS itself. For public use, configure a reverse proxy to forward HTTP and WebSocket upgrades to the server, and restrict direct access to its listener as appropriate for your deployment.
+
+## Address responder
+
+With `RELAY_STUN_ADDR` set, the server also answers over UDP. It tells a client the address and port it is seen at from outside, in the standard STUN format (RFC 8489, Binding requests only). A client needs that to try a direct connection across two home networks. No current client asks yet.
+
+- The host must let UDP in on that port. An HTTP reverse proxy does not forward UDP, so clients reach this port directly.
+- Each source gets at most 10 answers a second, and the server gives at most 2,000 a second in all. Anything else is dropped without an answer.
+- It keeps and logs no client addresses.
 
 ## Health check
 

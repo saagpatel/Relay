@@ -1,0 +1,142 @@
+package main
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"log"
+	"net"
+	"net/netip"
+	"time"
+)
+
+// The address responder tells a client which address and port it is seen at,
+// in the standard STUN format (RFC 8489). Only the plain Binding request is
+// spoken: attributes in a request are ignored, and there is no login.
+
+const (
+	stunHeaderBytes     = 20
+	stunCookie          = 0x2112A442
+	stunBindingRequest  = 0x0001
+	stunBindingSuccess  = 0x0101
+	stunXorMappedAddr   = 0x0020
+	stunMaxRequestBytes = 548 // the largest request STUN allows without knowing the path
+
+	stunRepliesPerSource = 10   // per second
+	stunRepliesInAll     = 2000 // per second, which also bounds the memory for counting
+)
+
+// addressLimiter counts replies in windows of one second. Senders can be
+// forged, so a source that asks too often is dropped without an answer.
+type addressLimiter struct {
+	perSource, inAll int
+	started          time.Time
+	replies          int
+	bySource         map[netip.Prefix]int
+}
+
+func newAddressLimiter(perSource, inAll int) *addressLimiter {
+	return &addressLimiter{perSource: perSource, inAll: inAll, bySource: make(map[netip.Prefix]int)}
+}
+
+func (l *addressLimiter) allow(source netip.Addr, now time.Time) bool {
+	if now.Sub(l.started) >= time.Second {
+		l.started, l.replies = now, 0
+		clear(l.bySource)
+	}
+	// One home usually holds a whole IPv6 /64, so it counts as one source.
+	bits := 32
+	if source.Is6() {
+		bits = 64
+	}
+	home, err := source.Prefix(bits)
+	if err != nil || !home.IsValid() || l.replies >= l.inAll || l.bySource[home] >= l.perSource {
+		return false
+	}
+	l.replies++
+	l.bySource[home]++
+	return true
+}
+
+// stunReply returns the answer to one packet, or nil if it is not a Binding
+// request. An answer is at most 44 bytes to a request of at least 20.
+func stunReply(packet []byte, from netip.AddrPort) []byte {
+	if len(packet) < stunHeaderBytes ||
+		binary.BigEndian.Uint16(packet[0:]) != stunBindingRequest ||
+		binary.BigEndian.Uint32(packet[4:]) != stunCookie {
+		return nil
+	}
+	body := int(binary.BigEndian.Uint16(packet[2:]))
+	if body%4 != 0 || body != len(packet)-stunHeaderBytes || !from.IsValid() {
+		return nil
+	}
+
+	// The address is mixed with the cookie and the request's own number, so
+	// that routers which rewrite addresses inside packets leave it alone.
+	address := from.Addr().Unmap().AsSlice()
+	family := byte(1)
+	if len(address) == 16 {
+		family = 2
+	}
+	for i := range address {
+		address[i] ^= packet[4+i]
+	}
+
+	reply := make([]byte, 0, stunHeaderBytes+8+len(address))
+	reply = binary.BigEndian.AppendUint16(reply, stunBindingSuccess)
+	reply = binary.BigEndian.AppendUint16(reply, uint16(8+len(address)))
+	reply = append(reply, packet[4:stunHeaderBytes]...)
+	reply = binary.BigEndian.AppendUint16(reply, stunXorMappedAddr)
+	reply = binary.BigEndian.AppendUint16(reply, uint16(4+len(address)))
+	reply = append(reply, 0, family)
+	reply = binary.BigEndian.AppendUint16(reply, from.Port()^uint16(stunCookie>>16))
+	return append(reply, address...)
+}
+
+// serveAddresses answers until ctx ends. It logs no addresses.
+func serveAddresses(ctx context.Context, conn *net.UDPConn, limiter *addressLimiter) error {
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+
+	packet := make([]byte, stunMaxRequestBytes+1)
+	for {
+		n, from, err := conn.ReadFromUDPAddrPort(packet)
+		if errors.Is(err, net.ErrClosed) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if n > stunMaxRequestBytes {
+			continue
+		}
+		reply := stunReply(packet[:n], from)
+		if reply == nil || !limiter.allow(from.Addr().Unmap(), time.Now()) {
+			continue
+		}
+		// A lost answer is like a lost packet: the client asks again.
+		_, _ = conn.WriteToUDPAddrPort(reply, from)
+	}
+}
+
+// startAddressResponder listens on addr, or does nothing when addr is empty.
+func startAddressResponder(ctx context.Context, addr string) error {
+	if addr == "" {
+		return nil
+	}
+	local, err := net.ResolveUDPAddr("udp", addr)
+	if err != nil {
+		return err
+	}
+	conn, err := net.ListenUDP("udp", local)
+	if err != nil {
+		return err
+	}
+	log.Printf("Address responder (STUN) listening on udp %s", conn.LocalAddr())
+	go func() {
+		if err := serveAddresses(ctx, conn, newAddressLimiter(stunRepliesPerSource, stunRepliesInAll)); err != nil {
+			log.Printf("address responder stopped: %v", err)
+		}
+	}()
+	return nil
+}
