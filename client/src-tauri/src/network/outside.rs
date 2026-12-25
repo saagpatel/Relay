@@ -24,6 +24,9 @@ const IPV4: u8 = 1;
 /// server answers one home at most 10 times a second.
 const ASK_EVERY: Duration = Duration::from_millis(250);
 
+/// What fits into one IPv4 packet with a UDP header.
+const LONGEST_DATAGRAM: usize = 65_507;
+
 type Number = [u8; 12];
 
 fn request(number: &Number) -> [u8; HEADER_BYTES] {
@@ -89,7 +92,8 @@ pub async fn outside_address(
         }
     };
     let listen = async {
-        let mut packet = [0; 548];
+        // A longer one would be cut without a word, and could then pass for a whole one.
+        let mut packet = vec![0; LONGEST_DATAGRAM];
         loop {
             match socket.recv_from(&mut packet).await {
                 Ok((size, from)) if from == server.into() => {
@@ -214,6 +218,27 @@ pub(crate) mod tests {
         let done = timeout(Duration::from_secs(8), both).await;
         let (found, ()) = done.expect("it asked only once");
         assert_eq!(found, Some("192.0.2.1:2222".parse().unwrap()));
+    }
+
+    /// Neither a long answer nor one with something after its end is cut to fit.
+    #[tokio::test]
+    async fn an_answer_is_taken_whole_or_not_at_all() {
+        let long = [&[0x80, 0x22, 0x20, 0x00][..], &[b'x'; 0x2000]].concat();
+        let address = "192.0.2.1:2222".parse().unwrap();
+        for (after, expected) in [(&[][..], Some(address)), (&[0; 4][..], None)] {
+            let ((client, home), (server, place)) = (socket().await, socket().await);
+            let answering = async {
+                let mut question = [0; 64];
+                server.recv_from(&mut question).await.unwrap();
+                let number = &question[8..20];
+                let known = &reply(number, address)[HEADER_BYTES..];
+                let answer = [&packet(number, &[&long, known])[..], after].concat();
+                server.send_to(&answer, home).await.unwrap();
+            };
+            let asking = outside_address(&client, place, Duration::from_millis(700));
+            let (found, ()) = tokio::join!(asking, answering);
+            assert_eq!(found, expected);
+        }
     }
 
     #[tokio::test]
