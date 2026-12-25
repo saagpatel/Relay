@@ -43,7 +43,7 @@ The server does not terminate TLS itself. For public use, configure a reverse pr
 With `RELAY_STUN_ADDR` set, the server also answers over UDP. It tells a client the address and port it is seen at from outside, in the standard STUN format (RFC 8489, Binding requests only). A client needs that to try a direct connection across two home networks. No current client asks yet.
 
 - The host must let UDP in on that port. An HTTP reverse proxy does not forward UDP, so clients reach this port directly.
-- Each source gets at most 10 answers a second, and the server gives at most 2,000 a second in all. Anything else is dropped without an answer.
+- In each one-second window a source gets at most 10 answers, and the server gives at most 2,000 in all. Anything else is dropped without an answer. Someone who forges many senders can use up those 2,000, and then real clients wait for the next window or use the relay.
 - It keeps and logs no client addresses.
 
 ## Health check

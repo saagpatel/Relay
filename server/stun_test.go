@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"net"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 )
@@ -179,5 +181,40 @@ func TestAddressResponderIsOffWithoutAnAddress(t *testing.T) {
 	}
 	if err := startAddressResponder(context.Background(), "not an address"); err == nil {
 		t.Fatal("expected an error for an address that cannot be used")
+	}
+}
+
+// flakyConn fails the first reads, then delivers one request, then fails for good.
+type flakyConn struct {
+	failures int
+	request  []byte
+	replies  int
+}
+
+func (c *flakyConn) ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort, error) {
+	if c.failures > 0 || c.request == nil {
+		c.failures--
+		return 0, netip.AddrPort{}, errors.New("no buffer space available")
+	}
+	n := copy(b, c.request)
+	c.request = nil
+	return n, netip.MustParseAddrPort("192.0.2.1:32853"), nil
+}
+
+func (c *flakyConn) WriteToUDPAddrPort(b []byte, _ netip.AddrPort) (int, error) {
+	c.replies++
+	return len(b), nil
+}
+
+func (c *flakyConn) Close() error { return nil }
+
+func TestAFailedReadDoesNotEndTheService(t *testing.T) {
+	conn := &flakyConn{failures: 3, request: mustHex(t, stunVectorRequest)}
+	err := serveAddresses(context.Background(), conn, newAddressLimiter(3, 100))
+	if conn.replies != 1 {
+		t.Fatalf("expected an answer after the failed reads, got %d", conn.replies)
+	}
+	if err == nil || !strings.Contains(err.Error(), "20 reads in a row failed") {
+		t.Fatalf("a socket that keeps failing must be reported, got %v", err)
 	}
 }

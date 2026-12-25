@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/netip"
@@ -22,12 +23,16 @@ const (
 	stunXorMappedAddr   = 0x0020
 	stunMaxRequestBytes = 548 // the largest request STUN allows without knowing the path
 
-	stunRepliesPerSource = 10   // per second
-	stunRepliesInAll     = 2000 // per second, which also bounds the memory for counting
+	stunRepliesPerSource = 10   // in each one-second window
+	stunRepliesInAll     = 2000 // the same, which also bounds the memory for counting
+
+	stunReadAttempts = 20
+	stunRetryPause   = 50 * time.Millisecond
 )
 
-// addressLimiter counts replies in windows of one second. Senders can be
-// forged, so a source that asks too often is dropped without an answer.
+// addressLimiter counts replies in windows of one second, so across the edge of
+// two windows a source can get twice its number. Senders can be forged, so
+// whoever asks too often is dropped without an answer.
 type addressLimiter struct {
 	perSource, inAll int
 	started          time.Time
@@ -93,20 +98,26 @@ func stunReply(packet []byte, from netip.AddrPort) []byte {
 	return append(reply, address...)
 }
 
-// serveAddresses answers until ctx ends. It logs no addresses.
-func serveAddresses(ctx context.Context, conn *net.UDPConn, limiter *addressLimiter) error {
+// serveAddresses answers until ctx ends. It logs no addresses. A single failed
+// read is retried, because it must not end the service for everyone.
+func serveAddresses(ctx context.Context, conn addressConn, limiter *addressLimiter) error {
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 
 	packet := make([]byte, stunMaxRequestBytes+1)
-	for {
+	for failed := 0; ; {
 		n, from, err := conn.ReadFromUDPAddrPort(packet)
 		if errors.Is(err, net.ErrClosed) {
 			return nil
 		}
 		if err != nil {
-			return err
+			if failed++; failed >= stunReadAttempts {
+				return fmt.Errorf("%d reads in a row failed: %w", failed, err)
+			}
+			time.Sleep(stunRetryPause)
+			continue
 		}
+		failed = 0
 		if n > stunMaxRequestBytes {
 			continue
 		}
@@ -117,6 +128,13 @@ func serveAddresses(ctx context.Context, conn *net.UDPConn, limiter *addressLimi
 		// A lost answer is like a lost packet: the client asks again.
 		_, _ = conn.WriteToUDPAddrPort(reply, from)
 	}
+}
+
+// addressConn is the part of *net.UDPConn that the responder uses.
+type addressConn interface {
+	ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort, error)
+	WriteToUDPAddrPort(b []byte, addr netip.AddrPort) (int, error)
+	Close() error
 }
 
 // startAddressResponder listens on addr, or does nothing when addr is empty.
