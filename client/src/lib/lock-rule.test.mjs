@@ -4,7 +4,8 @@ import { createEffect, createRoot } from "solid-js";
 import { createLockRule } from "./lock-rule.mjs";
 
 const refuse = async () => {
-  throw new Error("no answer");
+  // As Tauri does: the text itself, not an Error.
+  throw "the-file: no answer";
 };
 
 /** A backend with its rule, the calls it got, and what the window knows. */
@@ -78,13 +79,13 @@ test("an error is remembered until a change succeeds, and what holds is asked", 
       await refuse();
     };
     await rule.change(true);
-    assert.deepEqual([rule.required(), rule.failed()], [worked, true]);
+    assert.deepEqual([rule.required(), rule.error()], [worked, "the-file: no answer"]);
   }
   await rule.refresh();
-  assert.deepEqual([rule.failed(), rule.unconfirmed()], [true, true], "a read confirms no change");
+  assert.deepEqual([rule.error(), rule.unconfirmed()], ["the-file: no answer", true], "a read confirms no change");
   backend.set = set;
   await rule.change(true);
-  assert.deepEqual([rule.failed(), rule.unconfirmed()], [false, false]);
+  assert.deepEqual([rule.error(), rule.unconfirmed()], [undefined, false]);
 });
 
 test("an answer that is the same is told again, because a click has moved the box", async () => {

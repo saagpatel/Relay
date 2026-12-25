@@ -516,7 +516,7 @@ test("a change of the lock that fails is told on every screen until one succeeds
   assert.ok(relay.has("Waiting for receiver...") && box.warned());
   await relay.key(",", { metaKey: true, ctrlKey: true });
   assert.equal(box.state(), "off", "what holds, not what was clicked");
-  assert.match(relay.find('[role="alert"]').textContent, /answered with an error/);
+  assert.match(relay.find('[role="alert"]').textContent, /answered with an error.*set_require_post_quantum refused/);
   await box.click();
   assert.equal(box.state(), "off", "the box goes back");
   relay.refused.clear();
