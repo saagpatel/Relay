@@ -115,6 +115,10 @@ impl LogCapture {
         String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
     }
 
+    fn count(&self, line: &str) -> usize {
+        self.text().matches(line).count()
+    }
+
     /// Both ends and the server are at IPv4 addresses here.
     fn assert_no_address(&self) {
         for line in self.text().lines() {
@@ -781,6 +785,9 @@ async fn stuck_after_cancel(stage: &str, relay: &mut Relay, id: String) -> Optio
     }
 }
 
+/// In the log of a start with "Try direct connections between homes" here, and of no other.
+const NOBODY_TOLD: &str = "homes: the server told no outside address";
+
 /// Each step without and with "Try direct connections between homes". Nobody answers the question
 /// for the outside address here, so with it the command first waits for that as well.
 fn with_and_without_homes<'a>(steps: &'a [&'a str]) -> impl Iterator<Item = (&'a str, bool)> {
@@ -791,6 +798,7 @@ fn with_and_without_homes<'a>(steps: &'a [&'a str]) -> impl Iterator<Item = (&'a
 /// The receiver has joined and then says nothing more, at each step before the transfer.
 #[tokio::test]
 async fn start_send_ends_when_a_person_cancels_and_the_other_side_is_silent() {
+    let (logs, _guard) = capture_logs();
     let server = TestServer::start();
     let steps = ["spake2", "cert_fingerprint", "relay_request"];
     let stages = with_and_without_homes(&steps).map(async |(stage, homes)| {
@@ -814,11 +822,13 @@ async fn start_send_ends_when_a_person_cancels_and_the_other_side_is_silent() {
     });
     let stuck: Vec<String> = join_all(stages).await.into_iter().flatten().collect();
     assert!(stuck.is_empty(), "{stuck:#?}");
+    assert_eq!(logs.count(NOBODY_TOLD), steps.len());
 }
 
 /// The sender is there and then says nothing more, at each step before the transfer.
 #[tokio::test]
 async fn start_receive_ends_when_a_person_cancels_and_the_other_side_is_silent() {
+    let (logs, _guard) = capture_logs();
     let server = TestServer::start();
     let steps = [
         "spake2",
@@ -860,6 +870,7 @@ async fn start_receive_ends_when_a_person_cancels_and_the_other_side_is_silent()
     });
     let stuck: Vec<String> = join_all(stages).await.into_iter().flatten().collect();
     assert!(stuck.is_empty(), "{stuck:#?}");
+    assert_eq!(logs.count(NOBODY_TOLD), steps.len());
 }
 
 /// Something takes the connection and never answers, before there is any other side.
