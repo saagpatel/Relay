@@ -5,7 +5,8 @@ pub mod network;
 pub mod protocol;
 pub mod transfer;
 
-use commands::{receive, send, transfer as transfer_cmds};
+use commands::{lock_rule, receive, send, transfer as transfer_cmds};
+use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -19,11 +20,21 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(session_store)
         .manage(accept_store)
+        .setup(|app| {
+            // Without a home folder the post-quantum lock is always required. A relative one
+            // would depend on where the app was started.
+            if let Some(home) = app.path().home_dir().ok().filter(|home| home.is_absolute()) {
+                app.manage(lock_rule::RuleFolder(home));
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             send::start_send,
             receive::start_receive,
             receive::accept_transfer,
             transfer_cmds::cancel_transfer,
+            lock_rule::get_require_post_quantum,
+            lock_rule::set_require_post_quantum,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
