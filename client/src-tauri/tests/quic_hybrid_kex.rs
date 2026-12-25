@@ -240,11 +240,16 @@ async fn accepted_group(
     group.expect("no group recorded")
 }
 
-/// Connect and wait for the refusal: the client's own side may finish first.
+/// Connect and wait for the refusal: the client's own side may finish first. A
+/// server that does not answer fails the test, as it would stay silent for long.
 async fn be_refused(client: &quinn::Endpoint, addr: SocketAddr) {
-    if let Ok(conn) = client.connect(addr, "relay.local").unwrap().await {
-        conn.closed().await;
-    }
+    let refusal = async {
+        if let Ok(conn) = client.connect(addr, "relay.local").unwrap().await {
+            conn.closed().await;
+        }
+    };
+    let refused = tokio::time::timeout(Duration::from_secs(5), refusal).await;
+    refused.expect("the server neither accepted nor refused");
 }
 
 /// Failed attempts use nothing up: after many strangers who fail the pin, the
