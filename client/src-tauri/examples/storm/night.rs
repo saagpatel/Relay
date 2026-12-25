@@ -51,6 +51,19 @@ pub enum Verdict {
 }
 
 impl Verdict {
+    pub const ALL: [Verdict; 10] = [
+        Verdict::Identical,
+        Verdict::ClearError,
+        Verdict::DeliveredSenderUnsure,
+        Verdict::Hang,
+        Verdict::Corrupt,
+        Verdict::HalfFile,
+        Verdict::FalseSent,
+        Verdict::FalseError,
+        Verdict::NeverRan,
+        Verdict::Crashed,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             Verdict::Identical => "identical",
@@ -85,9 +98,10 @@ pub struct NightConfig {
     pub server_url: String,
 }
 
-/// What a night saw, for the report and the map.
+/// What a night saw, for the report.
 #[derive(Clone, Debug)]
 pub struct Night {
+    pub seed: u64,
     pub files: u32,
     pub file_bytes: usize,
     pub schedule: String,
@@ -265,6 +279,7 @@ pub async fn run_night(cfg: NightConfig) -> Night {
     }
 
     let mut night = Night {
+        seed: cfg.seed,
         files: cfg.files,
         file_bytes: cfg.file_bytes,
         schedule: cfg.schedule.describe(),
