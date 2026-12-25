@@ -1,6 +1,7 @@
 import { Show, createSignal } from "solid-js";
 import {
   settings,
+  requirePostQuantumNow,
   setRequirePostQuantum,
   updateSetting,
 } from "../stores/settings";
@@ -11,6 +12,8 @@ interface Props {
 
 export default function Settings(props: Props) {
   const [saveFailed, setSaveFailed] = createSignal(false);
+  // Show what is stored now.
+  requirePostQuantumNow();
 
   return (
     <div class="w-full max-w-md space-y-6">
@@ -67,7 +70,7 @@ export default function Settings(props: Props) {
           <p class="text-xs text-[#a0a0a0]">
             Off by default. When on, Relay connects only with the post-quantum
             lock. If the other copy is older, or this network blocks direct
-            connections, the transfer stops before anything is sent. The relay
+            connections, the transfer stops before any file is sent. The relay
             is never used, because it uses the older lock. A change applies
             from the next transfer. One that has started, or whose code waits,
             keeps the rule it began with.

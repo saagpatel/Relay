@@ -1,6 +1,6 @@
 import { createSignal, onCleanup, Show } from "solid-js";
 import { transfer, setTransfer, resetTransfer } from "../stores/transfer";
-import { settings } from "../stores/settings";
+import { requirePostQuantumNow, settings } from "../stores/settings";
 import { startReceive } from "../lib/tauri-bridge";
 import { formatBytes } from "../lib/format";
 import { useStartGuard } from "../lib/start-guard.mjs";
@@ -34,7 +34,7 @@ export default function ReceiveView() {
           code,
           dir,
           settings.signalServerUrl || undefined,
-          settings.requirePostQuantum
+          requirePostQuantumNow()
         ),
       {
         apply: (session) => setTransfer(session),
