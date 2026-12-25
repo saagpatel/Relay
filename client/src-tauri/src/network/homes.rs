@@ -14,8 +14,13 @@ fn address_aad(role: Role) -> Vec<u8> {
     [&b"relay/3.0.0 outside address "[..], role.label()].concat()
 }
 
-/// The address as text for a signaling message.
-pub fn seal(address: SocketAddrV4, keys: &SessionKeys, role: Role) -> AppResult<String> {
+/// Nonce, address, port and tag, and the same as text.
+const SEALED_BYTES: usize = 12 + 6 + 16;
+const SEALED_CHARS: usize = 48;
+
+/// The address as text for a signaling message. `shared` is the raw SPAKE2 output.
+pub fn seal(address: SocketAddrV4, shared: &[u8; 32], role: Role) -> AppResult<String> {
+    let keys = SessionKeys::derive(shared, role)?;
     let mut plain = address.ip().octets().to_vec();
     plain.extend(address.port().to_be_bytes());
     let sealer = ChunkEncryptor::new(&keys.send, 0)?;
@@ -26,8 +31,13 @@ pub fn seal(address: SocketAddrV4, keys: &SessionKeys, role: Role) -> AppResult<
 /// The other side's address, or None if the text is not one from the person
 /// with the code. `role` is this side's. It can be any address at all, also one
 /// inside a home: whoever uses it has to check it first.
-pub fn unseal(text: &str, keys: &SessionKeys, role: Role) -> Option<SocketAddrV4> {
+pub fn unseal(text: &str, shared: &[u8; 32], role: Role) -> Option<SocketAddrV4> {
+    if text.len() != SEALED_CHARS {
+        return None;
+    }
     let packed = BASE64_STANDARD.decode(text).ok()?;
+    let packed: [u8; SEALED_BYTES] = packed.try_into().ok()?;
+    let keys = SessionKeys::derive(shared, role).ok()?;
     let (nonce, sealed) = packed.split_first_chunk()?;
     let plain = ChunkDecryptor::new(&keys.recv)
         .ok()?
@@ -42,27 +52,23 @@ pub fn unseal(text: &str, keys: &SessionKeys, role: Role) -> Option<SocketAddrV4
 mod tests {
     use super::*;
 
-    fn keys(shared: u8, role: Role) -> SessionKeys {
-        SessionKeys::derive(&[shared; 32], role).unwrap()
-    }
-
     #[test]
     fn only_the_other_side_can_open_an_address() {
         let (sender, receiver) = (Role::Sender, Role::Receiver);
         let address = "203.0.113.9:40001".parse().unwrap();
-        let sealed = seal(address, &keys(1, sender), sender).unwrap();
-        assert_eq!(unseal(&sealed, &keys(1, receiver), receiver), Some(address));
+        let sealed = seal(address, &[1; 32], sender).unwrap();
+        assert_eq!(unseal(&sealed, &[1; 32], receiver), Some(address));
         // another code, and our own address sent back to us
-        assert_eq!(unseal(&sealed, &keys(2, receiver), receiver), None);
-        assert_eq!(unseal(&sealed, &keys(1, sender), sender), None);
+        assert_eq!(unseal(&sealed, &[2; 32], receiver), None);
+        assert_eq!(unseal(&sealed, &[1; 32], sender), None);
     }
 
     #[test]
     fn anything_else_is_no_address() {
         let (sender, receiver) = (Role::Sender, Role::Receiver);
-        let ours = keys(1, receiver);
+        let ours = [1; 32];
         let address = "203.0.113.9:40001".parse().unwrap();
-        let sealed = seal(address, &keys(1, sender), sender).unwrap();
+        let sealed = seal(address, &[1; 32], sender).unwrap();
         for at in [0, 20, sealed.len() - 4] {
             let mut changed = sealed.clone().into_bytes();
             changed[at] = if changed[at] == b'A' { b'B' } else { b'A' };
@@ -75,7 +81,8 @@ mod tests {
         // The same key seals certificate fingerprints, for another purpose, and
         // an address has one size only.
         let seal_other = |plain: &[u8], aad: &[u8]| {
-            let sealer = ChunkEncryptor::new(&keys(1, sender).send, 0).unwrap();
+            let theirs = SessionKeys::derive(&ours, sender).unwrap();
+            let sealer = ChunkEncryptor::new(&theirs.send, 0).unwrap();
             let (sealed, nonce) = sealer.encrypt_one(plain, aad).unwrap();
             BASE64_STANDARD.encode([&nonce[..], &sealed].concat())
         };
