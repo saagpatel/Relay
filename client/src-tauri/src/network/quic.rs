@@ -46,6 +46,10 @@ pub struct QuicEndpoint {
     client_provider: Arc<rustls::crypto::CryptoProvider>,
     /// Set when a peer was turned away for lacking the post-quantum lock.
     refused_older_lock: Arc<AtomicBool>,
+    /// One handshake at a time per direction: the recorded group belongs to
+    /// the handshake in flight, so overlapping calls must not share the slot.
+    accept_gate: tokio::sync::Mutex<()>,
+    connect_gate: tokio::sync::Mutex<()>,
 }
 
 impl QuicEndpoint {
@@ -122,6 +126,8 @@ impl QuicEndpoint {
             connected_kx,
             client_provider,
             refused_older_lock: Arc::new(AtomicBool::new(false)),
+            accept_gate: tokio::sync::Mutex::new(()),
+            connect_gate: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -148,6 +154,7 @@ impl QuicEndpoint {
     /// Handshakes are taken one at a time and the record is cleared before
     /// each, so the group read afterwards belongs to this connection.
     pub async fn accept_peer_with_lock(&self) -> AppResult<(Connection, KeyLock)> {
+        let _one_at_a_time = self.accept_gate.lock().await;
         loop {
             let incoming = self
                 .endpoint
@@ -214,6 +221,7 @@ impl QuicEndpoint {
         addr: SocketAddr,
         peer_fingerprint: [u8; 32],
     ) -> AppResult<(Connection, KeyLock)> {
+        let _one_at_a_time = self.connect_gate.lock().await;
         self.connected_kx.clear();
         let client_crypto =
             rustls::ClientConfig::builder_with_provider(self.client_provider.clone())
