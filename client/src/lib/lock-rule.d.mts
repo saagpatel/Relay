@@ -4,6 +4,7 @@ export declare function createLockRule(backend: {
 }): {
   required: () => boolean | undefined;
   error: () => string | undefined;
+  saving: () => boolean;
   unconfirmed: () => boolean;
   refresh: () => Promise<void>;
   change: (on: boolean) => Promise<void>;
