@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWebview, type DragDropEvent } from "@tauri-apps/api/webview";
 
 export interface SendStarted {
   code: string;
@@ -120,4 +121,11 @@ export function onTransferProgress(
   handler: (event: ProgressEvent) => void
 ): Promise<UnlistenFn> {
   return listen<ProgressEvent>("transfer:progress", (e) => handler(e.payload));
+}
+
+export type FileDrag = DragDropEvent;
+
+/** Files that are dragged over the window or dropped on it, with their paths. */
+export async function onFileDrag(handler: (event: FileDrag) => void): Promise<UnlistenFn> {
+  return getCurrentWebview().onDragDropEvent((e) => handler(e.payload));
 }
