@@ -126,14 +126,12 @@ pub fn in_another_home(
     other.then_some(theirs.into())
 }
 
-/// Whether a handshake from there is taken without a limit, as with the setting off:
-/// from inside a home, and from where the server sees the other side.
-pub fn is_open_as_ever(from: IpAddr, seen: Option<IpAddr>) -> bool {
-    let inside = match from {
+/// Handshakes from there are taken without a limit, as with the setting off.
+pub fn is_inside_a_home(from: IpAddr) -> bool {
+    match from {
         IpAddr::V4(ip) => !on_the_internet(&SocketAddrV4::new(ip, 0)),
         IpAddr::V6(_) => false,
-    };
-    inside || Some(from) == seen
+    }
 }
 
 /// Not in a home, not this computer, not shared by a provider, not reserved.
@@ -218,11 +216,9 @@ mod tests {
         ] {
             assert!(!tried(never), "{never}");
         }
-        let open = |from: &str, seen: &str| {
-            is_open_as_ever(from.parse().unwrap(), Some(seen.parse().unwrap()))
-        };
-        assert!(open("192.168.1.31", "203.0.113.9") && open("203.0.113.9", "203.0.113.9"));
-        assert!(!open("198.51.100.7", "203.0.113.9"));
+        // The other side's own address has no exception.
+        assert!(is_inside_a_home("192.168.1.31".parse().unwrap()));
+        assert!(!is_inside_a_home("198.51.100.7".parse().unwrap()));
         assert_eq!(in_another_home(None, ours), None);
         assert_eq!(in_another_home(ours, None), None);
     }

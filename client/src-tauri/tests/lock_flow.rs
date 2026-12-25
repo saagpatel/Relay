@@ -27,11 +27,14 @@ use relay_lib::crypto::spake::KeyExchange;
 use relay_lib::error::AppError;
 use relay_lib::network::lock::{KeyLock, KxPolicy};
 use relay_lib::network::quic::QuicEndpoint;
+use relay_lib::network::relay::RelayStream;
 use relay_lib::network::signaling::SignalingClient;
 use relay_lib::network::transport::Transport;
+use relay_lib::protocol::messages::FileInfo;
 use relay_lib::transfer::code::TransferCode;
 use relay_lib::transfer::progress::ProgressEvent;
 use relay_lib::transfer::receiver::run_receive;
+use relay_lib::transfer::sender::run_send;
 use sha2::{Digest, Sha256};
 use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime};
 use tauri::{Listener, Manager};
@@ -571,6 +574,75 @@ async fn receiver_leaves_signaling_before_it_connects() {
     );
 }
 
+/// The sender gives the connection up just as the receiver has made it. The receiver never calls
+/// it direct then, and still has the server to ask for the relay.
+#[tokio::test]
+async fn a_connection_that_ends_before_its_stream_is_not_the_end() {
+    for policy in [KxPolicy::Preferred, KxPolicy::PostQuantumOnly] {
+        let server = TestServer::start();
+        let (work, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let photo = work.path().join("photo.jpg");
+        std::fs::write(&photo, photo_bytes(1024)).unwrap();
+        let quic = QuicEndpoint::new(0).await.unwrap();
+        let address = SocketAddr::from(([127, 0, 0, 1], quic.local_addr().unwrap().port()));
+        let mut signaling = SignalingClient::allocate(&server.url).await.unwrap();
+        signaling.register("sender", Some(address)).await.unwrap();
+        let nameplate = signaling.wait_for_allocation().await.unwrap();
+        let code = TransferCode::generate(nameplate).to_code_string();
+        let (events, mut shown) = mpsc::unbounded_channel::<ProgressEvent>();
+        let (accept, accepted) = oneshot::channel();
+        accept.send(true).unwrap();
+
+        let (cancel, into) = (CancellationToken::new(), out.path().to_path_buf());
+        let end = QuicEndpoint::with_policy(0, policy).await.unwrap();
+        let (id, url, heard) = ("r".into(), &server.url, cancel.clone());
+        let receive =
+            run_receive_with_signaling(id, into, &code, url, events, accepted, heard, end);
+        let by_hand = async {
+            signaling.wait_for_peer().await.unwrap();
+            let kx = KeyExchange::new(&code);
+            let outbound = kx.outbound_message().to_vec();
+            let theirs = signaling.exchange_spake2(&outbound).await.unwrap();
+            let key = kx.finish(&theirs).unwrap();
+            let ours = quic.cert_fingerprint();
+            let theirs = signaling.exchange_cert_fingerprint(&ours, &key).await;
+            quic.pin_peer(theirs.unwrap()).unwrap();
+            let (connection, _) = quic.accept_peer_with_lock().await.unwrap();
+            connection.close(0u32.into(), b"");
+            // One that requires the lock leaves instead.
+            signaling.request_relay().await.ok()?;
+            let ws = Box::new(RelayStream::new(signaling.into_ws()));
+            let mut way = Transport::Relayed { ws };
+            let (id, tx) = ("s".into(), mpsc::unbounded_channel().0);
+            let (name, size, relative_path) = ("photo.jpg".into(), 1024, None);
+            #[rustfmt::skip]
+            let info = FileInfo { name, size, relative_path };
+            let (files, infos) = (vec![photo.clone()], vec![info]);
+            let sent = run_send(id, files, infos, &mut way, key, tx, cancel).await;
+            sent.ok()
+        };
+        let both = async { tokio::join!(receive, by_hand) };
+        let both = tokio::time::timeout(Duration::from_secs(60), both).await;
+        let (received, sent) = both.expect("it hangs");
+        let mut said = String::new();
+        while let Ok(event) = shown.try_recv() {
+            said += &format!("{event:?}");
+        }
+        assert!(!said.contains(r#""direct""#), "{said}");
+        let strict = policy == KxPolicy::PostQuantumOnly;
+        assert_eq!(said.contains(r#""relay""#), !strict, "{said}");
+        if strict {
+            assert!(sent.is_none() && matches!(received, Err(AppError::PostQuantumRequired)));
+        } else {
+            received.unwrap();
+            assert_eq!(
+                sha256_hex(&out.path().join("photo.jpg")),
+                sha256_hex(&photo)
+            );
+        }
+    }
+}
+
 /// Relay without its window: the real commands, with a temporary folder in place of the home folder.
 struct Relay {
     app: tauri::App<MockRuntime>,
@@ -942,8 +1014,6 @@ async fn start_receive_ends_when_a_person_cancels_and_the_other_side_is_silent()
             soon(nobody.recv_from(&mut [0; 2048])).await.unwrap();
         } else if stage == "stream" {
             _connection = Some(soon(quic.accept_peer_with_lock()).await.unwrap());
-            let connected = relay.connection_or_error(&id).await;
-            assert!(connected.contains("direct"), "{connected}");
         }
         let name = format!("{stage} {homes}");
         let late = (stage == ANSWERED).then_some((code.as_str(), &mut silent));
