@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Files are always offered in the order of their paths, whatever the disk or the file dialog says.
 - A sender can no longer offer a file or folder named `.relay-unfinished`. Relay needs that name for itself later.
 - Protocol 3.0.1: a receiver tells a 3.0.1 sender which version it has, in an answer that can grow. Copies of 3.0.0 and 3.0.1 work with each other as before.
 - Folders of small files no longer wait a round trip per file: up to 32 files are sent before the first is confirmed. After a file of 64 MiB or more the sender waits, because the other side may need long to save it. Works with 3.0.0 on the other side.

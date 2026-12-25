@@ -391,6 +391,14 @@ async fn expand_paths(
         }
     }
 
+    // Always the same order, whatever the disk or the file dialog says: a second
+    // try is recognised by it.
+    let mut both: Vec<(FileInfo, PathBuf)> = infos.into_iter().zip(files).collect();
+    both.sort_by(|(a, a_path), (b, b_path)| {
+        let key = |info: &FileInfo| (info.relative_path.clone(), info.name.clone());
+        key(a).cmp(&key(b)).then_with(|| a_path.cmp(b_path))
+    });
+    let (infos, files) = both.into_iter().unzip();
     Ok((files, infos))
 }
 
@@ -431,6 +439,25 @@ pub async fn expand_directory(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The dialog and the disk name files in any order. The offer is always the
+    /// same one, and each path still belongs to its name.
+    #[tokio::test]
+    async fn the_offer_has_one_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = |name: &str| temp.path().join(name);
+        std::fs::create_dir(path("folder")).unwrap();
+        for name in ["b", "a", "folder/2", "folder/1", "c"] {
+            std::fs::write(path(name), name).unwrap();
+        }
+        let mut offers = Vec::new();
+        for chosen in [["b", "folder", "a", "c"], ["c", "a", "b", "folder"]] {
+            let (files, infos) = expand_paths(&chosen.map(path)).await.unwrap();
+            assert_eq!(files, ["a", "b", "c", "folder/1", "folder/2"].map(path));
+            offers.push(infos.into_iter().map(|i| (i.relative_path, i.name)));
+        }
+        assert!(offers.remove(0).eq(offers.remove(0)));
+    }
 
     #[tokio::test]
     async fn test_expand_directory() {
