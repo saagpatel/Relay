@@ -600,11 +600,25 @@ impl Relay {
         }
     }
 
-    /// What the window hears first: the connection, or the error.
-    async fn connection_or_error(&mut self) -> String {
+    /// A second Relay that uses the same folder changes the rule. This one is not told.
+    async fn another_copy_changes_the_rule(&self, required: bool) {
+        let other = mock_builder()
+            .manage(RuleFolder(self.folder.path().into()))
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        set_require_post_quantum(other.handle().clone(), required)
+            .await
+            .unwrap();
+    }
+
+    /// What the window hears first of this transfer: the connection, or the error.
+    async fn connection_or_error(&mut self, session_id: &str) -> String {
         let heard = async {
             loop {
                 let event = self.events.recv().await.unwrap();
+                if event["session_id"] != session_id {
+                    continue;
+                }
                 match event["type"].as_str().unwrap() {
                     "connectionTypeChanged" => {
                         return format!("{} {}", event["connection_type"], event["lock"])
@@ -637,9 +651,30 @@ fn stored_rule_cases() -> [(bool, String); 2] {
 
 #[tokio::test]
 async fn start_send_follows_the_stored_rule() {
+    start_send_meets_an_older_copy(false).await;
+}
+
+#[tokio::test]
+async fn start_receive_follows_the_stored_rule() {
+    start_receive_meets_an_older_copy(false).await;
+}
+
+/// One Relay stays open for both starts, and another copy switches the rule on in between.
+#[tokio::test]
+async fn the_next_start_follows_a_change_in_another_copy() {
+    start_send_meets_an_older_copy(true).await;
+    start_receive_meets_an_older_copy(true).await;
+}
+
+async fn start_send_meets_an_older_copy(stays_open: bool) {
+    let mut relay = Relay::with_stored_rule(false).await;
     for (required, expected) in stored_rule_cases() {
         let server = TestServer::start();
-        let mut relay = Relay::with_stored_rule(required).await;
+        if stays_open {
+            relay.another_copy_changes_the_rule(required).await;
+        } else {
+            relay = Relay::with_stored_rule(required).await;
+        }
         let photo = relay.folder.path().join("photo.jpg");
         std::fs::write(&photo, photo_bytes(1024)).unwrap();
         let started = start_send(
@@ -675,15 +710,20 @@ async fn start_send_follows_the_stored_rule() {
             // As an older copy does when the direct connection fails. It gets no relay.
             assert!(signaling.request_relay().await.is_err());
         }
-        assert_eq!(relay.connection_or_error().await, expected);
+        let heard = relay.connection_or_error(&started.session_id).await;
+        assert_eq!(heard, expected);
     }
 }
 
-#[tokio::test]
-async fn start_receive_follows_the_stored_rule() {
+async fn start_receive_meets_an_older_copy(stays_open: bool) {
+    let mut relay = Relay::with_stored_rule(false).await;
     for (required, expected) in stored_rule_cases() {
         let server = TestServer::start();
-        let mut relay = Relay::with_stored_rule(required).await;
+        if stays_open {
+            relay.another_copy_changes_the_rule(required).await;
+        } else {
+            relay = Relay::with_stored_rule(required).await;
+        }
         let photo = relay.folder.path().join("photo.jpg");
         std::fs::write(&photo, photo_bytes(1024)).unwrap();
 
@@ -712,7 +752,7 @@ async fn start_receive_follows_the_stored_rule() {
             .await
         });
 
-        start_receive(
+        let session_id = start_receive(
             relay.app.handle().clone(),
             code,
             relay.folder.path().join("received").display().to_string(),
@@ -720,7 +760,8 @@ async fn start_receive_follows_the_stored_rule() {
         )
         .await
         .unwrap();
-        assert_eq!(relay.connection_or_error().await, expected);
+        let heard = relay.connection_or_error(&session_id).await;
+        assert_eq!(heard, expected);
         older.abort();
     }
 }
