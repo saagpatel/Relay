@@ -17,10 +17,20 @@ export async function leaveTransfer(how: "cancel" | "decline" = "cancel") {
   else setTransfer("stopFailed", true);
 }
 
-/** A start that was abandoned before its answer came. If it cannot be cancelled, it is shown. */
-export async function cancelAbandoned(sessionId: string) {
-  if (await endSession(sessionId, backend)) return;
-  if (!transfer.sessionId) setTransfer({ ...newSession(sessionId), stopFailed: true });
+/**
+ * A start that was abandoned before its answer came: the screen has gone already, because
+ * until now there was no session to end. If it cannot be ended after a few tries, it comes
+ * back on screen with the warning.
+ */
+export async function cancelAbandoned(sessionId: string, role: "sender" | "receiver") {
+  for (let tries = 0; tries < 3; tries++) {
+    if (tries > 0) await new Promise((resolve) => setTimeout(resolve, 300));
+    if (await endSession(sessionId, backend)) return;
+  }
+  // Another transfer that has begun meanwhile keeps the screen.
+  if (transfer.sessionId) return console.error("Could not cancel", sessionId);
+  const phase = role === "sender" ? "waiting" : "connecting";
+  setTransfer({ ...newSession(sessionId), role, phase, stopFailed: true });
 }
 
 /** Whether a transfer may be running although somebody wanted to stop it. */
