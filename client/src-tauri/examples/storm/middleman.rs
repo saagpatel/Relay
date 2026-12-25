@@ -5,7 +5,7 @@
 //! and can be faulted, by direction and message number.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -30,6 +30,8 @@ pub struct Applied {
 struct Shared {
     schedule: Schedule,
     seen: [AtomicU32; 2],
+    /// Bytes in the messages from the sender to the receiver.
+    sent: AtomicU64,
     applied: Mutex<Vec<Applied>>,
     /// Cancelled when the schedule cuts the network.
     cut: CancellationToken,
@@ -57,6 +59,7 @@ impl Middleman {
         let shared = Arc::new(Shared {
             schedule,
             seen: [AtomicU32::new(0), AtomicU32::new(0)],
+            sent: AtomicU64::new(0),
             applied: Mutex::new(Vec::new()),
             cut: CancellationToken::new(),
             silent: AtomicBool::new(false),
@@ -91,6 +94,11 @@ impl Middleman {
     /// Faults applied so far, in the order they happened.
     pub fn applied(&self) -> Vec<Applied> {
         self.shared.applied.lock().unwrap().clone()
+    }
+
+    /// How many bytes the sender sent so far.
+    pub fn sent(&self) -> u64 {
+        self.shared.sent.load(Ordering::SeqCst)
     }
 
     /// Binary messages seen so far in each direction (sender to receiver first).
@@ -191,6 +199,9 @@ async fn handle(
                     continue;
                 }
                 let n = shared.seen[dir.index()].fetch_add(1, Ordering::SeqCst);
+                if dir == Dir::SenderToReceiver {
+                    shared.sent.fetch_add(msg.len() as u64, Ordering::SeqCst);
+                }
                 if shared.silent.load(Ordering::SeqCst) {
                     continue;
                 }

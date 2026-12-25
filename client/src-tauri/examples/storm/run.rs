@@ -15,12 +15,17 @@ use crate::night::{run_night, Night, NightConfig, Verdict};
 use crate::schedule::{Schedule, Shape};
 use crate::server::Server;
 
+#[derive(Clone)]
 pub struct RunConfig {
     pub first_seed: u64,
     pub nights: u64,
     pub parts: u64,
     pub deadline: Duration,
     pub out: PathBuf,
+    /// Keep broken transfers and try each of them again.
+    pub resume: bool,
+    /// One cut at a random place instead of the mixed accidents.
+    pub cuts: bool,
 }
 
 /// What the night with this seed sends, as (files, bytes per file): one big
@@ -33,16 +38,22 @@ pub fn load(seed: u64) -> (u32, usize) {
     }
 }
 
-/// The night with this seed, exactly as every run plays it.
-pub fn night(seed: u64, deadline: Duration, server: &Server) -> NightConfig {
+/// The night with this seed, exactly as every run of this kind plays it.
+fn night(seed: u64, cfg: &RunConfig, server: &Server) -> NightConfig {
     let (files, file_bytes) = load(seed);
+    let shape = Shape::for_transfer(file_bytes as u64, files);
     NightConfig {
         seed,
         files,
         file_bytes,
-        deadline,
-        schedule: Schedule::from_seed(seed, Shape::for_transfer(file_bytes as u64, files)),
+        deadline: cfg.deadline,
+        schedule: if cfg.cuts {
+            Schedule::one_cut(seed, shape)
+        } else {
+            Schedule::from_seed(seed, shape)
+        },
         server_url: server.url.clone(),
+        resume: cfg.resume,
     }
 }
 
@@ -65,11 +76,11 @@ pub async fn run_all(cfg: &RunConfig) -> Result<(), String> {
         let mut out = std::fs::File::create(cfg.out.join(name)).map_err(|e| e.to_string())?;
         let seeds =
             (cfg.first_seed + part..cfg.first_seed + cfg.nights).step_by(cfg.parts as usize);
-        let deadline = cfg.deadline;
+        let cfg = cfg.clone();
         parts.push(tokio::spawn(async move {
             let server = Server::start()?;
             for seed in seeds {
-                let night = run_night(night(seed, deadline, &server)).await;
+                let night = run_night(night(seed, &cfg, &server)).await;
                 writeln!(out, "{}", row(&night)).map_err(|e| e.to_string())?;
             }
             Ok::<(), String>(())
@@ -92,6 +103,9 @@ fn row(night: &Night) -> Value {
         "red": night.verdict.is_red(),
         "sender": night.sender,
         "receiver": night.receiver,
+        "second": night.second,
+        "had_percent": night.had_and_sent.map(|(had, _)| had),
+        "sent_again_percent": night.had_and_sent.map(|(_, sent)| sent),
         "ms": night.elapsed_ms,
         "idle": idle_limit().as_secs(),
     })
@@ -144,6 +158,13 @@ pub fn report(out: &Path, first_seed: u64, nights: u64) -> Result<String, String
         let n = rows.values().filter(|r| r["verdict"] == label).count();
         summary.push_str(&format!("{label}: {n}\n"));
     }
+    let again = rows
+        .values()
+        .filter(|r| r["second"].as_str().is_some_and(|s| !s.is_empty()));
+    summary.push_str(&format!("tried a second time: {}\n", again.count()));
+    let had = |r: &&Value| r["had_percent"].as_u64().is_some_and(|had| had > 0);
+    let went_on = rows.values().filter(had).count();
+    summary.push_str(&format!("went on where it broke: {went_on}\n"));
     let red: Vec<&Value> = rows.values().filter(|r| r["red"] != false).collect();
     summary.push_str(&format!("red: {}\n", red.len()));
     for r in &red {
@@ -174,6 +195,8 @@ mod tests {
             parts: 2,
             deadline: Duration::from_secs(60),
             out: dir.path().to_path_buf(),
+            resume: false,
+            cuts: false,
         };
         run_all(&cfg).await.unwrap();
         let summary = report(dir.path(), 1, 25).unwrap();
@@ -185,6 +208,31 @@ mod tests {
         assert!(new_folder(dir.path())
             .unwrap_err()
             .contains("already holds"));
+    }
+
+    /// A hundred transfers cut at random places, each tried again with a new
+    /// code into the same folder. Every one must end with identical files and
+    /// nothing left over.
+    #[tokio::test]
+    async fn a_hundred_random_cuts_are_all_finished_by_a_second_try() {
+        relay_lib::network::secure::set_idle_limit(Duration::from_secs(3));
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = RunConfig {
+            first_seed: 1,
+            nights: 100,
+            parts: 4,
+            deadline: Duration::from_secs(60),
+            out: dir.path().to_path_buf(),
+            resume: true,
+            cuts: true,
+        };
+        run_all(&cfg).await.unwrap();
+        let summary = report(dir.path(), 1, 100).unwrap();
+        assert!(summary.contains("tried a second time: 100"), "{summary}");
+        // Where something was there, a night is red if it was sent again.
+        let went_on = summary.split("where it broke: ").nth(1).unwrap();
+        let went_on: u32 = went_on.lines().next().unwrap().parse().unwrap();
+        assert!(went_on > 10, "{summary}");
     }
 
     #[test]

@@ -158,12 +158,14 @@ pub async fn run_receive_with_signaling(
         cancel,
         policy,
         Route::Auto,
+        false,
     )
     .await
 }
 
 /// `run_receive_with_signaling` with an explicit route; `Route::RelayOnly`
-/// asks for the relay without trying a direct connection.
+/// asks for the relay without trying a direct connection. `keep_unfinished`
+/// keeps what arrived if the connection breaks, and goes on with what is kept.
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
 pub async fn run_receive_with_route(
@@ -176,6 +178,7 @@ pub async fn run_receive_with_route(
     cancel: tokio_util::sync::CancellationToken,
     policy: KxPolicy,
     route: Route,
+    keep_unfinished: bool,
 ) -> Result<(), crate::error::AppError> {
     progress_tx
         .send(ProgressEvent::StateChanged {
@@ -280,7 +283,7 @@ pub async fn run_receive_with_route(
     };
 
     // 7. Run transfer over the established transport
-    receiver::run_receive(
+    receiver::run_receive_keeping(
         session_id,
         save_dir,
         &mut transport,
@@ -288,6 +291,7 @@ pub async fn run_receive_with_route(
         progress_tx,
         accept_rx,
         cancel,
+        keep_unfinished,
     )
     .await
 }

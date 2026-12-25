@@ -22,6 +22,9 @@ use crate::schedule::{Kind, Rng, Schedule};
 /// Marks an error text that came from a crashed task, not from the transfer.
 pub const CRASH: &str = "crashed:";
 
+/// Where the receiver keeps a transfer that broke.
+const KEPT: &str = ".relay-unfinished";
+
 /// How a night ended. The first two are fine; "delivered, sender unsure" is its
 /// own color; everything else is red. A night that never started, or whose
 /// task crashed, is red: it proves nothing, so it must never pass as good.
@@ -44,6 +47,9 @@ pub enum Verdict {
     /// A side reported a failure that nothing explains: the network did nothing
     /// worse than a delay, or every file is there after all.
     FalseError,
+    /// With keeping on: a second try on a good network, into the same folder,
+    /// did not end with every file identical, or left something of the first.
+    NotResumed,
     /// The night could not be set up (no middleman, no server, no nameplate).
     NeverRan,
     /// A task panicked, or the folder could not be read afterwards.
@@ -51,7 +57,7 @@ pub enum Verdict {
 }
 
 impl Verdict {
-    pub const ALL: [Verdict; 10] = [
+    pub const ALL: [Verdict; 11] = [
         Verdict::Identical,
         Verdict::ClearError,
         Verdict::DeliveredSenderUnsure,
@@ -60,6 +66,7 @@ impl Verdict {
         Verdict::HalfFile,
         Verdict::FalseSent,
         Verdict::FalseError,
+        Verdict::NotResumed,
         Verdict::NeverRan,
         Verdict::Crashed,
     ];
@@ -74,6 +81,7 @@ impl Verdict {
             Verdict::HalfFile => "half-file",
             Verdict::FalseSent => "false-sent",
             Verdict::FalseError => "false-error",
+            Verdict::NotResumed => "not-resumed",
             Verdict::NeverRan => "never-ran",
             Verdict::Crashed => "crashed",
         }
@@ -96,6 +104,8 @@ pub struct NightConfig {
     pub schedule: Schedule,
     /// `ws://host:port` of the real signaling server.
     pub server_url: String,
+    /// Keep what arrived when the connection breaks, and try again afterwards.
+    pub resume: bool,
 }
 
 /// What a night saw, for the report.
@@ -111,6 +121,11 @@ pub struct Night {
     pub verdict: Verdict,
     pub sender: String,
     pub receiver: String,
+    /// How the second try ended, if there was one.
+    pub second: String,
+    /// For the second try, in percent of all bytes: what the first one had left
+    /// that can be gone on with, and what was sent again.
+    pub had_and_sent: Option<(u64, u64)>,
     pub elapsed_ms: u64,
 }
 
@@ -124,7 +139,7 @@ impl Night {
 
     pub fn report(&self) -> String {
         format!(
-            "{}\nfiles    {} of {} KiB\napplied  {}\nframes   {:?}\nverdict  {}{}\nsender   {}\nreceiver {}\ntook {} ms\n",
+            "{}\nfiles    {} of {} KiB\napplied  {}\nframes   {:?}\nverdict  {}{}\nsender   {}\nreceiver {}\nsecond   {}\ntook {} ms\n",
             self.schedule,
             self.files,
             self.file_bytes / 1024,
@@ -134,6 +149,7 @@ impl Night {
             if self.verdict.is_red() { " (red)" } else { "" },
             self.sender,
             self.receiver,
+            self.second,
             self.elapsed_ms
         )
     }
@@ -170,7 +186,8 @@ pub struct Transfer {
 }
 
 /// Send `files` through the middleman on the relay route and wait for both
-/// sides, or for `limit`. A slow link carries only so many bytes per second.
+/// sides, or for `limit`. A slow link carries only so many bytes per second. With
+/// `keep` the receiver keeps what arrived if the connection breaks.
 pub async fn relayed_transfer(
     server_url: &str,
     schedule: Schedule,
@@ -178,6 +195,7 @@ pub async fn relayed_transfer(
     files: Vec<PathBuf>,
     recv_dir: PathBuf,
     limit: Duration,
+    keep: bool,
 ) -> Result<Transfer, String> {
     let mid = Middleman::start(server_url.to_string(), schedule, bytes_per_sec)
         .await
@@ -210,6 +228,7 @@ pub async fn relayed_transfer(
             ("night-send".into(), send_tx),
             CancellationToken::new(),
             Route::RelayOnly,
+            keep,
         )
         .await
         .map_err(|e| e.to_string())
@@ -226,6 +245,7 @@ pub async fn relayed_transfer(
             CancellationToken::new(),
             KxPolicy::Preferred,
             Route::RelayOnly,
+            keep,
         )
         .await
         .map_err(|e| e.to_string())
@@ -288,30 +308,67 @@ pub async fn run_night(cfg: NightConfig) -> Night {
         verdict: Verdict::NeverRan,
         sender: String::new(),
         receiver: String::new(),
+        second: String::new(),
+        had_and_sent: None,
         elapsed_ms: 0,
     };
-    match relayed_transfer(
-        &cfg.server_url,
-        cfg.schedule,
-        None,
-        paths,
-        recv_dir.clone(),
-        cfg.deadline,
-    )
-    .await
-    {
+    let play = |schedule: Schedule| {
+        relayed_transfer(
+            &cfg.server_url,
+            schedule,
+            None,
+            paths.clone(),
+            recv_dir.clone(),
+            cfg.deadline,
+            cfg.resume,
+        )
+    };
+    let verdict_of = |t: &Transfer, kept: bool| {
+        let applied = t.mid.applied();
+        classify(
+            &t.sender,
+            &t.receiver,
+            &applied,
+            &recv_dir,
+            &originals,
+            kept,
+        )
+    };
+    match play(cfg.schedule.clone()).await {
         Ok(t) => {
             night.applied = t.mid.applied();
-            night.verdict = classify(
-                &t.sender,
-                &t.receiver,
-                &night.applied,
-                &recv_dir,
-                &originals,
-            );
+            night.verdict = verdict_of(&t, cfg.resume);
             night.seen = t.mid.seen();
             night.sender = describe(&t.sender);
             night.receiver = describe(&t.receiver);
+            // Whatever the first try left, the second one must finish, on a
+            // network that does nothing, and leave only the files.
+            let kept = recv_dir.join(KEPT).exists();
+            let again = kept || night.verdict != Verdict::Identical;
+            if cfg.resume && again && !night.verdict.is_red() {
+                let had = usable(&recv_dir, &originals);
+                let good = match play(Schedule::none(cfg.seed)).await {
+                    Ok(t) => {
+                        let (s, r) = (describe(&t.sender), describe(&t.receiver));
+                        night.second = format!("kept {kept}, sender {s}, receiver {r}");
+                        let all = u64::from(cfg.files) * cfg.file_bytes as u64;
+                        let sent = t.mid.sent();
+                        night.had_and_sent = Some((had * 100 / all, sent * 100 / all));
+                        // Sending everything again would end well, too. The
+                        // messages around the contents take some bytes.
+                        let around = 2048 * (u64::from(cfg.files) + 4);
+                        let went_on = sent <= all - had + around;
+                        went_on && verdict_of(&t, false) == Verdict::Identical
+                    }
+                    Err(why) => {
+                        night.second = why;
+                        false
+                    }
+                };
+                if !good {
+                    night.verdict = Verdict::NotResumed;
+                }
+            }
         }
         Err(why) => {
             night.sender = why.clone();
@@ -322,14 +379,42 @@ pub async fn run_night(cfg: NightConfig) -> Night {
     night
 }
 
+/// How many bytes in this folder a second try can go on with: finished files
+/// and whole chunks of kept parts.
+fn usable(recv_dir: &Path, originals: &[(String, Vec<u8>)]) -> u64 {
+    const CHUNK: u64 = 256 * 1024;
+    let length = |path: PathBuf| std::fs::metadata(path).map_or(0, |m| m.len());
+    let folder = std::fs::read_dir(recv_dir.join(KEPT))
+        .ok()
+        .and_then(|mut folders| folders.next()?.ok());
+    let part = |index: usize, whole: u64| {
+        let there = folder
+            .as_ref()
+            .map(|f| f.path().join(format!("{index}.part")));
+        let there = there.map_or(0, length);
+        if there == whole {
+            there
+        } else {
+            there / CHUNK * CHUNK
+        }
+    };
+    (0..)
+        .zip(originals)
+        .map(|(index, (name, contents))| {
+            length(recv_dir.join(name)).max(part(index, contents.len() as u64))
+        })
+        .sum()
+}
+
 /// Decide how a night ended from what each side said, what the network did to
-/// it, and what is on disk.
+/// it, and what is on disk. `kept` allows the folder with a kept transfer.
 pub fn classify(
     sender: &Side,
     receiver: &Side,
     applied: &[Applied],
     recv_dir: &Path,
     originals: &[(String, Vec<u8>)],
+    kept: bool,
 ) -> Verdict {
     let crashed = |side: &Side| matches!(side, Some(Err(e)) if e.starts_with(CRASH));
     if crashed(sender) || crashed(receiver) {
@@ -347,6 +432,9 @@ pub fn classify(
             return Verdict::Crashed;
         };
         let name = entry.file_name().to_string_lossy().into_owned();
+        if kept && name == KEPT {
+            continue;
+        }
         match originals.iter().find(|(n, _)| *n == name) {
             None => leftover = true,
             Some((_, contents)) => match std::fs::read(entry.path()) {
@@ -399,6 +487,7 @@ mod tests {
             deadline: Duration::from_secs(40),
             schedule,
             server_url: server.url.clone(),
+            resume: false,
         })
         .await
     }
@@ -417,7 +506,7 @@ mod tests {
             vec![Applied { dir, msg: 3, kind }]
         };
         let after = |applied: &[Applied], s: &Side, r: &Side| {
-            classify(s, r, applied, dir.path(), &originals)
+            classify(s, r, applied, dir.path(), &originals, false)
         };
         let judge = |s: &Side, r: &Side| after(&fault(Kind::Cut), s, r);
         let put = |name: &str, bytes: &[u8]| std::fs::write(dir.path().join(name), bytes).unwrap();
@@ -444,6 +533,13 @@ mod tests {
         assert_eq!(after(&[], &ok, &ok), Verdict::Identical);
         assert_eq!(after(&[], &err, &ok), Verdict::FalseError);
         assert_eq!(judge(&crashed, &ok), Verdict::Crashed);
+        // The folder with a kept transfer is left over, unless keeping is on.
+        let kept = dir.path().join(KEPT);
+        std::fs::create_dir(&kept).unwrap();
+        let keeping = |on| classify(&ok, &ok, &[], dir.path(), &originals, on);
+        assert_eq!(keeping(false), Verdict::HalfFile);
+        assert_eq!(keeping(true), Verdict::Identical);
+        std::fs::remove_dir(&kept).unwrap();
         // A half file, then wrong contents under a real name.
         put(".1.bin.x.part", b"half");
         assert_eq!(judge(&err, &err), Verdict::HalfFile);
@@ -452,7 +548,8 @@ mod tests {
         assert_eq!(judge(&ok, &ok), Verdict::Corrupt);
         // A folder that cannot be read cannot be judged.
         let gone = dir.path().join("missing");
-        assert_eq!(classify(&ok, &ok, &[], &gone, &originals), Verdict::Crashed);
+        let unread = classify(&ok, &ok, &[], &gone, &originals, false);
+        assert_eq!(unread, Verdict::Crashed);
         assert!(Verdict::FalseError.is_red() && !Verdict::ClearError.is_red());
     }
 
@@ -540,9 +637,17 @@ mod tests {
         let started = Instant::now();
         let (files, into) = (vec![file.clone()], out.path().to_path_buf());
         let limit = Duration::from_secs(90);
-        let done = relayed_transfer(&server.url, Schedule::none(1), slow, files, into, limit)
-            .await
-            .unwrap();
+        let done = relayed_transfer(
+            &server.url,
+            Schedule::none(1),
+            slow,
+            files,
+            into,
+            limit,
+            false,
+        )
+        .await
+        .unwrap();
         assert_eq!((done.sender, done.receiver), (Some(Ok(())), Some(Ok(()))));
         assert!(started.elapsed() > Duration::from_secs(12));
         let arrived = std::fs::read(out.path().join("slow.bin")).unwrap();
@@ -575,11 +680,19 @@ mod tests {
         accept.send(true).unwrap();
         let (files, screen) = ((0..5).map(path).collect(), ("s".into(), events.clone()));
         let (cancel, into) = (CancellationToken::new(), out.path().to_path_buf());
-        let send =
-            run_send_with_route(files, quic, &code, signaling, screen, cancel.clone(), route);
+        let send = run_send_with_route(
+            files,
+            quic,
+            &code,
+            signaling,
+            screen,
+            cancel.clone(),
+            route,
+            false,
+        );
         let (id, url) = ("r".into(), &server.url);
         let receive = run_receive_with_route(
-            id, into, &code, url, events, accepted, cancel, policy, route,
+            id, into, &code, url, events, accepted, cancel, policy, route, false,
         );
         let started = Instant::now();
         let both = async { tokio::join!(send, receive) };

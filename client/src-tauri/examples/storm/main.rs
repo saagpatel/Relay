@@ -7,7 +7,9 @@
 //!
 //! A seed decides every accident (schedule.rs), a middleman applies them to
 //! whole relay frames (middleman.rs), and each night ends in a verdict
-//! (night.rs). `run` plays many nights and draws a map (run.rs, map.rs);
+//! (night.rs). With `--resume` the receiver keeps what arrived, and a night that
+//! did not end well gets a second try, which must finish it.
+//! `run` plays many nights and draws a map (run.rs, map.rs);
 //! `report` draws it again from rows collected in one folder.
 
 mod map;
@@ -27,7 +29,7 @@ use server::Server;
 const USAGE: &str = "usage: storm run|report|night|schedule
   run, report:     --seed FIRST --nights N --out DIR, and for run --parts P
   night, schedule: --seed N [--cut|--silence|--no-faults] [--files F] [--size-kib K]
-  run, night:      [--deadline-secs 60] [--idle-secs 3]";
+  run, night:      [--deadline-secs 60] [--idle-secs 3] [--resume], and for run --cut";
 
 /// The value after `name`, or `default` when it is absent.
 fn arg<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T {
@@ -97,6 +99,7 @@ async fn command(args: &[String]) -> Result<String, String> {
                 deadline,
                 schedule,
                 server_url: server.url.clone(),
+                resume: has("--resume"),
             })
             .await;
             if night.verdict.is_red() {
@@ -113,6 +116,8 @@ async fn command(args: &[String]) -> Result<String, String> {
                 parts: arg(args, "--parts", 4u64).max(1),
                 deadline,
                 out: out.clone(),
+                resume: has("--resume"),
+                cuts: has("--cut"),
             })
             .await;
             // Draw what was recorded, even when the run broke off.

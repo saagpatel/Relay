@@ -491,7 +491,16 @@ async fn receive_files(
 
     // Everything is saved, so nothing that happens now changes the result. The
     // sender's goodbye is only awaited so that closing does not cut it off.
-    channel.recv().await.ok();
+    let goodbye = channel.recv().await;
+    // A sender says goodbye when it knows that everything is here. One that did
+    // not may think it failed and try again: then the record shows it that
+    // nothing is missing, and nothing is sent twice.
+    let heard = matches!(goodbye, Ok(PeerMessage::TransferComplete));
+    if !heard && !cancel.is_cancelled() {
+        if let Some(kept) = kept.take() {
+            kept.keep();
+        }
+    }
     Ok(())
 }
 

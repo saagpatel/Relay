@@ -175,13 +175,16 @@ pub async fn run_send_with_signaling(
         progress,
         cancel,
         Route::Auto,
+        false,
     )
     .await
 }
 
 /// `run_send_with_signaling` with an explicit route; `Route::RelayOnly`
-/// goes to the relay without waiting for a direct connection.
+/// goes to the relay without waiting for a direct connection. With `resume`
+/// it goes on behind what the receiver has of an earlier try.
 #[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
 pub async fn run_send_with_route(
     input_paths: Vec<PathBuf>,
     quic: QuicEndpoint,
@@ -190,6 +193,7 @@ pub async fn run_send_with_route(
     progress: (String, mpsc::UnboundedSender<ProgressEvent>),
     cancel: tokio_util::sync::CancellationToken,
     route: Route,
+    resume: bool,
 ) -> Result<(), crate::error::AppError> {
     let (session_id, progress_tx) = progress;
     progress_tx
@@ -334,7 +338,7 @@ pub async fn run_send_with_route(
     let (files, file_infos) = expand_paths(&input_paths).await?;
 
     // 8. Run transfer over the established transport
-    sender::run_send(
+    sender::run_send_resuming(
         session_id,
         files,
         file_infos,
@@ -342,6 +346,7 @@ pub async fn run_send_with_route(
         encryption_key,
         progress_tx,
         cancel,
+        resume,
     )
     .await
 }
