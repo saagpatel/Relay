@@ -308,7 +308,8 @@ mod tests {
         }
     }
 
-    /// Only the pinned peer, though the other one is where it is said to be.
+    /// Only the pinned peer, though the other one is where it is said to be, and
+    /// though somebody tries to pin that one in the meantime.
     #[tokio::test]
     async fn the_pin_decides_who_is_accepted_and_has_to_be_there() {
         let world = Arc::new(World::default());
@@ -324,8 +325,13 @@ mod tests {
         assert!(unpinned.expect("it waited").is_err());
         sender.0.pin_peer([7; 32]).unwrap();
         let accept = timeout(LIMIT, sender.0.accept_peer_behind_router(other.1));
-        let connect = other.0.connect(sender.1, sender.0.cert_fingerprint());
-        let (accepted, _) = tokio::join!(accept, timeout(LIMIT, connect));
+        let connect = async {
+            sender.0.pin_peer([7; 32]).unwrap();
+            assert!(sender.0.pin_peer(other.0.cert_fingerprint()).is_err());
+            let connect = other.0.connect(sender.1, sender.0.cert_fingerprint());
+            timeout(LIMIT, connect).await
+        };
+        let (accepted, _) = tokio::join!(accept, connect);
         assert!(accepted.is_err(), "it took another peer");
     }
 }

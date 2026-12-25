@@ -2,9 +2,8 @@
 //! over the real signaling server and the real QUIC code. Test code only.
 
 use std::net::SocketAddrV4;
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::join_all;
@@ -21,27 +20,17 @@ use crate::network::signaling::SignalingClient;
 use crate::transfer::code::TransferCode;
 use crate::transfer::progress::ProgressEvent;
 
+#[path = "../../tests/common/mod.rs"]
+mod common;
+
 struct Server(Child, String);
 
 impl Server {
     async fn start() -> Self {
-        static BUILT: OnceLock<PathBuf> = OnceLock::new();
-        let binary = BUILT.get_or_init(|| {
-            if let Some(ready) = std::env::var_os("RELAY_SERVER_BIN") {
-                return ready.into();
-            }
-            let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../server");
-            let built = Command::new("go")
-                .args(["build", "-o", "relay-server", "."])
-                .current_dir(&dir)
-                .status();
-            assert!(built.unwrap().success());
-            dir.join("relay-server")
-        });
         let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = probe.local_addr().unwrap();
         drop(probe);
-        let child = Command::new(binary)
+        let child = Command::new(common::server_binary())
             .args(["-addr", &address.to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())

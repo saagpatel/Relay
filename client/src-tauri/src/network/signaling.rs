@@ -18,6 +18,7 @@ use std::net::{SocketAddr, SocketAddrV4};
 use base64::prelude::*;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
+use serde_json::value::{to_raw_value, RawValue};
 use tokio_tungstenite::{
     connect_async_with_config,
     tungstenite::{protocol::WebSocketConfig, Error as WsError, Message},
@@ -57,8 +58,9 @@ struct SignalMessage {
     code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     peer_info: Option<PeerInfo>,
+    /// Not read with the message: a broken one must not lose the rest.
     #[serde(skip_serializing_if = "Option::is_none")]
-    payload: Option<serde_json::Value>,
+    payload: Option<Box<RawValue>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     protocol_version: Option<String>,
 }
@@ -89,8 +91,12 @@ const RELAY_SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 /// How long to wait for the signaling handshake, and for a sender's nameplate.
 pub const ALLOCATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Where a sealed outside address is in the payload of a key confirmation.
-const ADDRESS_FIELD: &str = "outside_address";
+/// The payload of a key confirmation.
+#[derive(Serialize, Deserialize)]
+struct Extra {
+    /// Sealed, see `homes`.
+    outside_address: String,
+}
 
 /// Associated data for a key-confirmation message sent by `role`.
 fn confirmation_aad(role: Role) -> Vec<u8> {
@@ -316,7 +322,9 @@ impl SignalingClient {
         let payload = our_address
             .map(|address| homes::seal(address, encryption_key, role))
             .transpose()?
-            .map(|sealed| serde_json::json!({ (ADDRESS_FIELD): sealed }));
+            .map(|outside_address| to_raw_value(&Extra { outside_address }))
+            .transpose()
+            .map_err(|e| AppError::Serialization(e.to_string()))?;
 
         // Pack nonce + ciphertext and base64-encode
         let mut packed = Vec::with_capacity(12 + ciphertext.len());
@@ -379,8 +387,10 @@ impl SignalingClient {
                     let their_address = msg
                         .payload
                         .as_ref()
-                        .and_then(|payload| payload.get(ADDRESS_FIELD)?.as_str())
-                        .and_then(|text| homes::unseal(text, encryption_key, role));
+                        .and_then(|payload| serde_json::from_str::<Extra>(payload.get()).ok())
+                        .and_then(|extra| {
+                            homes::unseal(&extra.outside_address, encryption_key, role)
+                        });
                     return Ok((fingerprint, their_address));
                 }
                 // Cancelled just now, for example. Nothing more comes from there.
@@ -663,6 +673,8 @@ mod tests {
             json!({ "outside_address": 7 }),
             json!({ "outside_address": "bm90IGFuIGFkZHJlc3M=" }),
             json!({ "outside_address": "x".repeat(1_000_000) }),
+            // Deeper than the library reads.
+            (0..1_000).fold(json!(7), |inner, _| json!([inner])),
         ];
         let mut cases = vec![(ours, None, ours), (None, None, None)];
         cases.extend(broken.map(|payload| (ours, Some(payload), None)));

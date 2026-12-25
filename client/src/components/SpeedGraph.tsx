@@ -81,13 +81,18 @@ export default function SpeedGraph(props: Props) {
     const maxTimestamp = history[history.length - 1].timestamp;
     const timeRange = maxTimestamp - minTimestamp || 1;
 
+    // The labels of the speed axis, and room for the widest of them.
+    const labels = [0, 1, 2, 3, 4].map((i) => formatSpeed(maxSpeed * (1 - i / 4)));
+    ctx.font = "10px Inter, sans-serif";
+    const left = Math.ceil(Math.max(...labels.map((l) => ctx.measureText(l).width))) + 10;
+
     // Draw grid lines
     ctx.strokeStyle = palette.grid;
     ctx.lineWidth = 1;
     for (let i = 0; i <= 4; i++) {
       const y = padding + (height - 2 * padding) * (i / 4);
       ctx.beginPath();
-      ctx.moveTo(padding, y);
+      ctx.moveTo(left, y);
       ctx.lineTo(width - padding, y);
       ctx.stroke();
     }
@@ -96,8 +101,8 @@ export default function SpeedGraph(props: Props) {
     ctx.strokeStyle = palette.axis;
     ctx.lineWidth = 2;
     ctx.beginPath();
-    ctx.moveTo(padding, padding);
-    ctx.lineTo(padding, height - padding);
+    ctx.moveTo(left, padding);
+    ctx.lineTo(left, height - padding);
     ctx.lineTo(width - padding, height - padding);
     ctx.stroke();
 
@@ -107,7 +112,7 @@ export default function SpeedGraph(props: Props) {
     ctx.beginPath();
 
     history.forEach((point, i) => {
-      const x = padding + ((point.timestamp - minTimestamp) / timeRange) * (width - 2 * padding);
+      const x = left + ((point.timestamp - minTimestamp) / timeRange) * (width - left - padding);
       const y = height - padding - (point.speedBps / maxSpeed) * (height - 2 * padding);
 
       if (i === 0) {
@@ -123,30 +128,26 @@ export default function SpeedGraph(props: Props) {
     ctx.fillStyle = palette.line;
     ctx.globalAlpha = 0.2;
     ctx.lineTo(width - padding, height - padding);
-    ctx.lineTo(padding, height - padding);
+    ctx.lineTo(left, height - padding);
     ctx.closePath();
     ctx.fill();
     ctx.globalAlpha = 1;
 
     // Draw labels
     ctx.fillStyle = palette.text;
-    ctx.font = "10px Inter, sans-serif";
     ctx.textAlign = "right";
 
     // Y-axis labels (speed)
-    for (let i = 0; i <= 4; i++) {
-      const speed = maxSpeed * (1 - i / 4);
-      const y = padding + (height - 2 * padding) * (i / 4);
-      const label = formatSpeed(speed);
-      ctx.fillText(label, padding - 5, y + 3);
-    }
+    labels.forEach((label, i) => {
+      ctx.fillText(label, left - 5, padding + (height - 2 * padding) * (i / 4) + 3);
+    });
 
     // Current speed label
     const currentSpeed = history[history.length - 1]?.speedBps || 0;
     ctx.fillStyle = palette.textStrong;
     ctx.font = "12px Inter, sans-serif";
     ctx.textAlign = "left";
-    ctx.fillText(`Current: ${formatSpeed(currentSpeed)}`, padding + 5, padding + 15);
+    ctx.fillText(`Current: ${formatSpeed(currentSpeed)}`, left + 5, padding + 15);
   }
 
   function formatSpeed(bps: number): string {

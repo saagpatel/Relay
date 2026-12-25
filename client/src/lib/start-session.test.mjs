@@ -77,9 +77,10 @@ test("only the current start reports its error", async () => {
 test("an error that comes before the answer is heard once the session is known", async () => {
   const early = createEarlyEvents();
   const { state, on } = screen();
+  const heard = [];
   early.listen((event) => {
     assert.equal(event.session_id, state.sessionId);
-    state.phase = event.type;
+    heard.push(event.type);
   });
   early.keep({ type: "nothing was starting", session_id: "s3" });
   const start = async () => {
@@ -88,11 +89,10 @@ test("an error that comes before the answer is heard once the session is known",
     return "s3";
   };
   await startSession(always, start, { ...on, early });
-  assert.equal(state.phase, "error");
+  assert.deepEqual(heard, ["error"]);
   // Nothing is kept for later.
-  state.phase = "connecting";
   await startSession(always, async () => "s3", { ...on, early });
-  assert.equal(state.phase, "connecting");
+  assert.deepEqual(heard, ["error"]);
 });
 
 test("the events of an abandoned start are not heard", async () => {
