@@ -240,6 +240,7 @@ pub async fn run_receive_with_route(
         Route::RelayOnly => (None, None),
     };
 
+    let to = (&progress_tx, session_id.as_str());
     let mut transport = match peer_addr.or(outside) {
         Some(_) => {
             info!(
@@ -254,50 +255,26 @@ pub async fn run_receive_with_route(
             .await
             {
                 Ok(Ok((conn, lock))) => {
-                    info!("receive: direct QUIC connection established");
-                    signaling.disconnect().await.ok();
-
-                    announce_connection(&progress_tx, &session_id, "receive", false, lock);
-
-                    let (send, recv) = within(source_wait(), async {
-                        conn.accept_bi().await.map_err(|e| {
-                            crate::error::AppError::Network(format!("failed to accept stream: {e}"))
-                        })
-                    })
-                    .await?;
-                    Transport::Direct { send, recv }
-                }
-                Ok(Err(_)) => {
-                    if quic.requires_post_quantum() {
-                        warn!("receive: QUIC connect failed; post-quantum lock required, no relay");
-                        signaling.disconnect().await.ok();
-                        return Err(crate::error::AppError::PostQuantumRequired);
+                    // The sender may just have given this connection up. It counts once the sender
+                    // has opened the stream, and until then the server is still needed.
+                    let stream = async { Ok(conn.accept_bi().await) };
+                    match within(source_wait(), stream).await? {
+                        Ok((send, recv)) => {
+                            info!("receive: direct QUIC connection established");
+                            signaling.disconnect().await.ok();
+                            announce_connection(&progress_tx, &session_id, "receive", false, lock);
+                            Transport::Direct { send, recv }
+                        }
+                        Err(_) => {
+                            relay_instead("QUIC connection ended", &quic, signaling, &to).await?
+                        }
                     }
-                    warn!("receive: QUIC connect failed, falling back to relay");
-                    activate_relay(signaling, &progress_tx, &session_id).await?
                 }
-                Err(_) => {
-                    if quic.requires_post_quantum() {
-                        warn!(
-                            "receive: QUIC connect timed out; post-quantum lock required, no relay"
-                        );
-                        signaling.disconnect().await.ok();
-                        return Err(crate::error::AppError::PostQuantumRequired);
-                    }
-                    warn!("receive: QUIC connect timed out, falling back to relay");
-                    activate_relay(signaling, &progress_tx, &session_id).await?
-                }
+                Ok(Err(_)) => relay_instead("QUIC connect failed", &quic, signaling, &to).await?,
+                Err(_) => relay_instead("QUIC connect timed out", &quic, signaling, &to).await?,
             }
         }
-        None => {
-            if quic.requires_post_quantum() {
-                warn!("receive: no usable peer address; post-quantum lock required, no relay");
-                signaling.disconnect().await.ok();
-                return Err(crate::error::AppError::PostQuantumRequired);
-            }
-            warn!("receive: no usable peer address, going direct to relay");
-            activate_relay(signaling, &progress_tx, &session_id).await?
-        }
+        None => relay_instead("no usable peer address", &quic, signaling, &to).await?,
     };
 
     // 7. Run transfer over the established transport
@@ -333,6 +310,22 @@ async fn connect_to_either(
         Ok(connected) = attempt(outside, Duration::from_millis(300)) => Ok(connected),
         else => Err(crate::error::AppError::ConnectionTimeout),
     }
+}
+
+/// No direct connection: the relay, unless the post-quantum lock is required.
+async fn relay_instead(
+    why: &str,
+    quic: &QuicEndpoint,
+    signaling: SignalingClient,
+    (progress_tx, session_id): &(&mpsc::UnboundedSender<ProgressEvent>, &str),
+) -> Result<Transport, crate::error::AppError> {
+    if quic.requires_post_quantum() {
+        warn!("receive: {why}; post-quantum lock required, no relay");
+        signaling.disconnect().await.ok();
+        return Err(crate::error::AppError::PostQuantumRequired);
+    }
+    warn!("receive: {why}, falling back to relay");
+    activate_relay(signaling, progress_tx, session_id).await
 }
 
 /// Request relay mode from the signaling server, then convert the WebSocket

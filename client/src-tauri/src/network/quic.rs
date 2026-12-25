@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 use crate::error::{AppError, AppResult};
-use crate::network::homes::is_open_as_ever;
+use crate::network::homes::is_inside_a_home;
 use crate::network::lock::{self, negotiated_group, recording_provider, KeyLock, KxPolicy};
 
 /// SHA-256 of a DER certificate: what peers exchange during key confirmation.
@@ -196,13 +196,12 @@ impl QuicEndpoint {
     ///
     /// `peer` may be a lie, and then the router is open for a stranger. Handshakes are taken one
     /// after another, or both sides could keep different connections. So one that stalls must not
-    /// take the time of the right one: a stranger's has a limit, and after one that failed no
-    /// stranger gets another. `seen` is where the server sees the peer. From there and from inside
-    /// a home everything is as without all this.
+    /// take the time of the right one: one from the internet has a limit, and after one that failed
+    /// none from there gets another. That may be the peer's own address: somebody on the way can
+    /// stall there as well. From inside a home everything is as without all this.
     pub async fn accept_peer_behind_router(
         &self,
         peer: SocketAddr,
-        seen: Option<IpAddr>,
     ) -> AppResult<(Connection, KeyLock)> {
         let pinned = self.expected_client.read().ok().and_then(|pin| *pin);
         let pinned = pinned.ok_or_else(|| AppError::Crypto("no peer is pinned".into()))?;
@@ -211,7 +210,7 @@ impl QuicEndpoint {
             self.connect(peer, pinned).await.ok();
             std::future::pending().await
         };
-        let is_stranger = |from: IpAddr| !is_open_as_ever(from, seen);
+        let is_stranger = |from: IpAddr| !is_inside_a_home(from);
         let (conn, group) = tokio::select! {
             accepted = self.accept_peer_among(is_stranger) => accepted?,
             never = open_router => never,
