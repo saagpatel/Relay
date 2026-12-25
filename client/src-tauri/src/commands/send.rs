@@ -40,7 +40,9 @@ pub async fn start_send(
     app: AppHandle,
     file_paths: Vec<String>,
     signal_server_url: Option<String>,
-    require_post_quantum: Option<bool>,
+    // Required, not optional: a missing argument must fail the command, never
+    // quietly mean "not required".
+    require_post_quantum: bool,
 ) -> Result<SendStarted, String> {
     let input_paths: Vec<PathBuf> = file_paths.into_iter().map(PathBuf::from).collect();
 
@@ -52,7 +54,7 @@ pub async fn start_send(
     }
 
     // Set up QUIC endpoint (OS-assigned port)
-    let quic = QuicEndpoint::new_with(0, require_post_quantum.unwrap_or(false))
+    let quic = QuicEndpoint::new_with(0, require_post_quantum)
         .await
         .map_err(|e| e.to_string())?;
     let port = quic.local_addr().map_err(|e| e.to_string())?.port();
@@ -234,7 +236,7 @@ pub async fn run_send_with_signaling(
                     crate::error::AppError::PostQuantumRequired
                 } else {
                     crate::error::AppError::Network(
-                        "the other side left before a connection was made".into(),
+                        "signaling ended before a direct connection was made (the other side left, or the signaling server dropped)".into(),
                     )
                 });
             }

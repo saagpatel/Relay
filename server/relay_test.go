@@ -196,3 +196,91 @@ func TestNewTestServerHasRelay(t *testing.T) {
 	}
 	conn.Close()
 }
+
+// releasedCopyWaitsForRelay behaves like the released client while it waits
+// for the relay: it asks, then reads until "relay_active" or "error" and
+// ignores everything else, "peer_disconnected" included. It reports what ended
+// the wait: "active", "error", or "hung" if neither came in time.
+func releasedCopyWaitsForRelay(t *testing.T, conn *websocket.Conn, within time.Duration) string {
+	t.Helper()
+	if err := conn.WriteJSON(SignalMessage{Type: "relay_request"}); err != nil {
+		t.Fatalf("send relay_request failed: %v", err)
+	}
+	deadline := time.Now().Add(within)
+	for {
+		_ = conn.SetReadDeadline(deadline)
+		var msg SignalMessage
+		if err := conn.ReadJSON(&msg); err != nil {
+			return "hung"
+		}
+		switch msg.Type {
+		case "relay_active":
+			return "active"
+		case "error":
+			return "error"
+		}
+	}
+}
+
+// A released client waiting for the relay ignores peer_disconnected, so when
+// the other side leaves the server must also send an error, which it treats as
+// final. Otherwise it waits out the server's whole session limit.
+func TestLeavingEndsTheRelayWaitOfAReleasedClient(t *testing.T) {
+	_, ts := newTestServer(t, 100, 10*time.Minute)
+	defer ts.Close()
+
+	sender := dialWS(t, ts, "left-during-relay")
+	receiver := dialWS(t, ts, "left-during-relay")
+	defer receiver.Close()
+	register(sender, "sender")
+	register(receiver, "receiver")
+	readMsg(t, sender)
+	readMsg(t, receiver)
+
+	// The sender refuses by leaving, as a strict sender does.
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		_ = sender.Close()
+	}()
+	if got := releasedCopyWaitsForRelay(t, receiver, 3*time.Second); got != "error" {
+		t.Fatalf("a released client waiting for the relay ended with %q, want \"error\"", got)
+	}
+}
+
+// A relay request with nobody on the other side cannot ever start: say so.
+func TestRelayRequestWithNobodyThereIsAnError(t *testing.T) {
+	_, ts := newTestServer(t, 100, 10*time.Minute)
+	defer ts.Close()
+
+	sender := dialWS(t, ts, "relay-alone")
+	defer sender.Close()
+	register(sender, "sender")
+	if got := releasedCopyWaitsForRelay(t, sender, 3*time.Second); got != "error" {
+		t.Fatalf("a relay request with no peer ended with %q, want \"error\"", got)
+	}
+}
+
+// A peer that leaves someone who never asked for the relay still gets only the
+// plain notice; the error is for those who are waiting on the relay.
+func TestLeavingWithoutARelayRequestSendsNoError(t *testing.T) {
+	_, ts := newTestServer(t, 100, 10*time.Minute)
+	defer ts.Close()
+
+	sender := dialWS(t, ts, "left-plain")
+	receiver := dialWS(t, ts, "left-plain")
+	defer receiver.Close()
+	register(sender, "sender")
+	register(receiver, "receiver")
+	readMsg(t, sender)
+	readMsg(t, receiver)
+
+	_ = sender.Close()
+	if msg := readMsg(t, receiver); msg.Type != "peer_disconnected" {
+		t.Fatalf("expected peer_disconnected, got %q", msg.Type)
+	}
+	_ = receiver.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	var extra SignalMessage
+	if err := receiver.ReadJSON(&extra); err == nil {
+		t.Fatalf("unexpected extra message %q after peer_disconnected", extra.Type)
+	}
+}
