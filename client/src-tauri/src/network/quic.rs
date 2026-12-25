@@ -6,12 +6,12 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
+use rustls::{DigitallySignedStruct, DistinguishedName, NamedGroup, SignatureScheme};
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 use crate::error::{AppError, AppResult};
-use crate::network::lock::{lease_provider, KeyLock, KxPolicy, KxRecorder};
+use crate::network::lock::{recording_provider, KeyLock, KxPolicy, KxRecorder};
 
 /// SHA-256 of a DER certificate: what peers exchange during key confirmation.
 pub fn fingerprint(cert: &CertificateDer<'_>) -> [u8; 32] {
@@ -34,19 +34,8 @@ pub struct QuicEndpoint {
     cert_fingerprint: [u8; 32],
     /// The client fingerprint the server side accepts; None rejects everyone.
     expected_client: Arc<RwLock<Option<[u8; 32]>>>,
-    /// Key exchange of the last handshake this endpoint accepted.
-    accepted_kx: KxRecorder,
-    /// Key exchange of the last connection this endpoint made.
-    connected_kx: KxRecorder,
-    /// Provider for connections this endpoint makes.
-    client_provider: Arc<rustls::crypto::CryptoProvider>,
-    /// The two provider loans (see `lease_provider`); returned when the
-    /// endpoint is dropped.
-    _leases: (Arc<()>, Arc<()>),
-    /// One handshake at a time per direction: the recorded group belongs to
-    /// the handshake in flight, so overlapping calls must not share the slot.
-    accept_gate: tokio::sync::Mutex<()>,
-    connect_gate: tokio::sync::Mutex<()>,
+    /// Which key-exchange groups this endpoint offers and accepts.
+    policy: KxPolicy,
 }
 
 impl QuicEndpoint {
@@ -73,29 +62,14 @@ impl QuicEndpoint {
         let cert_fingerprint = fingerprint(&cert_der);
 
         let expected_client = Arc::new(RwLock::new(None));
-        let accepted = lease_provider(policy);
-        let connected = lease_provider(policy);
-        let (accepted_kx, connected_kx) = (accepted.recorder.clone(), connected.recorder.clone());
-        let client_provider = connected.provider.clone();
-        let server_crypto = rustls::ServerConfig::builder_with_provider(accepted.provider.clone())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(|e| AppError::Crypto(format!("server TLS versions: {e}")))?
-            .with_client_cert_verifier(Arc::new(PinnedClientVerifier {
-                expected: expected_client.clone(),
-                algorithms: algorithms(),
-            }))
-            .with_single_cert(vec![cert_der.clone()], key_der.clone_key().into())
-            .map_err(|e| AppError::Crypto(format!("server TLS config: {e}")))?;
-
-        let server_config = ServerConfig::with_crypto(Arc::new(
-            quinn::crypto::rustls::QuicServerConfig::try_from(server_crypto)
-                .map_err(|e| AppError::Crypto(format!("QUIC server config: {e}")))?,
-        ));
+        // quinn needs a config to listen with. Every handshake gets its own in
+        // `accept_peer_with_group`, so this one's record is never read.
+        let (listen_config, _) = server_config(&cert_der, &key_der, &expected_client, policy)?;
 
         let addr: SocketAddr = format!("0.0.0.0:{port}")
             .parse()
             .map_err(|e| AppError::Network(format!("bad bind address: {e}")))?;
-        let endpoint = Endpoint::server(server_config, addr)
+        let endpoint = Endpoint::server(listen_config, addr)
             .map_err(|e| AppError::Network(format!("failed to bind QUIC endpoint: {e}")))?;
 
         info!(
@@ -111,12 +85,7 @@ impl QuicEndpoint {
             key_der,
             cert_fingerprint,
             expected_client,
-            accepted_kx,
-            connected_kx,
-            client_provider,
-            _leases: (accepted.lease, connected.lease),
-            accept_gate: tokio::sync::Mutex::new(()),
-            connect_gate: tokio::sync::Mutex::new(()),
+            policy,
         })
     }
 
@@ -138,12 +107,16 @@ impl QuicEndpoint {
         self.accept_peer_with_lock().await.map(|(conn, _)| conn)
     }
 
-    /// Like `accept_peer`, and says which key exchange secured the connection.
-    ///
-    /// Handshakes are taken one at a time and the record is cleared before
-    /// each, so the group read afterwards belongs to this connection.
+    /// Like `accept_peer`, and says which lock secured the connection.
     pub async fn accept_peer_with_lock(&self) -> AppResult<(Connection, KeyLock)> {
-        let _one_at_a_time = self.accept_gate.lock().await;
+        let (conn, group) = self.accept_peer_with_group().await?;
+        Ok((conn, KeyLock::from_group(group)))
+    }
+
+    /// Like `accept_peer`, and names the key-exchange group that secured the
+    /// connection. Each handshake has its own record, so a rejected or
+    /// overlapping one cannot be mistaken for this one.
+    pub async fn accept_peer_with_group(&self) -> AppResult<(Connection, Option<NamedGroup>)> {
         loop {
             let incoming = self
                 .endpoint
@@ -151,16 +124,24 @@ impl QuicEndpoint {
                 .await
                 .ok_or_else(|| AppError::Network("endpoint closed".into()))?;
             let remote = incoming.remote_address();
-            self.accepted_kx.clear();
-            match incoming.await {
+            let (config, record) = server_config(
+                &self.cert_der,
+                &self.key_der,
+                &self.expected_client,
+                self.policy,
+            )?;
+            let accepted = match incoming.accept_with(Arc::new(config)) {
+                Ok(connecting) => connecting.await,
+                Err(e) => Err(e),
+            };
+            match accepted {
                 Ok(conn) => {
-                    let lock = self.accepted_kx.lock();
+                    let group = record.group();
                     info!(
-                        "accepted pinned QUIC connection from {} ({:?})",
-                        conn.remote_address(),
-                        self.accepted_kx.group()
+                        "accepted pinned QUIC connection from {} ({group:?})",
+                        conn.remote_address()
                     );
-                    return Ok((conn, lock));
+                    return Ok((conn, group));
                 }
                 Err(e) => {
                     warn!("rejected QUIC connection from {remote}: {e}");
@@ -181,28 +162,37 @@ impl QuicEndpoint {
             .map(|(conn, _)| conn)
     }
 
-    /// Like `connect`, and says which key exchange secured the connection.
+    /// Like `connect`, and says which lock secured the connection.
     pub async fn connect_with_lock(
         &self,
         addr: SocketAddr,
         peer_fingerprint: [u8; 32],
     ) -> AppResult<(Connection, KeyLock)> {
-        let _one_at_a_time = self.connect_gate.lock().await;
-        self.connected_kx.clear();
-        let client_crypto =
-            rustls::ClientConfig::builder_with_provider(self.client_provider.clone())
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .map_err(|e| AppError::Crypto(format!("client TLS versions: {e}")))?
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(PinnedServerVerifier {
-                    expected: peer_fingerprint,
-                    algorithms: algorithms(),
-                }))
-                .with_client_auth_cert(
-                    vec![self.cert_der.clone()],
-                    PrivateKeyDer::Pkcs8(self.key_der.clone_key()),
-                )
-                .map_err(|e| AppError::Crypto(format!("client TLS config: {e}")))?;
+        let (conn, group) = self.connect_with_group(addr, peer_fingerprint).await?;
+        Ok((conn, KeyLock::from_group(group)))
+    }
+
+    /// Like `connect`, and names the key-exchange group that secured the
+    /// connection, from a record that belongs to this handshake alone.
+    pub async fn connect_with_group(
+        &self,
+        addr: SocketAddr,
+        peer_fingerprint: [u8; 32],
+    ) -> AppResult<(Connection, Option<NamedGroup>)> {
+        let (provider, record) = recording_provider(self.policy);
+        let client_crypto = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| AppError::Crypto(format!("client TLS versions: {e}")))?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(PinnedServerVerifier {
+                expected: peer_fingerprint,
+                algorithms: algorithms(),
+            }))
+            .with_client_auth_cert(
+                vec![self.cert_der.clone()],
+                PrivateKeyDer::Pkcs8(self.key_der.clone_key()),
+            )
+            .map_err(|e| AppError::Crypto(format!("client TLS config: {e}")))?;
 
         let client_config = quinn::ClientConfig::new(Arc::new(
             quinn::crypto::rustls::QuicClientConfig::try_from(client_crypto)
@@ -216,24 +206,9 @@ impl QuicEndpoint {
             .await
             .map_err(|e| AppError::Network(format!("connection failed: {e}")))?;
 
-        let lock = self.connected_kx.lock();
-        info!(
-            "connected to pinned peer at {addr} ({:?})",
-            self.connected_kx.group()
-        );
-        Ok((conn, lock))
-    }
-
-    /// The key-exchange group of the last connection this endpoint made, if
-    /// one completed.
-    pub fn connected_group(&self) -> Option<rustls::NamedGroup> {
-        self.connected_kx.group()
-    }
-
-    /// The key-exchange group of the last handshake this endpoint accepted, if
-    /// one completed.
-    pub fn accepted_group(&self) -> Option<rustls::NamedGroup> {
-        self.accepted_kx.group()
+        let group = record.group();
+        info!("connected to pinned peer at {addr} ({group:?})");
+        Ok((conn, group))
     }
 
     /// Our certificate (public; its fingerprint is what peers pin).
@@ -262,7 +237,31 @@ impl Drop for QuicEndpoint {
     }
 }
 
-/// The rustls provider for every QUIC handshake, on both sides.
+/// A server config for one handshake, and the record of its key exchange.
+fn server_config(
+    cert: &CertificateDer<'static>,
+    key: &PrivatePkcs8KeyDer<'static>,
+    expected_client: &Arc<RwLock<Option<[u8; 32]>>>,
+    policy: KxPolicy,
+) -> AppResult<(ServerConfig, KxRecorder)> {
+    let (provider, record) = recording_provider(policy);
+    let crypto = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| AppError::Crypto(format!("server TLS versions: {e}")))?
+        .with_client_cert_verifier(Arc::new(PinnedClientVerifier {
+            expected: expected_client.clone(),
+            algorithms: algorithms(),
+        }))
+        .with_single_cert(vec![cert.clone()], key.clone_key().into())
+        .map_err(|e| AppError::Crypto(format!("server TLS config: {e}")))?;
+    let config = ServerConfig::with_crypto(Arc::new(
+        quinn::crypto::rustls::QuicServerConfig::try_from(crypto)
+            .map_err(|e| AppError::Crypto(format!("QUIC server config: {e}")))?,
+    ));
+    Ok((config, record))
+}
+
+/// The rustls provider behind every QUIC handshake, on both sides.
 ///
 /// aws-lc-rs with `prefer-post-quantum` offers the hybrid X25519MLKEM768 key
 /// exchange first (X25519 and ML-KEM-768 combined, so the session key holds
