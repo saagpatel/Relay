@@ -53,6 +53,12 @@ jobs:
         with:
           toolchain: '1.98.1'
           components: rustfmt, clippy
+      # Compiled packages only, never this repository's own code. Pull requests read what main saved.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: client/src-tauri
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install Linux dependencies
         run: |
           sudo apt-get update
@@ -79,6 +85,12 @@ jobs:
         with:
           toolchain: '1.98.1'
           components: rustfmt, clippy
+      # Compiled packages only, never this repository's own code. Pull requests read what main saved.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: client/src-tauri
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Some tests start the real server, which they build first.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
