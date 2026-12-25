@@ -15,21 +15,21 @@ export default function CodeDisplay(props: Props) {
 
   return (
     <div class="space-y-3 text-center">
-      <p class="text-sm text-[#a0a0a0] uppercase tracking-wider">
+      <h2 tabindex="-1" data-screen-title class="text-sm text-muted uppercase tracking-wider">
         Transfer Code
-      </p>
+      </h2>
       <div
-        class="inline-flex items-center gap-3 px-6 py-4 bg-[#1e1e1e] border border-[#333] rounded-xl cursor-pointer hover:border-[#3b82f6] transition-colors"
+        class="inline-flex items-center gap-3 px-6 py-4 bg-raised border border-line rounded-xl cursor-pointer hover:border-focus transition-colors"
         onClick={copyCode}
       >
         <span class="text-3xl font-mono font-bold tracking-widest">
           {props.code}
         </span>
-        <button class="text-[#a0a0a0] hover:text-white text-sm transition-colors">
+        <button class="text-muted hover:text-fg text-sm transition-colors">
           {copied() ? "Copied!" : "Copy"}
         </button>
       </div>
-      <p class="text-sm text-[#a0a0a0]">
+      <p class="text-sm text-muted">
         Share this code with the receiver
       </p>
     </div>

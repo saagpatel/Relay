@@ -71,7 +71,7 @@ Pass:
 - Transfer completes
 - Completion summary matches expected file count and size
 - File contents match the source
-- Connection badge shows `Direct P2P`
+- The status line reads `Direct, post-quantum lock` (two current copies on one machine; `Direct, older lock` if one of them is an older build)
 
 Fail:
 - Pairing stalls
@@ -106,7 +106,10 @@ Fail:
 
 ### 5. Multi-file or folder transfer
 
+Drag two files and a folder from the file manager into the window, and send them.
+
 Pass:
+- The window says "Drop files to send" while they are over it, and lists all three after the drop
 - Nested visible files arrive intact
 - Relative paths are preserved
 - Counts and summary are correct
@@ -136,7 +139,7 @@ This must be validated before a public release claim.
 
 Pass:
 - A real transfer completes when direct QUIC is unavailable
-- UI shows `Relay`
+- The status line reads `Relayed, older lock`
 
 Fail:
 - Fallback never activates
@@ -150,7 +153,7 @@ Notes:
 
 - Build version or branch
 - Exact command used to launch server and client
-- Whether the run used `Direct P2P` or `Relay`
+- Which status line the run showed: `Direct, post-quantum lock`, `Direct, older lock` or `Relayed, older lock`
 - Screenshot of the main screen and completion screen
 - Any error text shown in the UI
 - Log snippet for failures

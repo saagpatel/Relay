@@ -1,9 +1,10 @@
-import { For } from "solid-js";
+import { For, Show } from "solid-js";
 import { formatBytes } from "../lib/format";
 
 interface FileItem {
   name: string;
-  size: number;
+  /** Left out when it is not known yet: files just chosen to be sent. */
+  size?: number;
   status?: "pending" | "transferring" | "completed" | "failed";
 }
 
@@ -19,11 +20,11 @@ export default function FileList(props: Props) {
         {(file) => (
           <div
             class={`flex items-center justify-between px-3 py-2 rounded-lg ${
-              props.compact ? "bg-transparent" : "bg-[#141414]"
+              props.compact ? "bg-transparent" : "bg-surface"
             }`}
           >
             <div class="flex items-center gap-2 min-w-0">
-              <span class="text-[#a0a0a0] text-sm flex-shrink-0">
+              <span class="text-muted text-sm flex-shrink-0">
                 {file.status === "completed"
                   ? "\u2713"
                   : file.status === "transferring"
@@ -34,9 +35,11 @@ export default function FileList(props: Props) {
               </span>
               <span class="truncate text-sm">{file.name}</span>
             </div>
-            <span class="text-[#a0a0a0] text-xs flex-shrink-0 ml-3">
-              {formatBytes(file.size)}
-            </span>
+            <Show when={file.size !== undefined}>
+              <span class="text-muted text-xs flex-shrink-0 ml-3">
+                {formatBytes(file.size ?? 0)}
+              </span>
+            </Show>
           </div>
         )}
       </For>
