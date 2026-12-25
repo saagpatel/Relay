@@ -220,12 +220,13 @@ pub(crate) mod tests {
         assert_eq!(found, Some("192.0.2.1:2222".parse().unwrap()));
     }
 
-    /// Neither a long answer nor one with something after its end is cut to fit.
+    /// Neither a long answer nor one with something after its end is cut to fit,
+    /// though what comes after is well formed.
     #[tokio::test]
     async fn an_answer_is_taken_whole_or_not_at_all() {
         let long = [&[0x80, 0x22, 0x20, 0x00][..], &[b'x'; 0x2000]].concat();
         let address = "192.0.2.1:2222".parse().unwrap();
-        for (after, expected) in [(&[][..], Some(address)), (&[0; 4][..], None)] {
+        for (after, expected) in [(&[][..], Some(address)), (&[0x80, 0x22, 0, 0][..], None)] {
             let ((client, home), (server, place)) = (socket().await, socket().await);
             let answering = async {
                 let mut question = [0; 64];
