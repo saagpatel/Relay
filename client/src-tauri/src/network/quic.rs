@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use quinn::{Connection, Endpoint, ServerConfig};
@@ -13,6 +13,12 @@ use tracing::{info, warn};
 
 use crate::error::{AppError, AppResult};
 use crate::network::lock::{recording_provider, KeyLock, KxPolicy, KxRecorder};
+
+/// How many incoming handshakes one endpoint takes in its lifetime. The real
+/// peer needs one. A stranger who reaches the port can start handshakes that
+/// fail the pin, and each leaves a little memory behind (see
+/// `recording_provider`), so past this many the endpoint refuses them all.
+pub const MAX_INCOMING_HANDSHAKES: u64 = 32;
 
 /// SHA-256 of a DER certificate: what peers exchange during key confirmation.
 pub fn fingerprint(cert: &CertificateDer<'_>) -> [u8; 32] {
@@ -39,6 +45,8 @@ pub struct QuicEndpoint {
     policy: KxPolicy,
     /// Set when a peer was turned away for lacking the post-quantum lock.
     refused_older_lock: Arc<AtomicBool>,
+    /// Incoming connections seen so far (see `MAX_INCOMING_HANDSHAKES`).
+    incoming_seen: AtomicU64,
 }
 
 impl QuicEndpoint {
@@ -97,6 +105,7 @@ impl QuicEndpoint {
             expected_client,
             policy,
             refused_older_lock: Arc::new(AtomicBool::new(false)),
+            incoming_seen: AtomicU64::new(0),
         })
     }
 
@@ -135,6 +144,15 @@ impl QuicEndpoint {
                 .await
                 .ok_or_else(|| AppError::Network("endpoint closed".into()))?;
             let remote = incoming.remote_address();
+            // Counted before anything is made for this handshake.
+            let seen = self.incoming_seen.fetch_add(1, Ordering::SeqCst);
+            if seen >= MAX_INCOMING_HANDSHAKES {
+                if seen == MAX_INCOMING_HANDSHAKES {
+                    warn!("too many incoming QUIC handshakes; refusing any more");
+                }
+                incoming.refuse();
+                continue;
+            }
             let (config, record) = server_config(
                 &self.cert_der,
                 &self.key_der,
