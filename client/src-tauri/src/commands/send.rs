@@ -6,9 +6,10 @@ use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
 use crate::crypto::spake::KeyExchange;
+use crate::network::lock::KeyLock;
 use crate::network::quic::QuicEndpoint;
 use crate::network::relay::RelayStream;
-use crate::network::signaling::SignalingClient;
+use crate::network::signaling::{RelaySignal, SignalingClient};
 use crate::network::transport::Transport;
 use crate::protocol::messages::FileInfo;
 use crate::transfer::code::TransferCode;
@@ -16,7 +17,7 @@ use crate::transfer::progress::ProgressEvent;
 use crate::transfer::sender;
 use crate::transfer::session::{TransferRole, TransferSession};
 
-use super::transfer::SessionStore;
+use super::transfer::{announce_connection, SessionStore};
 
 const DEFAULT_SIGNAL_URL: &str = "ws://localhost:8080";
 
@@ -140,15 +141,19 @@ pub async fn start_send(
 
 /// What happened during the QUIC/relay race.
 enum RaceOutcome {
-    /// Direct QUIC connection succeeded.
-    QuicConnected(quinn::Connection),
+    /// Direct QUIC connection succeeded, secured with this key exchange.
+    QuicConnected(quinn::Connection, KeyLock),
     /// QUIC failed or peer requested relay — need to fall back.
     FallbackToRelay,
 }
 
 /// Full send flow with signaling server for peer discovery, SPAKE2 key exchange,
 /// and fallback to relay if QUIC fails.
-async fn run_send_with_signaling(
+///
+/// Public so integration tests can run the real flow; the app calls it only
+/// through `start_send`.
+#[doc(hidden)]
+pub async fn run_send_with_signaling(
     input_paths: Vec<PathBuf>,
     quic: QuicEndpoint,
     code: &str,
@@ -191,57 +196,70 @@ async fn run_send_with_signaling(
         SENDER_QUIC_TIMEOUT.as_secs()
     );
 
-    let race_outcome: RaceOutcome = tokio::select! {
-        result = async {
-            tokio::time::timeout(SENDER_QUIC_TIMEOUT, quic.accept_peer()).await
-        } => {
-            match result {
-                Ok(Ok(conn)) => {
+    let accept = tokio::time::timeout(SENDER_QUIC_TIMEOUT, quic.accept_peer_with_lock());
+    tokio::pin!(accept);
+    // Once the signaling connection ends (the receiver disconnects as soon as
+    // its direct connection is up) only the QUIC accept can still decide the
+    // race; a departure is not a request for the relay.
+    let mut signaling_open = true;
+    let race_outcome: RaceOutcome = loop {
+        tokio::select! {
+            result = &mut accept => {
+                let direct = match result {
+                    Ok(Ok(connected)) => Some(connected),
+                    Ok(Err(e)) => {
+                        warn!("send: QUIC accept failed: {e}");
+                        None
+                    }
+                    Err(_) => {
+                        warn!("send: QUIC accept timed out");
+                        None
+                    }
+                };
+                if let Some((conn, lock)) = direct {
                     info!("send: direct QUIC connection established");
-                    RaceOutcome::QuicConnected(conn)
+                    break RaceOutcome::QuicConnected(conn, lock);
                 }
-                Ok(Err(e)) => {
-                    warn!("send: QUIC accept failed: {e}, falling back to relay");
-                    RaceOutcome::FallbackToRelay
+                if signaling_open {
+                    info!("send: falling back to relay");
+                    break RaceOutcome::FallbackToRelay;
                 }
-                Err(_) => {
-                    warn!("send: QUIC accept timed out, falling back to relay");
-                    RaceOutcome::FallbackToRelay
+                // The receiver left and no direct connection came: there is
+                // nobody to relay to.
+                signaling.disconnect().await.ok();
+                return Err(crate::error::AppError::Network(
+                    "the other side left before a connection was made".into(),
+                ));
+            }
+
+            signal = signaling.watch_for_relay_request(), if signaling_open => {
+                match signal {
+                    Ok(RelaySignal::Requested) => {
+                        info!("send: peer requested relay");
+                        break RaceOutcome::FallbackToRelay;
+                    }
+                    Ok(RelaySignal::Other) => {}
+                    Ok(RelaySignal::PeerLeft) | Err(_) => {
+                        info!("send: signaling ended; waiting for the direct connection");
+                        signaling_open = false;
+                    }
                 }
             }
-        }
 
-        result = signaling.check_for_relay_request() => {
-            match result {
-                Ok(true) => {
-                    info!("send: peer requested relay");
-                    RaceOutcome::FallbackToRelay
-                }
-                Ok(false) | Err(_) => {
-                    warn!("send: signaling message during QUIC wait, falling back to relay");
-                    RaceOutcome::FallbackToRelay
-                }
+            _ = cancel.cancelled() => {
+                signaling.disconnect().await.ok();
+                return Err(crate::error::AppError::Cancelled);
             }
-        }
-
-        _ = cancel.cancelled() => {
-            signaling.disconnect().await.ok();
-            return Err(crate::error::AppError::Cancelled);
         }
     };
 
     // 7. Build transport based on race outcome.
     let mut transport = match race_outcome {
-        RaceOutcome::QuicConnected(conn) => {
+        RaceOutcome::QuicConnected(conn, lock) => {
             // Direct connection — disconnect signaling, we don't need it anymore.
             signaling.disconnect().await.ok();
 
-            progress_tx
-                .send(ProgressEvent::ConnectionTypeChanged {
-                    session_id: session_id.clone(),
-                    connection_type: "direct".into(),
-                })
-                .ok();
+            announce_connection(&progress_tx, &session_id, "send", false, lock);
 
             let (send, recv) = conn.open_bi().await.map_err(|e| {
                 crate::error::AppError::Network(format!("failed to open stream: {e}"))
@@ -252,12 +270,7 @@ async fn run_send_with_signaling(
             // Request relay, then hand off the WebSocket for data transfer.
             signaling.request_relay().await?;
 
-            progress_tx
-                .send(ProgressEvent::ConnectionTypeChanged {
-                    session_id: session_id.clone(),
-                    connection_type: "relay".into(),
-                })
-                .ok();
+            announce_connection(&progress_tx, &session_id, "send", true, KeyLock::Classical);
 
             let ws = signaling.into_ws();
             Transport::Relayed {

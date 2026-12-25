@@ -1,12 +1,14 @@
 // QUIC key exchange is hybrid post-quantum (X25519MLKEM768) in both
 // directions, with classical X25519 kept only as a fallback for older peers.
 // Each test runs a peer that offers or accepts a single key-exchange group,
-// so a handshake succeeds only if Relay's endpoint supports that group.
+// so a handshake succeeds only if Relay's endpoint supports that group, and
+// Relay's record of the completed group (the "lock") matches what was used.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use relay_lib::network::lock::{KeyLock, KxRecorder};
 use relay_lib::network::quic::{crypto_provider, fingerprint, QuicEndpoint};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::aws_lc_rs::kx_group::{X25519, X25519MLKEM768};
@@ -53,7 +55,12 @@ fn server_with(group: &'static dyn SupportedKxGroup) -> (quinn::Endpoint, [u8; 3
     (endpoint, fp)
 }
 
-async fn relay_client_connects_to(group: &'static dyn SupportedKxGroup) -> bool {
+/// Connect Relay's client to a server that accepts only `group`; the lock it
+/// recorded, or None when the handshake failed.
+async fn relay_client_connects_to_with(
+    endpoint: QuicEndpoint,
+    group: &'static dyn SupportedKxGroup,
+) -> Option<KeyLock> {
     let (server, server_fp) = server_with(group);
     let server_addr = loopback(server.local_addr().unwrap());
     let accept = tokio::spawn(async move {
@@ -61,15 +68,53 @@ async fn relay_client_connects_to(group: &'static dyn SupportedKxGroup) -> bool 
             let _ = incoming.await;
         }
     });
-    let client = QuicEndpoint::new(0).await.unwrap();
     let result = tokio::time::timeout(
         Duration::from_secs(5),
-        client.connect(server_addr, server_fp),
+        endpoint.connect_with_lock(server_addr, server_fp),
     )
     .await
     .expect("connect must not hang");
     accept.abort();
-    result.is_ok()
+    result.ok().map(|(_, lock)| lock)
+}
+
+async fn relay_client_connects_to(group: &'static dyn SupportedKxGroup) -> Option<KeyLock> {
+    relay_client_connects_to_with(QuicEndpoint::new(0).await.unwrap(), group).await
+}
+
+/// Two connects overlapping on one endpoint, one to a hybrid server and one to
+/// a classical-only server, each report their own lock.
+#[tokio::test]
+async fn overlapping_connects_each_report_their_own_lock() {
+    let (hybrid, hybrid_fp) = server_with(X25519MLKEM768);
+    let (classical, classical_fp) = server_with(X25519);
+    let (hybrid_addr, classical_addr) = (
+        loopback(hybrid.local_addr().unwrap()),
+        loopback(classical.local_addr().unwrap()),
+    );
+    for server in [hybrid, classical] {
+        tokio::spawn(async move {
+            while let Some(incoming) = server.accept().await {
+                tokio::spawn(async move {
+                    let _ = incoming.await;
+                });
+            }
+        });
+    }
+    let endpoint = Arc::new(QuicEndpoint::new(0).await.unwrap());
+    for _ in 0..5 {
+        let (a, b) = (endpoint.clone(), endpoint.clone());
+        let hybrid_conn =
+            tokio::spawn(async move { a.connect_with_lock(hybrid_addr, hybrid_fp).await });
+        let classical_conn =
+            tokio::spawn(async move { b.connect_with_lock(classical_addr, classical_fp).await });
+        let (h, c) = (
+            hybrid_conn.await.unwrap().unwrap(),
+            classical_conn.await.unwrap().unwrap(),
+        );
+        assert_eq!(h.1, KeyLock::PostQuantum);
+        assert_eq!(c.1, KeyLock::Classical);
+    }
 }
 
 #[test]
@@ -82,62 +127,71 @@ fn hybrid_group_is_offered_first() {
 /// accepts nothing but X25519MLKEM768.
 #[tokio::test]
 async fn client_negotiates_hybrid_key_exchange() {
-    assert!(relay_client_connects_to(X25519MLKEM768).await);
+    assert_eq!(
+        relay_client_connects_to(X25519MLKEM768).await,
+        Some(KeyLock::PostQuantum)
+    );
 }
 
 /// A peer without ML-KEM still connects over X25519, so mixed versions
 /// interoperate during an upgrade.
 #[tokio::test]
 async fn client_falls_back_to_x25519() {
-    assert!(relay_client_connects_to(X25519).await);
+    assert_eq!(
+        relay_client_connects_to(X25519).await,
+        Some(KeyLock::Classical)
+    );
 }
 
-/// The sender (QUIC server) completes a handshake with a pinned client that
-/// offers nothing but X25519MLKEM768.
-#[tokio::test]
-async fn server_negotiates_hybrid_key_exchange() {
-    #[derive(Debug)]
-    struct AnyServer;
-    impl ServerCertVerifier for AnyServer {
-        fn verify_server_cert(
-            &self,
-            _: &CertificateDer<'_>,
-            _: &[CertificateDer<'_>],
-            _: &ServerName<'_>,
-            _: &[u8],
-            _: UnixTime,
-        ) -> Result<ServerCertVerified, rustls::Error> {
-            Ok(ServerCertVerified::assertion())
-        }
-        fn verify_tls12_signature(
-            &self,
-            _: &[u8],
-            _: &CertificateDer<'_>,
-            _: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, rustls::Error> {
-            Ok(HandshakeSignatureValid::assertion())
-        }
-        fn verify_tls13_signature(
-            &self,
-            _: &[u8],
-            _: &CertificateDer<'_>,
-            _: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, rustls::Error> {
-            Ok(HandshakeSignatureValid::assertion())
-        }
-        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            crypto_provider()
-                .signature_verification_algorithms
-                .supported_schemes()
-        }
+#[derive(Debug)]
+struct AnyServer;
+impl ServerCertVerifier for AnyServer {
+    fn verify_server_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
     }
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+    fn verify_tls13_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        crypto_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
 
-    let sender = QuicEndpoint::new(0).await.unwrap();
+/// Connect a pinned client that offers only `group` to Relay's server side
+/// (`sender`); the lock the sender recorded, or None when no connection was
+/// accepted within `wait`.
+async fn relay_server_accepts_with(
+    sender: QuicEndpoint,
+    group: &'static dyn SupportedKxGroup,
+    wait: Duration,
+) -> (Option<KeyLock>, QuicEndpoint) {
     let (cert, key) = self_signed();
     sender.pin_peer(fingerprint(&cert)).unwrap();
     let sender_addr = loopback(sender.local_addr().unwrap());
 
-    let tls = rustls::ClientConfig::builder_with_provider(only(X25519MLKEM768))
+    let tls = rustls::ClientConfig::builder_with_provider(only(group))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .dangerous()
@@ -151,19 +205,80 @@ async fn server_negotiates_hybrid_key_exchange() {
     client.set_default_client_config(config);
 
     let accept = tokio::spawn(async move {
-        tokio::time::timeout(Duration::from_secs(5), sender.accept_peer())
+        let got = tokio::time::timeout(wait, sender.accept_peer_with_lock())
             .await
-            .is_ok_and(|r| r.is_ok())
+            .ok()
+            .and_then(|r| r.ok())
+            .map(|(_, lock)| lock);
+        (got, sender)
     });
-    let connected = tokio::time::timeout(
+    let _client_side = tokio::time::timeout(
         Duration::from_secs(5),
         client.connect(sender_addr, "relay.local").unwrap(),
     )
-    .await
-    .is_ok_and(|r| r.is_ok());
-    assert!(connected, "pinned hybrid-only client could not connect");
-    assert!(
-        accept.await.unwrap(),
-        "sender did not accept the hybrid-only client"
+    .await;
+    accept.await.unwrap()
+}
+
+/// The sender (QUIC server) completes a handshake with a pinned client that
+/// offers nothing but X25519MLKEM768.
+#[tokio::test]
+async fn server_negotiates_hybrid_key_exchange() {
+    let sender = QuicEndpoint::new(0).await.unwrap();
+    let (lock, _) = relay_server_accepts_with(sender, X25519MLKEM768, Duration::from_secs(5)).await;
+    assert_eq!(lock, Some(KeyLock::PostQuantum));
+}
+
+/// A classical-only client still connects to the sender, and the sender
+/// records the older lock rather than the new one.
+#[tokio::test]
+async fn server_records_x25519_fallback() {
+    let sender = QuicEndpoint::new(0).await.unwrap();
+    let (lock, _) = relay_server_accepts_with(sender, X25519, Duration::from_secs(5)).await;
+    assert_eq!(lock, Some(KeyLock::Classical));
+}
+
+/// Two Relay endpoints agree on the new lock, and both ends record it.
+#[tokio::test]
+async fn relay_to_relay_records_post_quantum_on_both_ends() {
+    let sender = QuicEndpoint::new(0).await.unwrap();
+    let receiver = QuicEndpoint::new(0).await.unwrap();
+    sender.pin_peer(receiver.cert_fingerprint()).unwrap();
+    let sender_addr = loopback(sender.local_addr().unwrap());
+    let sender_fp = sender.cert_fingerprint();
+    let accept = tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(5), sender.accept_peer_with_lock())
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+    });
+    let (_conn, receiver_lock) = receiver
+        .connect_with_lock(sender_addr, sender_fp)
+        .await
+        .unwrap();
+    assert_eq!(receiver_lock, KeyLock::PostQuantum);
+    assert_eq!(accept.await.unwrap(), KeyLock::PostQuantum);
+}
+
+/// Blocking the new lock on purpose: with only X25519 allowed on the peer,
+/// Relay never reports the post-quantum lock.
+#[test]
+fn no_record_is_never_post_quantum() {
+    assert_eq!(KeyLock::from_group(None), KeyLock::Classical);
+    assert_eq!(
+        KeyLock::from_group(Some(NamedGroup::X25519)),
+        KeyLock::Classical
     );
+    assert_eq!(
+        KeyLock::from_group(Some(NamedGroup::X25519MLKEM768)),
+        KeyLock::PostQuantum
+    );
+    assert_eq!(KxRecorder::new().lock(), KeyLock::Classical);
+    assert_eq!(KeyLock::Classical.describe(false), "Direct, older lock");
+    assert_eq!(
+        KeyLock::PostQuantum.describe(false),
+        "Direct, post-quantum lock"
+    );
+    assert_eq!(KeyLock::PostQuantum.describe(true), "Relayed, older lock");
 }

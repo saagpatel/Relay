@@ -61,6 +61,8 @@ export interface ConnectionTypeChangedEvent {
   type: "connectionTypeChanged";
   session_id: string;
   connection_type: "direct" | "relay";
+  /** Key exchange that secured the connection; relayed transfers are "classical". */
+  lock: "post_quantum" | "classical";
 }
 
 export type ProgressEvent =

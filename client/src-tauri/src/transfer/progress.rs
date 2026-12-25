@@ -3,6 +3,8 @@ use std::time::Instant;
 
 use serde::Serialize;
 
+use crate::network::lock::KeyLock;
+
 /// Tracks transfer progress, calculates speed and ETA.
 pub struct ProgressTracker {
     start_time: Instant,
@@ -136,9 +138,12 @@ pub enum ProgressEvent {
         session_id: String,
         files: Vec<FileOfferInfo>,
     },
+    /// Sent once the transport is chosen. `lock` is the key exchange that
+    /// secured a direct connection; relayed transfers are always `classical`.
     ConnectionTypeChanged {
         session_id: String,
         connection_type: String,
+        lock: KeyLock,
     },
 }
 

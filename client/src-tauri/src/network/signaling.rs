@@ -64,11 +64,25 @@ struct SignalMessage {
 type WsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+/// What the other peer's signaling traffic meant while a sender waits for a direct connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelaySignal {
+    /// The peer asked for the relay.
+    Requested,
+    /// The peer left the signaling room (it also does so once its direct connection is up).
+    PeerLeft,
+    /// Something else, ignored.
+    Other,
+}
+
 /// WebSocket client for the signaling server.
 pub struct SignalingClient {
     ws: WsStream,
     role: Option<Role>,
 }
+
+/// How long to wait in all for the other peer to opt in to the relay.
+const RELAY_SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How long to wait for the signaling handshake, and for a sender's nameplate.
 pub const ALLOCATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -368,9 +382,13 @@ impl SignalingClient {
         self.send_json(&msg).await?;
         info!("signaling: sent relay_request");
 
-        // Wait for relay_active
+        // Wait for relay_active. The other peer must opt in too, so a peer that
+        // never does cannot hold this open forever.
+        let deadline = tokio::time::Instant::now() + RELAY_SETUP_TIMEOUT;
         loop {
-            let msg = self.recv_json().await?;
+            let msg = tokio::time::timeout_at(deadline, self.recv_json())
+                .await
+                .map_err(|_| AppError::ConnectionTimeout)??;
             match msg.msg_type.as_str() {
                 "relay_active" => {
                     info!("signaling: relay mode activated");
@@ -392,6 +410,11 @@ impl SignalingClient {
                     let err_msg = msg.message.unwrap_or_else(|| "unknown error".into());
                     return Err(AppError::WebSocket(format!("relay error: {err_msg}")));
                 }
+                "peer_disconnected" => {
+                    return Err(AppError::WebSocket(
+                        "the other side left before the relay was ready".into(),
+                    ));
+                }
                 other => {
                     debug!("signaling: ignoring '{other}' while waiting for relay_active");
                 }
@@ -399,22 +422,23 @@ impl SignalingClient {
         }
     }
 
-    /// Check for an incoming relay request from the peer.
-    /// Returns Ok(true) if a relay_request was received, Ok(false) for other messages.
-    pub async fn check_for_relay_request(&mut self) -> AppResult<bool> {
+    /// Wait for the next signaling message and say what it was. A departure is
+    /// reported as `PeerLeft`, never as a request for the relay.
+    pub async fn watch_for_relay_request(&mut self) -> AppResult<RelaySignal> {
         let msg = self.recv_json().await?;
         match msg.msg_type.as_str() {
             "relay_request" => {
                 info!("signaling: peer requested relay");
-                Ok(true)
+                Ok(RelaySignal::Requested)
             }
+            "peer_disconnected" => Ok(RelaySignal::PeerLeft),
             "error" => {
                 let err_msg = msg.message.unwrap_or_else(|| "unknown error".into());
                 Err(AppError::WebSocket(format!("server error: {err_msg}")))
             }
             other => {
                 debug!("signaling: got '{other}' instead of relay_request");
-                Ok(false)
+                Ok(RelaySignal::Other)
             }
         }
     }

@@ -1,0 +1,205 @@
+//! Which key exchange secured a QUIC connection.
+//!
+//! quinn does not report the key-exchange group a handshake settled on, so
+//! Relay wraps every group in its rustls provider. The wrapper forwards each
+//! call to the real group and notes which group completed. A group completes
+//! on the connecting side through `ActiveKeyExchange::complete` (or
+//! `complete_hybrid_component` when the peer picks the classical half of a
+//! hybrid offer) and on the accepting side through `start_and_complete`, so
+//! the note names the group that produced the session secret, not a group
+//! that was merely offered.
+
+use std::sync::{Arc, Mutex};
+
+use rustls::crypto::aws_lc_rs::kx_group::X25519;
+use rustls::crypto::{
+    ActiveKeyExchange, CompletedKeyExchange, CryptoProvider, SharedSecret, SupportedKxGroup,
+};
+use rustls::ffdhe_groups::FfdheGroup;
+use rustls::{Error, NamedGroup, ProtocolVersion, SupportedProtocolVersion};
+use serde::Serialize;
+
+/// The key exchange that secured a direct connection.
+///
+/// `PostQuantum` is claimed only when the completed group is the hybrid
+/// X25519MLKEM768. Anything else, or no record at all, is `Classical`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyLock {
+    PostQuantum,
+    Classical,
+}
+
+impl KeyLock {
+    pub fn from_group(group: Option<NamedGroup>) -> Self {
+        match group {
+            Some(NamedGroup::X25519MLKEM768) => KeyLock::PostQuantum,
+            _ => KeyLock::Classical,
+        }
+    }
+
+    /// The line shown to the user and written to the log.
+    pub fn describe(self, relayed: bool) -> &'static str {
+        match (relayed, self) {
+            (true, _) => "Relayed, older lock",
+            (false, KeyLock::PostQuantum) => "Direct, post-quantum lock",
+            (false, KeyLock::Classical) => "Direct, older lock",
+        }
+    }
+}
+
+/// Which key-exchange groups an endpoint offers and accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KxPolicy {
+    /// The hybrid post-quantum group first, X25519 as the fallback.
+    #[default]
+    Preferred,
+    /// X25519 only, like a build from before the hybrid group. For tests and
+    /// for deliberately blocking the new lock.
+    ClassicalOnly,
+}
+
+/// Holds the group the most recent handshake completed with.
+#[derive(Debug, Clone, Default)]
+pub struct KxRecorder(Arc<Mutex<Option<NamedGroup>>>);
+
+impl KxRecorder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Forget the previous handshake before starting the next one.
+    pub fn clear(&self) {
+        self.set(None);
+    }
+
+    /// The group the last handshake completed with, if one completed.
+    pub fn group(&self) -> Option<NamedGroup> {
+        self.0.lock().map(|g| *g).unwrap_or(None)
+    }
+
+    pub fn lock(&self) -> KeyLock {
+        KeyLock::from_group(self.group())
+    }
+
+    fn set(&self, group: Option<NamedGroup>) {
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = group;
+        }
+    }
+}
+
+/// aws-lc-rs with every key-exchange group wrapped to report to `recorder`.
+///
+/// rustls wants `&'static` groups, so each wrapper is leaked: a few dozen
+/// bytes per provider, and one provider per direction per endpoint.
+pub fn recording_provider(recorder: &KxRecorder, policy: KxPolicy) -> Arc<CryptoProvider> {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    match policy {
+        KxPolicy::Preferred => {}
+        KxPolicy::ClassicalOnly => provider.kx_groups = vec![X25519],
+    }
+    provider.kx_groups = provider
+        .kx_groups
+        .iter()
+        .map(|inner| {
+            let wrapped: &'static dyn SupportedKxGroup = Box::leak(Box::new(RecordingGroup {
+                inner: *inner,
+                recorder: recorder.clone(),
+            }));
+            wrapped
+        })
+        .collect();
+    Arc::new(provider)
+}
+
+#[derive(Debug)]
+struct RecordingGroup {
+    inner: &'static dyn SupportedKxGroup,
+    recorder: KxRecorder,
+}
+
+impl SupportedKxGroup for RecordingGroup {
+    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
+        Ok(Box::new(RecordingExchange {
+            inner: self.inner.start()?,
+            recorder: self.recorder.clone(),
+        }))
+    }
+
+    fn start_and_complete(&self, peer_pub_key: &[u8]) -> Result<CompletedKeyExchange, Error> {
+        let done = self.inner.start_and_complete(peer_pub_key)?;
+        self.recorder.set(Some(done.group));
+        Ok(done)
+    }
+
+    fn ffdhe_group(&self) -> Option<FfdheGroup<'static>> {
+        self.inner.ffdhe_group()
+    }
+
+    fn name(&self) -> NamedGroup {
+        self.inner.name()
+    }
+
+    fn fips(&self) -> bool {
+        self.inner.fips()
+    }
+
+    fn usable_for_version(&self, version: ProtocolVersion) -> bool {
+        self.inner.usable_for_version(version)
+    }
+}
+
+struct RecordingExchange {
+    inner: Box<dyn ActiveKeyExchange>,
+    recorder: KxRecorder,
+}
+
+impl ActiveKeyExchange for RecordingExchange {
+    fn complete(self: Box<Self>, peer_pub_key: &[u8]) -> Result<SharedSecret, Error> {
+        let group = self.inner.group();
+        let secret = self.inner.complete(peer_pub_key)?;
+        self.recorder.set(Some(group));
+        Ok(secret)
+    }
+
+    fn complete_for_tls_version(
+        self: Box<Self>,
+        peer_pub_key: &[u8],
+        tls_version: &SupportedProtocolVersion,
+    ) -> Result<SharedSecret, Error> {
+        let group = self.inner.group();
+        let secret = self
+            .inner
+            .complete_for_tls_version(peer_pub_key, tls_version)?;
+        self.recorder.set(Some(group));
+        Ok(secret)
+    }
+
+    fn hybrid_component(&self) -> Option<(NamedGroup, &[u8])> {
+        self.inner.hybrid_component()
+    }
+
+    fn complete_hybrid_component(
+        self: Box<Self>,
+        peer_pub_key: &[u8],
+    ) -> Result<SharedSecret, Error> {
+        // The peer chose the classical half of our hybrid offer.
+        let group = self.inner.hybrid_component().map(|(group, _)| group);
+        let secret = self.inner.complete_hybrid_component(peer_pub_key)?;
+        self.recorder.set(group);
+        Ok(secret)
+    }
+
+    fn pub_key(&self) -> &[u8] {
+        self.inner.pub_key()
+    }
+
+    fn ffdhe_group(&self) -> Option<FfdheGroup<'static>> {
+        self.inner.ffdhe_group()
+    }
+
+    fn group(&self) -> NamedGroup {
+        self.inner.group()
+    }
+}
