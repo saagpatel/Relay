@@ -46,7 +46,7 @@ The server tells each side the address it sees the other side at. Behind a proxy
 Two things must be true, or clients can claim any address:
 
 - The proxy writes `X-Forwarded-For` itself, or adds the caller at the right end. It must not pass on what a client sent and add nothing.
-- Only your proxies can connect from the addresses on the list. With `127.0.0.1` that includes every program on that machine.
+- Only your proxies have the addresses on the list. Nobody else may connect from one of them, neither to the server nor to the proxy: a client with such an address is taken for a proxy, and what it wrote into the header itself is believed. So name single addresses rather than a network that clients are in too. With `127.0.0.1` the list includes every program on that machine.
 
 For a proxy on the same machine, start the server with:
 
@@ -76,8 +76,9 @@ location / {
 ```
 
 - With several proxies in a row, name all of them, and let each one after the first add to the header (nginx: `$proxy_add_x_forwarded_for` instead of `$remote_addr`; Caddy: name the one in front in its own `trusted_proxies`). The server reads from the right and takes the first address that is not on the list. It counts a public address that you forgot as the client's.
-- In a container, the proxy's address is the one on the container network, such as `172.18.0.2` or `172.18.0.0/24`.
-- If the header is missing or unreadable, or names a private or reserved address, the other side is told `0.0.0.0` with port 0, which means unknown, and never the proxy's address. The transfer goes on. The server logs this once, without an address.
+- In a container, the proxy's address is the one on the container network, such as `172.18.0.2`. Give the proxy a fixed address there and name only that one: the whole network includes its gateway, and with some setups outside callers appear at the gateway. Do not publish the server's own port.
+- On Fly, the last address in the header is one of your app's own public addresses, not the client's. Name all of them, IPv4 and IPv6 (`fly ips list`), as well as the address that Fly's proxy connects from. With only the second one, every client is told your app's address as the other side's. If you are not sure, leave the setting off. This was not tried on Fly.
+- If the header is missing or unreadable, or names an address that nobody on the internet can have, such as a private one, the other side is told `0.0.0.0` with port 0, which means unknown, and never the proxy's address. The transfer goes on. The server logs this once, without an address.
 - A wrong value stops the server at the start. So do `*`, host names and `0.0.0.0/0`.
 - The port in the header is not used. The port that clients are told is the one the other side registered for QUIC. A router may use another one outside.
 - The [address responder](#address-responder) uses UDP, which does not go through an HTTP proxy. Its UDP port must be open from the internet to the address in `RELAY_STUN_ADDR`, past the proxy. This setting does not change what it sees.

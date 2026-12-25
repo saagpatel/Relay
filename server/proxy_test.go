@@ -97,6 +97,11 @@ func TestClientFromForwardedFor(t *testing.T) {
 		{"broadcast", []string{"255.255.255.255"}, unknown},
 		{"multicast", []string{"ff0e::5"}, unknown},
 		{"6to4", []string{"2002:a00:1::1"}, unknown},
+		{"Teredo", []string{"2001:0:1::1"}, unknown},
+		{"this network", []string{"0.1.2.3"}, unknown},
+		{"for protocols", []string{"192.0.0.8"}, unknown},
+		{"for speed tests", []string{"198.18.0.1"}, unknown},
+		{"never given out", []string{"240.0.0.1"}, unknown},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
