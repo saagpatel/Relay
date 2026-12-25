@@ -18,7 +18,6 @@ impl Dir {
         }
     }
 
-    #[allow(dead_code)] // for the middleman, which comes next
     pub fn index(self) -> usize {
         match self {
             Dir::SenderToReceiver => 0,
@@ -207,7 +206,6 @@ impl Schedule {
         Schedule { seed, faults }
     }
 
-    #[allow(dead_code)] // for the middleman, which comes next
     pub fn fault_at(&self, dir: Dir, msg: u32) -> Option<Kind> {
         self.faults
             .iter()
