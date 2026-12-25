@@ -4,8 +4,6 @@ export interface SettingsStore {
   signalServerUrl: string;
   defaultSaveDir: string;
   theme: "dark" | "light" | "system";
-  /** Connect only with the post-quantum lock; never fall back or use the relay. */
-  requirePostQuantum: boolean;
 }
 
 const stored = {
@@ -13,7 +11,6 @@ const stored = {
     localStorage.getItem("relay:signalServerUrl") || "ws://localhost:8080",
   defaultSaveDir: localStorage.getItem("relay:defaultSaveDir") || "",
   theme: (localStorage.getItem("relay:theme") as "dark" | "light" | "system") || "system",
-  requirePostQuantum: localStorage.getItem("relay:requirePostQuantum") === "true",
 };
 
 export const [settings, setSettings] = createStore<SettingsStore>(stored);

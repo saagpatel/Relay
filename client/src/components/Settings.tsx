@@ -44,25 +44,6 @@ export default function Settings(props: Props) {
         </div>
 
         <div class="space-y-2">
-          <label class="flex items-center gap-2 text-sm">
-            <input
-              type="checkbox"
-              checked={settings.requirePostQuantum}
-              onChange={(e) =>
-                updateSetting("requirePostQuantum", e.currentTarget.checked)
-              }
-            />
-            Require post-quantum lock
-          </label>
-          <p class="text-xs text-[#a0a0a0]">
-            Off by default. When on, Relay connects only with the post-quantum
-            lock. If the other copy is older, or this network blocks direct
-            connections, the transfer stops before anything is sent. The relay
-            is never used, because it uses the older lock.
-          </p>
-        </div>
-
-        <div class="space-y-2">
           <label class="text-sm text-[#a0a0a0]">Theme</label>
           <select
             value={settings.theme}
