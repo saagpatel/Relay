@@ -207,7 +207,10 @@ async fn a_file_that_cannot_be_read_does_not_throw_away_the_ones_before_it() {
     .await;
     assert!(matches!(sent, Err(AppError::Io(_))), "{sent:?}");
     let told = received.unwrap_err().to_string();
-    assert!(told.contains("stopped because of an error"), "{told}");
+    assert!(
+        told.contains("stopped: an error, shown on the sender's screen"),
+        "{told}"
+    );
     let expected: Vec<String> = (0..20).map(|i| format!("file-{i:04}.bin")).collect();
     assert_eq!(names(out.path()), expected);
 }

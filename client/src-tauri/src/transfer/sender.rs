@@ -76,7 +76,7 @@ async fn last_word(channel: &mut SecureChannel<'_>) -> AppError {
 async fn tell_stopped(channel: &mut SecureChannel<'_>, why: AppError) -> AppError {
     let reason = match why {
         AppError::Cancelled => "cancelled by sender",
-        _ => "the sender stopped because of an error, shown on its screen",
+        _ => "an error, shown on the sender's screen",
     };
     let reason = reason.into();
     if channel.send(&PeerMessage::Cancel { reason }).await.is_ok() {
