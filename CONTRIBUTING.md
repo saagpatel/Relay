@@ -36,8 +36,9 @@ Open an issue or start a discussion. Response time is typically within a few day
 Start at the repository root. The project has three separate lanes: Go in
 `server/`, Rust/Tauri in `client/src-tauri/`, and the frontend in `client/`.
 Use the toolchains and native OS packages in
-[test-build-release.yml](.github/workflows/test-build-release.yml) (Go 1.25.13,
-Node 22.12+, pnpm 10, stable Rust). Linux also needs GTK/WebKit Tauri prerequisites.
+[test-build-release.yml](.github/workflows/test-build-release.yml) (Go 1.27 from
+`server/go.mod`, Node 24 from `.node-version`, pnpm 12.12.1, Rust 1.98.1).
+Linux also needs GTK/WebKit Tauri prerequisites.
 
 Focused offline configuration coverage:
 
