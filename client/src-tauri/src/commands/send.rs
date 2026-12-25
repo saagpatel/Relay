@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
@@ -17,6 +17,7 @@ use crate::transfer::progress::ProgressEvent;
 use crate::transfer::sender;
 use crate::transfer::session::{TransferRole, TransferSession};
 
+use super::lock_rule::get_require_post_quantum;
 use super::transfer::{announce_connection, SessionStore};
 
 const DEFAULT_SIGNAL_URL: &str = "ws://localhost:8080";
@@ -36,12 +37,13 @@ pub struct SendStarted {
 
 /// Start a send operation: generate code, connect to signaling, exchange keys, transfer.
 #[tauri::command]
-pub async fn start_send(
-    app: AppHandle,
+pub async fn start_send<R: Runtime>(
+    app: AppHandle<R>,
     file_paths: Vec<String>,
     signal_server_url: Option<String>,
-    require_post_quantum: Option<bool>,
 ) -> Result<SendStarted, String> {
+    // Read once: this transfer keeps the rule it starts with.
+    let require_post_quantum = get_require_post_quantum(app.clone()).await;
     let input_paths: Vec<PathBuf> = file_paths.into_iter().map(PathBuf::from).collect();
 
     // Validate paths exist
@@ -52,7 +54,7 @@ pub async fn start_send(
     }
 
     // Set up QUIC endpoint (OS-assigned port)
-    let quic = QuicEndpoint::new_with(0, require_post_quantum.unwrap_or(false))
+    let quic = QuicEndpoint::new_with(0, require_post_quantum)
         .await
         .map_err(|e| e.to_string())?;
     let port = quic.local_addr().map_err(|e| e.to_string())?.port();
