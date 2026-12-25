@@ -2,7 +2,7 @@
 //! It will lie in a folder of this name inside the folder the person chose.
 //! Nothing makes it yet.
 
-use std::fs::Metadata;
+use std::fs::{File, Metadata};
 use std::path::Path;
 
 const FOLDER: &str = ".relay-unfinished";
@@ -33,6 +33,20 @@ pub fn leads_into_reserved(root: &Path, folder: &Path) -> bool {
                 _ => false,
             }
         })
+}
+
+/// Whether another program put a different file at `path`, or took ours away.
+pub(crate) fn was_replaced(path: &Path, open: &File) -> bool {
+    // Elsewhere files cannot be told apart.
+    cfg!(unix) && !is_the_same(path, open)
+}
+
+/// Whether the file at `path` is the one that is open here.
+fn is_the_same(path: &Path, open: &File) -> bool {
+    let (Ok(there), Ok(here)) = (std::fs::symlink_metadata(path), open.metadata()) else {
+        return false;
+    };
+    identity(&there).is_some_and(|id| identity(&here) == Some(id))
 }
 
 /// Device and number of a file or folder: equal only for the same one.
