@@ -529,7 +529,7 @@ test("a change of the lock that fails is told on every screen until one succeeds
   await relay.press("Close");
   assert.ok(box.warned(), "it has no answer yet");
   await relay.press("Settings");
-  assert.ok(relay.has("Relay is waiting to hear whether the last change holds."));
+  assert.ok(relay.has("Not confirmed yet."));
   await relay.press("Close");
   answer();
   await settle();
@@ -537,7 +537,7 @@ test("a change of the lock that fails is told on every screen until one succeeds
   assert.ok(relay.has("Waiting for receiver...") && box.warned());
   await relay.key(",", { metaKey: true, ctrlKey: true });
   assert.equal(box.state(), "off", "what holds, not what was clicked");
-  assert.ok(!relay.has("waiting to hear"));
+  assert.ok(!relay.has("Not confirmed yet."));
   assert.match(relay.find('[role="alert"]').textContent, /answered with an error.*set_require_post_quantum refused/);
   await box.click();
   assert.equal(box.state(), "off", "the box goes back");
