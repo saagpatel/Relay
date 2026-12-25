@@ -17,6 +17,7 @@ use crate::transfer::progress::ProgressEvent;
 use crate::transfer::sender;
 use crate::transfer::session::{TransferRole, TransferSession};
 
+use super::lock_rule::get_require_post_quantum;
 use super::transfer::{announce_connection, SessionStore};
 
 const DEFAULT_SIGNAL_URL: &str = "ws://localhost:8080";
@@ -40,10 +41,9 @@ pub async fn start_send(
     app: AppHandle,
     file_paths: Vec<String>,
     signal_server_url: Option<String>,
-    // Required, not optional: a missing argument must fail the command, never
-    // quietly mean "not required".
-    require_post_quantum: bool,
 ) -> Result<SendStarted, String> {
+    // Read once: this transfer keeps the rule it starts with.
+    let require_post_quantum = get_require_post_quantum(app.clone());
     let input_paths: Vec<PathBuf> = file_paths.into_iter().map(PathBuf::from).collect();
 
     // Validate paths exist

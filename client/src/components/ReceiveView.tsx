@@ -1,6 +1,6 @@
 import { createSignal, Show } from "solid-js";
 import { transfer, setTransfer, resetTransfer } from "../stores/transfer";
-import { requirePostQuantumNow, settings } from "../stores/settings";
+import { settings } from "../stores/settings";
 import { startReceive, acceptTransfer } from "../lib/tauri-bridge";
 import { cancelTransfer } from "../lib/tauri-bridge";
 import { formatBytes } from "../lib/format";
@@ -17,8 +17,7 @@ export default function ReceiveView() {
       const sessionId = await startReceive(
         code,
         dir,
-        settings.signalServerUrl || undefined,
-        requirePostQuantumNow()
+        settings.signalServerUrl || undefined
       );
       setTransfer("sessionId", sessionId);
     } catch (e) {
