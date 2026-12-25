@@ -145,6 +145,8 @@ struct Outcome {
     sent_sha256: String,
     /// SHA-256 of the received copy, when one arrived.
     received_sha256: Option<String>,
+    /// How long both sides took to finish (or give up).
+    elapsed: Duration,
 }
 
 impl Outcome {
@@ -182,6 +184,7 @@ async fn run_flow(
     receiver_policy: KxPolicy,
     unreachable_sender: bool,
 ) -> Outcome {
+    let started = std::time::Instant::now();
     let server = TestServer::start();
     let work = tempfile::tempdir().unwrap();
     let photo = work.path().join("photo.jpg");
@@ -268,6 +271,7 @@ async fn run_flow(
         receiver_events,
         sent_sha256: sha256_hex(&photo),
         received_sha256: received.exists().then(|| sha256_hex(&received)),
+        elapsed: started.elapsed(),
     }
 }
 
@@ -378,6 +382,20 @@ async fn strict_receiver_refuses_an_older_sender_without_the_relay() {
     assert!(!Outcome::completed(&out.receiver_events));
     assert!(!Outcome::completed(&out.sender_events));
     assert_eq!(out.received_sha256, None);
+    // The sender, which has no rule of its own, is not left waiting: it sees
+    // the receiver leave, gives up on a direct connection after its ten
+    // seconds, and does not go to the relay.
+    assert!(out.sender.is_err(), "sender: {:?}", out.sender);
+    assert_eq!(
+        out.sender_connection(),
+        None,
+        "the sender never used the relay"
+    );
+    assert!(
+        out.elapsed < Duration::from_secs(30),
+        "took {:?}",
+        out.elapsed
+    );
 }
 
 /// "Require post-quantum lock" on the sending side, receiver on the older
@@ -390,6 +408,39 @@ async fn strict_sender_refuses_an_older_receiver_and_the_relay() {
     assert!(!Outcome::completed(&out.sender_events));
     assert!(!Outcome::completed(&out.receiver_events));
     assert_eq!(out.received_sha256, None);
+    // The receiver, which asked for the relay, is told the other side left
+    // instead of waiting for a relay that will never start.
+    assert!(out.receiver.is_err(), "receiver: {:?}", out.receiver);
+    assert_eq!(
+        out.receiver_connection(),
+        None,
+        "the receiver never used the relay"
+    );
+    assert!(
+        out.elapsed < Duration::from_secs(20),
+        "took {:?}",
+        out.elapsed
+    );
+}
+
+/// The receiver leaves signaling the moment its direct connection is up. A
+/// strict sender must not read that as a request for the relay, however the
+/// two events line up, so repeated strict transfers all succeed.
+#[tokio::test]
+async fn strict_transfers_survive_the_receiver_leaving_signaling() {
+    for round in 0..6 {
+        let out = run_flow(KxPolicy::PostQuantumOnly, KxPolicy::PostQuantumOnly, false).await;
+        assert!(out.sender.is_ok(), "round {round}: sender {:?}", out.sender);
+        assert!(
+            out.receiver.is_ok(),
+            "round {round}: receiver {:?}",
+            out.receiver
+        );
+        assert_eq!(
+            out.received_sha256.as_deref(),
+            Some(out.sent_sha256.as_str())
+        );
+    }
 }
 
 /// "Require post-quantum lock" with no direct path: the receiver stops
