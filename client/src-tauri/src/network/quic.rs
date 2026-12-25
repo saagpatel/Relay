@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
@@ -10,18 +11,21 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Serve
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, NamedGroup, SignatureScheme};
 use sha2::{Digest, Sha256};
-use tokio::sync::{mpsc, Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, Mutex};
+use tokio::task::AbortHandle;
 use tracing::{info, warn};
 
 use crate::error::{AppError, AppResult};
 use crate::network::lock::{self, negotiated_group, recording_provider, KeyLock, KxPolicy};
 
-/// How many incoming handshakes one endpoint runs at once. Each gives its place
-/// back when it ends, however it ends.
+/// How many incoming handshakes one endpoint runs at once. When all places are
+/// taken, a new one gets the place of the oldest: the right peer needs about one
+/// round trip, so the oldest is the likeliest to be stalled. A flood pushes the
+/// right peer out only if this many more arrive within that round trip.
 pub const MAX_HANDSHAKES: usize = 32;
 
 /// How long one incoming handshake may take. A peer that starts one and falls
-/// silent would otherwise keep its place for quinn's idle limit, 30 seconds.
+/// silent would otherwise stay for quinn's idle limit, 30 seconds.
 /// From here on a handshake needs one round trip (two after a hello retry) and
 /// about 8 KB, post-quantum keys and padding included. QUIC repeats a lost
 /// flight after one second, so a slow line that also loses one still fits.
@@ -56,7 +60,8 @@ pub struct QuicEndpoint {
 /// The incoming handshakes of one endpoint, shared by all callers that wait in
 /// `accept_peer`, so that none of them drops a connection meant for another.
 struct IncomingHandshakes {
-    places: Arc<Semaphore>,
+    /// The handshakes that run, oldest first.
+    running: std::sync::Mutex<VecDeque<AbortHandle>>,
     callers: Arc<AtomicUsize>,
     done: mpsc::UnboundedSender<Connection>,
     /// Connections whose handshake and pin check succeeded.
@@ -67,18 +72,17 @@ impl IncomingHandshakes {
     fn new() -> Self {
         let (done, accepted) = mpsc::unbounded_channel();
         Self {
-            places: Arc::new(Semaphore::new(MAX_HANDSHAKES)),
+            running: Default::default(),
             callers: Arc::default(),
             done,
             accepted: Mutex::new(accepted),
         }
     }
 
-    /// Finish this handshake beside the others, in the place it was given.
-    fn run(&self, incoming: Incoming, place: OwnedSemaphorePermit) {
+    /// Finish this handshake beside the others.
+    fn run(&self, incoming: Incoming) {
         let (callers, done) = (self.callers.clone(), self.done.clone());
-        tokio::spawn(async move {
-            let _place = place;
+        let handshake = tokio::spawn(async move {
             let remote = incoming.remote_address();
             match tokio::time::timeout(HANDSHAKE_LIMIT, incoming).await {
                 // Dropping a connection nobody waits for closes it.
@@ -88,6 +92,14 @@ impl IncomingHandshakes {
                 Err(_) => warn!("gave up on a QUIC handshake from {remote}: too slow"),
             }
         });
+        let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        running.retain(|handshake| !handshake.is_finished());
+        if running.len() >= MAX_HANDSHAKES {
+            if let Some(oldest) = running.pop_front() {
+                oldest.abort();
+            }
+        }
+        running.push_back(handshake.abort_handle());
     }
 }
 
@@ -207,16 +219,12 @@ impl QuicEndpoint {
     /// overlapping handshake cannot be mistaken for this one.
     pub async fn accept_peer_with_group(&self) -> AppResult<(Connection, Option<NamedGroup>)> {
         let _caller = Caller::new(&self.incoming);
-        let next = || async {
-            let place = self.incoming.places.clone().acquire_owned().await;
-            (place, self.endpoint.accept().await)
-        };
         let accepted = || async { self.incoming.accepted.lock().await.recv().await };
         loop {
             tokio::select! {
-                (place, incoming) = next() => match (place, incoming) {
-                    (Ok(place), Some(incoming)) => self.incoming.run(incoming, place),
-                    _ => return Err(AppError::Network("endpoint closed".into())),
+                incoming = self.endpoint.accept() => match incoming {
+                    Some(incoming) => self.incoming.run(incoming),
+                    None => return Err(AppError::Network("endpoint closed".into())),
                 },
                 Some(conn) = accepted() => {
                     let group = negotiated_group(&conn);
@@ -463,9 +471,8 @@ mod tests {
 
             let caller = (!leaves_first).then(|| Caller::new(&sender.incoming));
             let accepting = async {
-                let place = sender.incoming.places.clone().acquire_owned().await;
                 let incoming = sender.endpoint.accept().await.unwrap();
-                sender.incoming.run(incoming, place.unwrap());
+                sender.incoming.run(incoming);
                 while caller.is_some() && sender.incoming.accepted.lock().await.is_empty() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
@@ -483,5 +490,34 @@ mod tests {
                 "left open (caller left first: {leaves_first})"
             );
         }
+    }
+
+    /// A peer that sends its first packet and falls silent is given up on after
+    /// `HANDSHAKE_LIMIT`, not after quinn's 30 seconds.
+    #[tokio::test]
+    async fn a_silent_handshake_ends_at_its_limit() {
+        let sender = QuicEndpoint::new(0).await.unwrap();
+        let client = QuicEndpoint::new(0).await.unwrap();
+        // Catch a real first packet on its way to a dead end and send it on.
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dead_end = socket.local_addr().unwrap();
+        let mut first = [0; 2048];
+        let len = tokio::select! {
+            _ = client.connect(dead_end, [0; 32]) => panic!("a dead end answered"),
+            got = socket.recv_from(&mut first) => got.unwrap().0,
+        };
+        let port = sender.local_addr().unwrap().port();
+        let addr = format!("127.0.0.1:{port}");
+        socket.send_to(&first[..len], &addr).await.unwrap();
+
+        sender.incoming.run(sender.endpoint.accept().await.unwrap());
+        let handshake = sender.incoming.running.lock().unwrap()[0].clone();
+        let ended = async {
+            while !handshake.is_finished() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let ended = tokio::time::timeout(HANDSHAKE_LIMIT + Duration::from_secs(2), ended).await;
+        assert!(ended.is_ok(), "still running");
     }
 }
