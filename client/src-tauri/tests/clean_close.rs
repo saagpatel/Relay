@@ -5,11 +5,15 @@ mod direct_pair;
 use std::io::Write;
 use std::time::Duration;
 
-use direct_pair::{make_files, names, offer, offered, small_file, within, Pair, KEY};
+use direct_pair::{
+    make_files, names, offer, offered, receive_over, relay_pair, send_over, small_file, within,
+    Pair, KEY,
+};
 use relay_lib::crypto::session_keys::Role;
 use relay_lib::error::AppError;
 use relay_lib::network::secure::{set_idle_limit, SecureChannel};
 use relay_lib::protocol::messages::PeerMessage;
+use relay_lib::protocol::version::CURRENT_PROTOCOL_VERSION;
 
 const AT_ONCE: Duration = Duration::ZERO;
 
@@ -203,38 +207,88 @@ async fn a_sender_whose_own_disk_is_slow_is_not_taken_for_a_silent_one() {
     assert_eq!(arrived.unwrap(), b"first and last");
 }
 
-/// The receiver stops at the start of a big file. The sender is busy sending
-/// and must still learn why.
+/// A name that is already taken is told instead of the accept, so that no data
+/// leaves the sender for nothing.
 #[tokio::test]
-async fn a_busy_sender_learns_why_the_receiver_stopped() {
+async fn a_taken_name_is_told_before_the_accept() {
     short_limit();
-    let work = tempfile::tempdir().unwrap();
     let out = tempfile::tempdir().unwrap();
-    let files = make_files(work.path(), 1, 64 * 1024 * 1024);
-    std::fs::write(out.path().join("file-0000.bin"), b"mine").unwrap();
+    std::fs::write(out.path().join("one.txt"), b"mine").unwrap();
     let pair = Pair::new().await;
-    let (sent, received) = within(40, async {
-        tokio::join!(pair.send(&files), pair.receive(out.path(), AT_ONCE))
+    let by_hand = async {
+        let mut transport = pair.sender_transport().await;
+        let (mut channel, _) =
+            SecureChannel::from_shared(&mut transport, &KEY, Role::Sender).unwrap();
+        let offer = PeerMessage::FileOffer {
+            protocol_version: Some(CURRENT_PROTOCOL_VERSION.to_string()),
+            files: vec![offered("one.txt", 5)],
+        };
+        channel.send(&offer).await.unwrap();
+        channel.recv().await.unwrap()
+    };
+    let (answer, received) = within(20, async {
+        tokio::join!(by_hand, pair.receive(out.path(), AT_ONCE))
     })
     .await;
     assert!(received.is_err());
-    let told = sent.unwrap_err().to_string();
-    assert!(told.contains("already there"), "{told}");
-    assert_eq!(
-        std::fs::read(out.path().join("file-0000.bin")).unwrap(),
-        b"mine"
-    );
+    let PeerMessage::Cancel { reason } = answer else {
+        panic!("expected a reason, got {answer:?}");
+    };
+    assert!(reason.contains("already there"), "{reason}");
+    assert_eq!(std::fs::read(out.path().join("one.txt")).unwrap(), b"mine");
+}
+
+/// The receiver stops at the start of a big file, because it may not write into
+/// its folder. The sender is busy sending and must still learn why, directly and
+/// through the relay.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_busy_sender_learns_why_the_receiver_stopped() {
+    use std::os::unix::fs::PermissionsExt;
+    short_limit();
+    let pair = Pair::new().await;
+    for relayed in [false, true] {
+        let work = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let rights = |mode| {
+            let rights = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(out.path(), rights).unwrap();
+        };
+        let files = make_files(work.path(), 1, 16 * 1024 * 1024);
+        rights(0o500);
+        let (sent, received) = within(40, async {
+            if relayed {
+                let (sender, receiver) = relay_pair().await;
+                tokio::join!(
+                    send_over(sender, &files),
+                    receive_over(receiver, out.path(), AT_ONCE)
+                )
+            } else {
+                tokio::join!(pair.send(&files), pair.receive(out.path(), AT_ONCE))
+            }
+        })
+        .await;
+        rights(0o700);
+        assert!(matches!(received, Err(AppError::Io(_))), "{received:?}");
+        let told = sent.unwrap_err().to_string();
+        assert!(told.contains("stopped because of an error"), "{told}");
+    }
 }
 
 /// The second of three files is not the one that was offered any more, shorter
-/// or longer. Both sides name it. The file before it stays, nothing else does.
+/// or longer. All have the same name, so both sides name its folder too. The
+/// file before it stays, no other does.
 #[tokio::test]
 async fn a_damaged_file_is_named_on_both_sides() {
     short_limit();
     for size in [9, 5000] {
         let work = tempfile::tempdir().unwrap();
         let out = tempfile::tempdir().unwrap();
-        let files = make_files(work.path(), 3, 3000);
+        let mut files = make_files(work.path(), 3, 3000);
+        for (folder, (_, info)) in ["a", "b", "c"].into_iter().zip(&mut files) {
+            info.name = "index.html".into();
+            info.relative_path = Some(format!("{folder}/index.html"));
+        }
         std::fs::write(&files[1].0, vec![1; size]).unwrap();
         let pair = Pair::new().await;
         let (sent, received) = within(20, async {
@@ -243,9 +297,12 @@ async fn a_damaged_file_is_named_on_both_sides() {
         .await;
         for side in [sent, received] {
             let told = side.unwrap_err().to_string();
-            assert!(told.contains("file-0001.bin"), "{size}: {told}");
+            assert!(told.contains("b/index.html"), "{size}: {told}");
         }
-        assert_eq!(names(out.path()), ["file-0000.bin"]);
+        assert_eq!(names(&out.path().join("a")), ["index.html"]);
+        for later in ["b", "c"] {
+            assert!(names(&out.path().join(later)).is_empty());
+        }
     }
 }
 

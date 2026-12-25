@@ -124,10 +124,10 @@ pub async fn cancel_transfer(app: AppHandle, session_id: String) -> Result<(), S
     if let Some(session) = sessions.get(&session_id) {
         info!("cancelling transfer {session_id}");
         session.cancel();
-        Ok(())
-    } else {
-        Err(format!("session not found: {session_id}"))
     }
+    // One that is gone has ended, which is what was asked for. So an error always
+    // means that a transfer may still be running.
+    Ok(())
 }
 
 #[cfg(test)]
