@@ -3,31 +3,26 @@
 //! old one. Here a doubt means off: then nobody is told an address.
 
 use std::fs::{self, File};
-use std::io::{self, ErrorKind};
+use std::io::{self, Write};
 use std::path::Path;
 
 use tauri::{AppHandle, Manager};
 
 const FILE: &str = "connect-homes";
+const ON: &[u8] = b"on";
 
+/// Only if the file has exactly this word in it.
 fn is_on(folder: &Path) -> bool {
-    folder.join(FILE).is_file()
+    fs::read(folder.join(FILE)).is_ok_and(|word| word == ON)
 }
 
+/// Off is written down as well, not shown by a missing file: a word is on the
+/// disk once its file is flushed, so off survives a power cut.
 fn switch(folder: &Path, on: bool) -> io::Result<()> {
-    if on {
-        fs::create_dir_all(folder)?;
-        return File::create(folder.join(FILE)).map(drop);
-    }
-    match fs::remove_file(folder.join(FILE)) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        done => done?,
-    }
-    // Off has to survive a power cut. The removal lasts once the folder is on the disk.
-    if cfg!(unix) {
-        File::open(folder)?.sync_all()?;
-    }
-    Ok(())
+    fs::create_dir_all(folder)?;
+    let mut file = File::create(folder.join(FILE))?;
+    file.write_all(if on { ON } else { b"off" })?;
+    file.sync_all()
 }
 
 /// The setting for a transfer that starts now.
@@ -59,10 +54,17 @@ mod tests {
     }
 
     #[test]
-    fn anything_but_the_file_means_off() {
+    fn anything_but_the_word_means_off() {
         let dir = tempfile::tempdir().unwrap();
+        for other in ["", "o", "on\n", "off"] {
+            fs::write(dir.path().join(FILE), other).unwrap();
+            assert!(!is_on(dir.path()), "{other:?}");
+        }
+        fs::remove_file(dir.path().join(FILE)).unwrap();
         fs::create_dir(dir.path().join(FILE)).unwrap();
         assert!(!is_on(dir.path()));
-        assert!(switch(dir.path(), true).is_err());
+        for on in [true, false] {
+            assert!(switch(dir.path(), on).is_err(), "it was not saved");
+        }
     }
 }
