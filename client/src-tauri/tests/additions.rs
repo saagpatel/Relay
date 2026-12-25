@@ -111,6 +111,7 @@ async fn an_answer_that_does_not_fit_ends_the_transfer() {
     for version in ["", "3.0.0", "3.1.0", "9.9.9"] {
         let body = AcceptBody {
             protocol_version: version.into(),
+            ..AcceptBody::default()
         };
         let answer = body.to_message().unwrap();
         assert!(send_after(answer).await.is_err(), "{version}");

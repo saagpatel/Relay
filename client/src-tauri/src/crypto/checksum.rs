@@ -17,6 +17,11 @@ impl StreamingChecksum {
         self.hasher.update(data);
     }
 
+    /// The checksum of what was fed so far.
+    pub fn so_far(&self) -> [u8; 32] {
+        self.hasher.clone().finalize().into()
+    }
+
     pub fn finalize(self) -> [u8; 32] {
         let result = self.hasher.finalize();
         let mut hash = [0u8; 32];

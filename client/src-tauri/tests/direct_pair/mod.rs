@@ -93,6 +93,23 @@ impl Pair {
 }
 
 impl Pair {
+    /// The app's own sender that may go on, and what its screen was told.
+    pub async fn send_resuming(
+        &self,
+        files: &[(PathBuf, FileInfo)],
+        resume: bool,
+    ) -> (AppResult<()>, Vec<ProgressEvent>) {
+        let mut transport = self.sender_transport().await;
+        let (paths, infos) = files.iter().cloned().unzip();
+        let (tx, mut rx) = mpsc::unbounded_channel::<ProgressEvent>();
+        let (cancel, link) = (CancellationToken::new(), &mut transport);
+        let sent =
+            sender::run_send_resuming("s".into(), paths, infos, link, KEY, tx, cancel, resume)
+                .await;
+        let events = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        (sent, events)
+    }
+
     /// The app's own receiver with the wish to keep a broken transfer. The
     /// person accepts at once.
     pub async fn receive_keeping(&self, into: &Path, keep: bool) -> AppResult<()> {

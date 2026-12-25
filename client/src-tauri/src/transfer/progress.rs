@@ -10,6 +10,8 @@ pub struct ProgressTracker {
     start_time: Instant,
     bytes_transferred: u64,
     bytes_total: u64,
+    /// Part of `bytes_transferred` that an earlier try had moved.
+    skipped: u64,
     /// Sliding window of (timestamp, cumulative_bytes) for speed smoothing.
     speed_samples: VecDeque<(Instant, u64)>,
     /// Max age of samples in the window (3 seconds).
@@ -26,8 +28,31 @@ impl ProgressTracker {
             start_time: now,
             bytes_transferred: 0,
             bytes_total,
+            skipped: 0,
             speed_samples: samples,
             window_secs: 3.0,
+        }
+    }
+
+    /// Count `bytes` that were there already. They say nothing about speed.
+    pub fn skip(&mut self, bytes: u64) {
+        self.bytes_transferred += bytes;
+        self.skipped += bytes;
+        for (_, moved) in &mut self.speed_samples {
+            *moved += bytes;
+        }
+    }
+
+    /// What the screen is told now, while `current_file` is on its way.
+    pub fn event(&self, session_id: &str, current_file: &str) -> ProgressEvent {
+        ProgressEvent::TransferProgress {
+            session_id: session_id.into(),
+            bytes_transferred: self.bytes_transferred(),
+            bytes_total: self.bytes_total(),
+            speed_bps: self.speed_bps(),
+            eta_seconds: self.eta_seconds(),
+            current_file: current_file.into(),
+            percent: self.percent().min(100.0),
         }
     }
 
@@ -98,7 +123,7 @@ impl ProgressTracker {
         if elapsed < 0.01 {
             return 0;
         }
-        (self.bytes_transferred as f64 / elapsed) as u64
+        ((self.bytes_transferred - self.skipped) as f64 / elapsed) as u64
     }
 }
 
@@ -120,6 +145,17 @@ pub enum ProgressEvent {
         percent: f32,
     },
     FileCompleted {
+        session_id: String,
+        name: String,
+    },
+    /// One of the two computers reads what is there from an earlier try. Sent
+    /// again and again while that takes long.
+    Checking {
+        session_id: String,
+    },
+    /// This file starts again from the beginning: what was kept of it does not
+    /// match the sender's file any more.
+    FileRestarted {
         session_id: String,
         name: String,
     },
@@ -165,6 +201,21 @@ mod tests {
     fn test_progress_zero_total() {
         let tracker = ProgressTracker::new(0);
         assert_eq!(tracker.percent(), 100.0);
+    }
+
+    #[test]
+    fn skipped_bytes_count_for_the_bar_and_not_for_the_speed() {
+        let mut tracker = ProgressTracker::new(1000);
+        tracker.skip(900);
+        sleep(Duration::from_millis(1100));
+        assert!((tracker.percent() - 90.0).abs() < 0.01);
+        assert_eq!((tracker.speed_bps(), tracker.average_speed()), (0, 0));
+        tracker.update(100);
+        assert!(
+            tracker.average_speed() <= 100,
+            "{}",
+            tracker.average_speed()
+        );
     }
 
     #[test]

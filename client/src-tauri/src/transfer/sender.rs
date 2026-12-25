@@ -1,5 +1,6 @@
 // Sender pipeline — orchestrates the full send flow.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -16,9 +17,10 @@ use crate::network::secure::{
 };
 use crate::network::transport::Transport;
 use crate::protocol::chunker::FileChunker;
-use crate::protocol::messages::{short_reason, AcceptBody, FileInfo, PeerMessage};
+use crate::protocol::messages::{short_reason, AcceptBody, FileInfo, PeerMessage, ResumePoint};
 use crate::protocol::version::{knows_additions, CURRENT_PROTOCOL_VERSION};
 use crate::transfer::progress::{ProgressEvent, ProgressTracker};
+use crate::transfer::resume::{sorted, take_up};
 
 /// Run the sender pipeline over an established transport (QUIC or relay).
 /// `encryption_key` is the raw SPAKE2 output; directional keys are derived here.
@@ -34,6 +36,32 @@ pub async fn run_send(
     progress_tx: mpsc::UnboundedSender<ProgressEvent>,
     cancel: tokio_util::sync::CancellationToken,
 ) -> AppResult<()> {
+    run_send_resuming(
+        session_id,
+        files,
+        file_infos,
+        transport,
+        encryption_key,
+        progress_tx,
+        cancel,
+        false,
+    )
+    .await
+}
+
+/// `run_send` that may go on behind what the receiver has kept. Without
+/// `resume` every file starts from the beginning, whatever the receiver has.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_send_resuming(
+    session_id: String,
+    files: Vec<PathBuf>,
+    file_infos: Vec<FileInfo>,
+    transport: &mut Transport,
+    encryption_key: [u8; 32],
+    progress_tx: mpsc::UnboundedSender<ProgressEvent>,
+    cancel: tokio_util::sync::CancellationToken,
+    resume: bool,
+) -> AppResult<()> {
     info!("sender: starting transfer ({} files)", files.len());
     // Every peer frame from here on is sealed under the sender->receiver key and
     // opened under the receiver->sender key (protocol 3.0.0).
@@ -46,6 +74,7 @@ pub async fn run_send(
         file_infos,
         progress_tx,
         cancel,
+        resume,
     )
     .await;
     match result {
@@ -85,6 +114,7 @@ fn peer_cancelled(reason: &str) -> AppError {
     AppError::Transfer(format!("peer cancelled: {}", short_reason(reason)))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_session(
     channel: &mut SecureChannel<'_>,
     keys: &SessionKeys,
@@ -93,6 +123,7 @@ async fn send_session(
     file_infos: Vec<FileInfo>,
     progress_tx: mpsc::UnboundedSender<ProgressEvent>,
     cancel: tokio_util::sync::CancellationToken,
+    resume: bool,
 ) -> AppResult<()> {
     if files.len() > 4096 || files.len() > u16::MAX as usize + 1 || files.len() != file_infos.len()
     {
@@ -130,9 +161,20 @@ async fn send_session(
         .await?;
 
     // Wait for accept/decline: a person decides, so this wait is long.
-    let response = tokio::select! {
-        response = channel.recv_within(ACCEPT_WAIT) => response?,
-        _ = cancel.cancelled() => return Err(tell_cancelled(channel).await),
+    let mut points = HashMap::new();
+    let response = loop {
+        let response = tokio::select! {
+            response = channel.recv_within(ACCEPT_WAIT) => response?,
+            _ = cancel.cancelled() => return Err(tell_cancelled(channel).await),
+        };
+        // Accepted, and reading what an earlier try left there.
+        if !matches!(response, PeerMessage::Working) {
+            break response;
+        }
+        let session_id = session_id.clone();
+        progress_tx
+            .send(ProgressEvent::Checking { session_id })
+            .ok();
     };
     match response {
         PeerMessage::FileAccept => {
@@ -148,6 +190,7 @@ async fn send_session(
                 )));
             }
             info!("sender: peer accepted transfer ({version})");
+            points = sorted(accept.resume, files.len())?;
         }
         PeerMessage::FileDecline => {
             warn!("sender: peer declined transfer");
@@ -188,6 +231,8 @@ async fn send_session(
             &files,
             &file_infos,
             keys,
+            &points,
+            resume,
             &mut to_receiver,
             &flow,
             &mut tracker,
@@ -340,6 +385,8 @@ async fn send_files(
     files: &[PathBuf],
     file_infos: &[FileInfo],
     keys: &SessionKeys,
+    points: &HashMap<u16, ResumePoint>,
+    resume: bool,
     channel: &mut SecureSend<'_>,
     flow: &Flow,
     tracker: &mut ProgressTracker,
@@ -357,9 +404,46 @@ async fn send_files(
             .forget();
         let wire_index = u16::try_from(file_index)
             .map_err(|_| AppError::Transfer("too many files in transfer".into()))?;
-        let encryptor = ChunkEncryptor::new(&keys.chunk, file_index as u32)?;
-        let mut chunker = FileChunker::new(path, encryptor).await?;
         let file_name = &file_infos[file_index].name;
+        let size = file_infos[file_index].size;
+        let encryptor = || ChunkEncryptor::new(&keys.chunk, file_index as u32);
+        let mut taken_up = None;
+        if let Some(point) = points.get(&wire_index) {
+            if resume {
+                let link = tokio::sync::Mutex::new(&mut *channel);
+                let still_here = || async {
+                    let session_id = session_id.to_string();
+                    progress_tx
+                        .send(ProgressEvent::Checking { session_id })
+                        .ok();
+                    let mut link = link.lock().await;
+                    flow.send(&mut link, &PeerMessage::Working).await
+                };
+                taken_up = take_up(path, size, point, encryptor()?, cancel, still_here).await?;
+            }
+            let answer = PeerMessage::FileResume {
+                file_index: wire_index,
+                taken: taken_up.is_some(),
+            };
+            flow.send(channel, &answer).await?;
+            if taken_up.is_some() {
+                tracker.skip(point.bytes);
+                progress_tx.send(tracker.event(session_id, file_name)).ok();
+            } else {
+                progress_tx
+                    .send(ProgressEvent::FileRestarted {
+                        session_id: session_id.to_string(),
+                        name: file_name.clone(),
+                    })
+                    .ok();
+            }
+        }
+        // A file that starts here has an encryptor of its own: nothing was
+        // encrypted before.
+        let mut chunker = match taken_up {
+            Some(chunker) => chunker,
+            None => FileChunker::new(path, encryptor()?).await?,
+        };
 
         info!("sender: sending file '{file_name}'");
 
@@ -383,17 +467,7 @@ async fn send_files(
             flow.send(channel, &chunk).await?;
 
             tracker.update(chunk_len);
-            progress_tx
-                .send(ProgressEvent::TransferProgress {
-                    session_id: session_id.to_string(),
-                    bytes_transferred: tracker.bytes_transferred(),
-                    bytes_total: tracker.bytes_total(),
-                    speed_bps: tracker.speed_bps(),
-                    eta_seconds: tracker.eta_seconds(),
-                    current_file: file_name.clone(),
-                    percent: tracker.percent().min(100.0),
-                })
-                .ok();
+            progress_tx.send(tracker.event(session_id, file_name)).ok();
         }
 
         // Send file complete with checksum. Counted first: the confirmation can
@@ -428,7 +502,9 @@ async fn read_confirmations(
     flow: &Flow,
     progress_tx: &mpsc::UnboundedSender<ProgressEvent>,
 ) -> AppResult<()> {
-    for (expected, info) in file_infos.iter().enumerate() {
+    let mut files = file_infos.iter().enumerate();
+    let mut next = files.next();
+    while let Some((expected, info)) = next {
         let answer = channel.recv_until(|| flow.deadline()).await;
         let answer = answer.map_err(|e| match e {
             // The wait may have been longer than the plain limit.
@@ -450,6 +526,15 @@ async fn read_confirmations(
                         session_id: session_id.to_string(),
                         name: info.name.clone(),
                     })
+                    .ok();
+                next = files.next();
+            }
+            // It reads a file again that went on from an earlier try.
+            PeerMessage::Working => {
+                flow.moved();
+                let session_id = session_id.to_string();
+                progress_tx
+                    .send(ProgressEvent::Checking { session_id })
                     .ok();
             }
             PeerMessage::Cancel { reason } => {

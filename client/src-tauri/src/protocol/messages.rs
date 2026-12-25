@@ -36,6 +36,16 @@ pub enum PeerMessage {
         nonce: [u8; 12],
     },
 
+    /// Sender → Receiver: my answer to the resume point of this file, before
+    /// anything else about it. Taken: what you have is the beginning of my file,
+    /// I go on behind it. Not taken: I start the file from the beginning. Only
+    /// for a receiver that sent a resume point.
+    FileResume { file_index: u16, taken: bool },
+
+    /// Either way: I am still here, reading my own disk. A receiver sends it only
+    /// after a 3.0.1 offer, a sender only after a resume point.
+    Working,
+
     /// Sender → Receiver: file transfer complete, verify checksum.
     FileComplete { file_index: u16, sha256: [u8; 32] },
 
@@ -57,6 +67,18 @@ pub enum PeerMessage {
 #[serde(default)]
 pub struct AcceptBody {
     pub protocol_version: String,
+    /// What the receiver still has of an earlier try.
+    pub resume: Vec<ResumePoint>,
+}
+
+/// The beginning of a file that the receiver has already: whole chunks, or the
+/// whole file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResumePoint {
+    pub file_index: u16,
+    pub bytes: u64,
+    /// SHA-256 of exactly these bytes.
+    pub sha256: [u8; 32],
 }
 
 impl AcceptBody {
@@ -175,6 +197,11 @@ mod tests {
             PeerMessage::FileAccept,
             AcceptBody::default().to_message().unwrap(),
             PeerMessage::FileDecline,
+            PeerMessage::FileResume {
+                file_index: 3,
+                taken: true,
+            },
+            PeerMessage::Working,
             PeerMessage::FileChunk {
                 file_index: 0,
                 chunk_index: 42,

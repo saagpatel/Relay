@@ -22,6 +22,16 @@ impl ChunkEncryptor {
         })
     }
 
+    /// Go on at this chunk. Only before anything was encrypted, so that no nonce
+    /// is ever used twice.
+    pub fn start_at(&mut self, chunk_index: u32) -> AppResult<()> {
+        if self.chunk_index != 0 {
+            return Err(AppError::Crypto("a file was started twice".into()));
+        }
+        self.chunk_index = u64::from(chunk_index);
+        Ok(())
+    }
+
     pub fn encrypt_chunk(&mut self, plaintext: &[u8]) -> AppResult<(Vec<u8>, [u8; 12])> {
         if self.chunk_index > u32::MAX as u64 {
             return Err(AppError::Transfer("too many chunks in file".into()));

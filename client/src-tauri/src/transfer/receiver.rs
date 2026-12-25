@@ -207,6 +207,7 @@ async fn receive_files(
     let accept = if sender_knows_additions {
         let body = AcceptBody {
             protocol_version: CURRENT_PROTOCOL_VERSION.to_string(),
+            ..AcceptBody::default()
         };
         body.to_message()?
     } else {
