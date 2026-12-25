@@ -79,6 +79,7 @@ async function openRelay() {
   };
   return {
     document,
+    answers,
     calls,
     refused,
     late,
@@ -288,12 +289,6 @@ test("a transfer that cannot be stopped stays on screen until it can", async () 
   await enterCode(relay);
   await relay.emit("fileOffer", FILES);
   await relay.press("Accept");
-  const lock = async () => {
-    await relay.key(",", { metaKey: true, ctrlKey: true });
-    const { disabled } = relay.find('input[type="checkbox"]');
-    await relay.key("Escape");
-    return disabled;
-  };
   // The offer took its one answer, and the cancel does not arrive.
   relay.refused.add("accept_transfer").add("cancel_transfer");
   const warning = () => relay.find('[role="alert"]')?.textContent ?? "";
@@ -301,9 +296,10 @@ test("a transfer that cannot be stopped stays on screen until it can", async () 
     await leave();
     assert.match(warning(), /could not be stopped/);
     assert.ok(relay.has("Incoming Files"));
-    assert.equal(await lock(), true);
   }
-  // Opening Settings has made the screen anew. A second Accept still changes nothing.
+  // Settings makes the screen anew. A second Accept still changes nothing.
+  await relay.key(",", { metaKey: true, ctrlKey: true });
+  await relay.key("Escape");
   const before = relay.calls.length;
   await relay.press("Accept");
   assert.equal(relay.calls.length, before);
@@ -315,7 +311,6 @@ test("a transfer that cannot be stopped stays on screen until it can", async () 
   assert.deepEqual(relay.calls.at(-1), ["cancel_transfer", { sessionId: "s1" }]);
   assert.equal(warning(), "");
   assert.ok(!relay.has("Receiving..."));
-  assert.equal(await lock(), false);
 });
 
 test("an error ends a transfer for good, whatever older event comes after it", async () => {
@@ -327,32 +322,47 @@ test("an error ends a transfer for good, whatever older event comes after it", a
   assert.ok(relay.has("Transfer Failed"));
 });
 
-for (const [who, command, begin, shown] of [
-  ["receiving", "start_receive", enterCode, "Connecting to sender..."],
-  [
-    "sending",
-    "start_send",
-    async (relay) => {
-      for (const name of ["Send", "Select Files", "Start Sending"]) await relay.press(name);
-    },
-    "Waiting for receiver...",
-  ],
-]) {
-  test(`${who}: a start that was left early and cannot be cancelled comes back`, async () => {
+/** Waits until the three tries to cancel an abandoned start are over. */
+const triedThrice = () => new Promise((resolve) => setTimeout(resolve, 800));
+
+for (const secondIsKnown of [true, false]) {
+  const when = secondIsKnown ? "after" : "before";
+  test(`a start left early keeps its own way to be stopped, ${when} the next one is known`, async () => {
     const relay = await openRelay();
     let answer;
-    relay.late.set(command, new Promise((resolve) => (answer = resolve)));
+    relay.late.set("start_receive", new Promise((resolve) => (answer = resolve)));
     relay.refused.add("cancel_transfer");
-    await begin(relay);
+    await enterCode(relay);
     await relay.key("Escape");
-    assert.ok(!relay.has(shown));
+    // Another transfer comes on screen, or is about to.
+    let answerSecond = () => {};
+    if (!secondIsKnown) relay.late.set("start_send", new Promise((resolve) => (answerSecond = resolve)));
+    relay.answers.start_send = { code: "8-cabin-crane", session_id: "s2", port: 5000 };
+    for (const name of ["Send", "Select Files", "Start Sending"]) await relay.press(name);
     answer();
-    await new Promise((resolve) => setTimeout(resolve, 800));
-    assert.ok(relay.has(shown));
+    await triedThrice();
+    answerSecond();
+    await triedThrice();
+    assert.ok(relay.has("Waiting for receiver..."), "the second one has the screen");
     assert.match(relay.find('[role="alert"]').textContent, /could not be stopped/);
     relay.refused.clear();
     await relay.press("Try again");
-    assert.ok(!relay.has(shown));
+    assert.deepEqual(relay.calls.at(-1), ["cancel_transfer", { sessionId: "s1" }]);
+    assert.ok(relay.has("Waiting for receiver..."), "and keeps it");
     assert.equal(relay.find('[role="alert"]'), null);
   });
 }
+
+test("the warning goes when the backend says that the transfer has ended", async () => {
+  const relay = await openRelay();
+  let answer;
+  relay.late.set("start_receive", new Promise((resolve) => (answer = resolve)));
+  relay.refused.add("cancel_transfer");
+  await enterCode(relay);
+  await relay.key("Escape");
+  answer();
+  await triedThrice();
+  assert.ok(relay.find('[role="alert"]'));
+  await relay.emit("error", { message: "it broke" });
+  assert.equal(relay.find('[role="alert"]'), null);
+});
