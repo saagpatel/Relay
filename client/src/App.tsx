@@ -23,11 +23,16 @@ export default function App() {
 
   // A new screen takes away the button that was pressed, and the focus with it.
   // So the title of the new screen gets it: Tab goes on from there, and a screen
-  // reader says what came up, an offer included.
+  // reader says what came up, an offer included. The warning below the screens
+  // stays when they change, and so does the focus on its button.
   createEffect(
     on(
       () => (showSettings() ? "settings" : transfer.phase),
-      () => document.querySelector<HTMLElement>("[data-screen-title]")?.focus(),
+      () => {
+        const focused = document.activeElement;
+        if (focused && focused !== document.body) return;
+        document.querySelector<HTMLElement>("[data-screen-title]")?.focus();
+      },
       { defer: true }
     )
   );
@@ -353,8 +358,8 @@ function ErrorScreen() {
         <span class="text-bad text-2xl">!</span>
       </div>
       <div class="space-y-2" role="alert">
-        <h2 tabindex="-1" data-screen-title class="text-xl font-semibold">Transfer Failed</h2>
-        <p class="text-muted">{transfer.error}</p>
+        <h2 tabindex="-1" data-screen-title aria-describedby="error-reason" class="text-xl font-semibold">Transfer Failed</h2>
+        <p id="error-reason" class="text-muted">{transfer.error}</p>
       </div>
       <button
         class="px-6 py-3 bg-raised hover:bg-raised-hover border border-line rounded-lg transition-colors"

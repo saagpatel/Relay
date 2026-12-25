@@ -50,6 +50,7 @@ async function openRelay() {
   /** Commands whose answer waits for a promise. */
   const late = new Map();
   let progress;
+  const lock = { required: false };
   const answers = {
     start_send: { code: "7-cabin-crane", session_id: "s1", port: 5000 },
     start_receive: "s1",
@@ -64,6 +65,8 @@ async function openRelay() {
       else calls.push([command, { ...args }]);
       if (late.has(command)) await late.get(command);
       if (refused.has(command)) throw new Error(`${command} refused`);
+      if (command === "get_require_post_quantum") return lock.required;
+      if (command === "set_require_post_quantum") lock.required = args.required;
       return answers[command] ?? null;
     },
   };
@@ -80,6 +83,7 @@ async function openRelay() {
   return {
     window,
     document,
+    lock,
     answers,
     calls,
     refused,
@@ -169,6 +173,8 @@ test("receiving: the same, and the offer's title also says how much is offered",
   await relay.press("Accept");
   await relay.emit("error", { message: "it broke" });
   assert.equal(relay.focused(), "Transfer Failed");
+  const reason = relay.document.activeElement.getAttribute("aria-describedby");
+  assert.equal(relay.document.getElementById(reason).textContent, "it broke");
 });
 
 test("the progress bar has a role, a name and a value", async () => {
@@ -386,23 +392,59 @@ test("a transfer that is done before the cancel arrives shows that it is done", 
   assert.notEqual(shown, "Relay");
 });
 
-test("open Settings show what another copy of Relay stored, and the next start uses it", async () => {
+test("open Settings show what another copy of Relay saved, and whether a change was saved", async () => {
   const relay = await openRelay();
   await relay.press("Settings");
   const box = () => relay.find('input[type="checkbox"]');
-  assert.equal(box().checked, false);
-  box().click();
-  await settle();
-  assert.equal(relay.window.localStorage.getItem("relay:requirePostQuantum"), "true");
-  assert.equal(box().checked, true);
-  // The other copy shares the storage.
-  relay.window.localStorage.setItem("relay:requirePostQuantum", "false");
+  const click = async () => {
+    box().click();
+    await settle();
+  };
+  assert.deepEqual([box().checked, box().disabled], [false, false]);
+  await click();
+  assert.deepEqual([relay.lock.required, box().checked], [true, true]);
+  relay.lock.required = false;
   relay.window.dispatchEvent(new relay.window.Event("focus"));
   await settle();
   assert.equal(box().checked, false, "the box follows");
-  relay.window.localStorage.setItem("relay:requirePostQuantum", "true");
+  relay.refused.add("set_require_post_quantum");
+  await click();
+  assert.equal(box().checked, false, "the box goes back");
+  assert.ok(relay.has("could not be saved"));
+  // Until it is known what is saved, there is nothing to change.
   await relay.press("Close");
+  relay.late.set("get_require_post_quantum", new Promise(() => {}));
+  await relay.press("Settings");
+  assert.equal(box().disabled, true);
+});
+
+test("the focus stays on the warning's button when another screen comes up", async () => {
+  const relay = await openRelay();
+  let answer;
+  relay.late.set("start_receive", new Promise((resolve) => (answer = resolve)));
+  relay.refused.add("cancel_transfer");
   await enterCode(relay);
-  const [, start] = relay.calls.find(([command]) => command === "start_receive");
-  assert.equal(start.requirePostQuantum, true, "the start reads what is stored");
+  await relay.key("Escape");
+  answer();
+  await triedThrice();
+  relay.answers.start_receive = "s2";
+  await enterCode(relay);
+  const again = [...relay.document.querySelectorAll("button")].find((b) => b.textContent.trim() === "Try again");
+  again.focus();
+  await relay.emit("fileOffer", { ...FILES, session_id: "s2" });
+  assert.ok(relay.has("Incoming Files"));
+  assert.equal(relay.document.activeElement, again);
+});
+
+test("keys of an input method do nothing to the suggestions", async () => {
+  const relay = await openRelay();
+  await relay.press("Receive");
+  const field = relay.document.querySelector('[role="combobox"]');
+  await relay.type(field, "c");
+  await relay.key("ArrowDown", { isComposing: true });
+  assert.equal(field.getAttribute("aria-activedescendant"), null);
+  await relay.key("ArrowDown");
+  assert.ok(field.getAttribute("aria-activedescendant"));
+  await relay.key("Enter", { isComposing: true });
+  assert.equal(field.value, "c");
 });

@@ -38,6 +38,8 @@ export default function WordField(props: Props) {
   }
 
   function handleKeyDown(e: KeyboardEvent) {
+    // These keys belong to an input method while it puts a word together.
+    if (e.isComposing) return;
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
       if (!open()) show();
