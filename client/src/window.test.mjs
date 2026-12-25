@@ -52,6 +52,7 @@ async function openRelay() {
   /** Who listens to which event of the backend. */
   const listeners = {};
   const lock = { required: false };
+  const homes = { on: false };
   const answers = {
     start_send: { code: "7-cabin-crane", session_id: "s1", port: 5000 },
     start_receive: "s1",
@@ -69,6 +70,8 @@ async function openRelay() {
       if (refused.has(command)) throw new Error(`${command} refused`);
       if (command === "get_require_post_quantum") return lock.required;
       if (command === "set_require_post_quantum") lock.required = args.required;
+      if (command === "get_connect_homes") return homes.on;
+      if (command === "set_connect_homes") homes.on = args.on;
       return answers[command] ?? null;
     },
   };
@@ -86,6 +89,7 @@ async function openRelay() {
     window,
     document,
     lock,
+    homes,
     answers,
     calls,
     refused,
@@ -599,9 +603,45 @@ for (const [command, startFiles, shown] of [
     const relay = await openRelay();
     const answer = await startDuringAChange(relay, startFiles);
     await new Promise((resolve) => setTimeout(resolve, 2100));
-    assert.ok(relay.has("Relay is still waiting to hear whether the change of the lock setting was saved, so no transfer was started."));
+    assert.ok(relay.has("Relay is still waiting to hear whether the change of a setting was saved, so no transfer was started."));
     await answer();
     assert.equal(starts(relay), 0, "nor later");
+  });
+}
+
+const homesBox = (relay) => relay.find('input[aria-describedby^="connect-homes"]');
+
+test("direct connections between homes have a box of their own, told by its own name", async () => {
+  const relay = await openRelay();
+  await relay.press("Settings");
+  assert.match(homesBox(relay).closest("label").textContent, /Try direct connections between homes/);
+  assert.ok(!homesBox(relay).checked);
+  homesBox(relay).click();
+  await settle();
+  assert.deepEqual([relay.homes.on, homesBox(relay).checked, relay.lock.required], [true, true, false]);
+  relay.refused.add("set_connect_homes");
+  homesBox(relay).click();
+  await settle();
+  assert.ok(homesBox(relay).checked, "what holds, not what was clicked");
+  await relay.press("Close");
+  assert.ok(relay.has('The last change to "Try direct connections between homes" is not confirmed'));
+  assert.ok(!lockBox(relay).warned());
+});
+
+for (const [command, startFiles] of [["start_send", sendFiles], ["start_receive", enterCode]]) {
+  test(`${command} waits for a change of the setting for homes`, async () => {
+    const relay = await openRelay();
+    await relay.press("Settings");
+    let answer;
+    relay.late.set("set_connect_homes", new Promise((resolve) => (answer = resolve)));
+    homesBox(relay).click();
+    await relay.press("Close");
+    await startFiles(relay);
+    const starts = () => relay.calls.filter(([name]) => name === command).length;
+    assert.equal(starts(), 0);
+    answer();
+    await settle();
+    assert.equal(starts(), 1);
   });
 }
 

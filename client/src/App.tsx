@@ -16,6 +16,7 @@ import TransferProgress from "./components/TransferProgress";
 import CompletionView from "./components/CompletionView";
 import ConnectionStatus from "./components/ConnectionStatus";
 import Settings from "./components/Settings";
+import { connectHomes } from "./stores/connect-homes";
 import { lockRule } from "./stores/lock-rule";
 import "./styles/app.css";
 
@@ -227,12 +228,12 @@ export default function App() {
 
   return (
     <div class="flex flex-col h-screen bg-app text-fg">
-      <Show when={lockRule.unconfirmed() && !showSettings()}>
-        <p role="alert" class="px-6 py-3 text-sm text-center text-bad">
-          The last change to "Require post-quantum lock" is not confirmed. Check
-          it in Settings before you start a transfer.
-        </p>
-      </Show>
+      <Unconfirmed when={lockRule.unconfirmed() && !showSettings()}>
+        Require post-quantum lock
+      </Unconfirmed>
+      <Unconfirmed when={connectHomes.unconfirmed() && !showSettings()}>
+        Try direct connections between homes
+      </Unconfirmed>
       <main class="flex-1 flex p-6 overflow-auto">
         {/* m-auto centers short screens and lets tall ones scroll from the top;
             items-center on the scrolling box would push the top out of reach. */}
@@ -358,5 +359,16 @@ function ErrorScreen() {
         Try Again
       </button>
     </div>
+  );
+}
+
+function Unconfirmed(props: { when: boolean; children: string }) {
+  return (
+    <Show when={props.when}>
+      <p role="alert" class="px-6 py-3 text-sm text-center text-bad">
+        The last change to "{props.children}" is not confirmed. Check it in
+        Settings before you start a transfer.
+      </p>
+    </Show>
   );
 }

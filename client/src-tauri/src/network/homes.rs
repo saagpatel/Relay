@@ -44,9 +44,18 @@ impl From<QuicEndpoint> for OwnEnd {
 }
 
 impl OwnEnd {
+    /// The end for a transfer that starts now.
+    pub async fn open(connect_homes: bool, signal_url: &str, policy: KxPolicy) -> AppResult<Self> {
+        if connect_homes {
+            Self::that_asks(signal_url, policy).await
+        } else {
+            QuicEndpoint::with_policy(0, policy).await.map(Self::from)
+        }
+    }
+
     /// An end that will ask the machine of the signaling server, which is the
     /// one that the person chose, and never another one.
-    pub async fn that_asks(signal_url: &str, policy: KxPolicy) -> AppResult<Self> {
+    async fn that_asks(signal_url: &str, policy: KxPolicy) -> AppResult<Self> {
         let host = signal_url.parse::<Uri>().ok();
         let host = host.as_ref().and_then(Uri::host).unwrap_or_default();
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await;
@@ -218,7 +227,7 @@ mod tests {
     async fn told(answer: Option<[u8; 4]>) -> Option<SocketAddrV4> {
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let place = server.local_addr().unwrap();
-        let end = OwnEnd::that_asks("ws://127.0.0.1:8080", KxPolicy::Preferred);
+        let end = OwnEnd::open(true, "ws://127.0.0.1:8080", KxPolicy::Preferred);
         let mut end = end.await.unwrap();
         let port = end.local_addr().unwrap().port();
         let OwnEnd::Asks { server: asked, .. } = &mut end else {
@@ -256,6 +265,12 @@ mod tests {
         let start = std::time::Instant::now();
         assert_eq!(told(None).await, None);
         assert!(start.elapsed() < ASK_LIMIT * 3);
+    }
+
+    #[tokio::test]
+    async fn with_the_setting_off_nobody_is_asked() {
+        let end = OwnEnd::open(false, "ws://127.0.0.1:8080", KxPolicy::Preferred);
+        assert!(matches!(end.await.unwrap(), OwnEnd::Ready(_, None)));
     }
 
     #[test]

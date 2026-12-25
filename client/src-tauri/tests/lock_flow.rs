@@ -18,6 +18,7 @@ use std::time::Duration;
 use base64::prelude::*;
 use futures_util::future::join_all;
 use futures_util::{SinkExt, StreamExt};
+use relay_lib::commands::connect_homes::{set_connect_homes, SettingFolder};
 use relay_lib::commands::lock_rule::{
     get_require_post_quantum, set_require_post_quantum, RuleFolder,
 };
@@ -92,6 +93,10 @@ impl std::io::Write for LogCapture {
 impl LogCapture {
     fn text(&self) -> String {
         String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+
+    fn count(&self, line: &str) -> usize {
+        self.text().matches(line).count()
     }
 
     /// Both ends and the server are at IPv4 addresses here.
@@ -629,6 +634,7 @@ impl Relay {
             .manage(sessions)
             .manage(accepts)
             .manage(RuleFolder(folder.path().into()))
+            .manage(SettingFolder(folder.path().join("settings")))
             .build(mock_context(noop_assets()))
             .unwrap();
         set_require_post_quantum(app.handle().clone(), required)
@@ -645,6 +651,13 @@ impl Relay {
             events,
             folder,
         }
+    }
+
+    /// The same with "Try direct connections between homes" on or off.
+    async fn homes(self, on: bool) -> Self {
+        let app = self.app.handle().clone();
+        set_connect_homes(app, on).await.unwrap();
+        self
     }
 
     /// A second Relay that uses the same folder changes the rule. This one is not told.
@@ -698,29 +711,33 @@ fn stored_rule_cases() -> [(bool, String); 2] {
 
 #[tokio::test]
 async fn start_send_follows_the_stored_rule() {
-    start_send_meets_an_older_copy(false).await;
+    for homes in [false, true] {
+        start_send_meets_an_older_copy(false, homes).await;
+    }
 }
 
 #[tokio::test]
 async fn start_receive_follows_the_stored_rule() {
-    start_receive_meets_an_older_copy(false).await;
+    for homes in [false, true] {
+        start_receive_meets_an_older_copy(false, homes).await;
+    }
 }
 
 /// One Relay stays open for both starts, and another copy switches the rule on in between.
 #[tokio::test]
 async fn the_next_start_follows_a_change_in_another_copy() {
-    start_send_meets_an_older_copy(true).await;
-    start_receive_meets_an_older_copy(true).await;
+    start_send_meets_an_older_copy(true, true).await;
+    start_receive_meets_an_older_copy(true, true).await;
 }
 
-async fn start_send_meets_an_older_copy(stays_open: bool) {
-    let mut relay = Relay::with_stored_rule(false).await;
+async fn start_send_meets_an_older_copy(stays_open: bool, homes: bool) {
+    let mut relay = Relay::with_stored_rule(false).await.homes(homes).await;
     for (required, expected) in stored_rule_cases() {
         let server = TestServer::start();
         if stays_open {
             relay.another_copy_changes_the_rule(required).await;
         } else {
-            relay = Relay::with_stored_rule(required).await;
+            relay = Relay::with_stored_rule(required).await.homes(homes).await;
         }
         let photo = relay.folder.path().join("photo.jpg");
         std::fs::write(&photo, photo_bytes(1024)).unwrap();
@@ -762,14 +779,14 @@ async fn start_send_meets_an_older_copy(stays_open: bool) {
     }
 }
 
-async fn start_receive_meets_an_older_copy(stays_open: bool) {
-    let mut relay = Relay::with_stored_rule(false).await;
+async fn start_receive_meets_an_older_copy(stays_open: bool, homes: bool) {
+    let mut relay = Relay::with_stored_rule(false).await.homes(homes).await;
     for (required, expected) in stored_rule_cases() {
         let server = TestServer::start();
         if stays_open {
             relay.another_copy_changes_the_rule(required).await;
         } else {
-            relay = Relay::with_stored_rule(required).await;
+            relay = Relay::with_stored_rule(required).await.homes(homes).await;
         }
         let photo = relay.folder.path().join("photo.jpg");
         std::fs::write(&photo, photo_bytes(1024)).unwrap();
@@ -886,12 +903,24 @@ async fn stuck_after_cancel(
     }
 }
 
+/// In the log of a start with "Try direct connections between homes" here, and of no other.
+const NOBODY_TOLD: &str = "homes: the server told no outside address";
+
+/// Each case without and with "Try direct connections between homes". Nobody answers the question
+/// for the outside address here, so with it the command first waits for that as well.
+fn with_and_without_homes<T: Clone>(cases: &[T]) -> std::vec::IntoIter<(T, bool)> {
+    let both = |case: &T| [(case.clone(), false), (case.clone(), true)];
+    cases.iter().flat_map(both).collect::<Vec<_>>().into_iter()
+}
+
 /// The receiver has joined and then says nothing more, at each step before the transfer.
 #[tokio::test]
 async fn start_send_ends_when_a_person_cancels_and_the_other_side_is_silent() {
+    let (logs, _guard) = capture_logs();
     let server = TestServer::start();
-    let stages = ["spake2", ANSWERED, "cert_fingerprint", "relay_request"].map(async |stage| {
-        let mut relay = Relay::with_stored_rule(false).await;
+    let steps = ["spake2", ANSWERED, "cert_fingerprint", "relay_request"];
+    let stages = with_and_without_homes(&steps).map(async |(stage, homes)| {
+        let mut relay = Relay::with_stored_rule(false).await.homes(homes).await;
         let photo = relay.folder.path().join("photo.jpg");
         std::fs::write(&photo, photo_bytes(1024)).unwrap();
         let app = relay.app.handle().clone();
@@ -907,16 +936,19 @@ async fn start_send_ends_when_a_person_cancels_and_the_other_side_is_silent() {
         // It never connects, so the sender asks for the relay after ten seconds.
         let quic = QuicEndpoint::new(0).await.unwrap();
         let mut silent = silent_from(stage, signaling, &started.code, &quic).await;
+        let name = format!("{stage} {homes}");
         let late = (stage == ANSWERED).then_some((started.code.as_str(), &mut silent));
-        stuck_after_cancel(stage, &mut relay, started.session_id, late).await
+        stuck_after_cancel(&name, &mut relay, started.session_id, late).await
     });
     let stuck: Vec<String> = join_all(stages).await.into_iter().flatten().collect();
     assert!(stuck.is_empty(), "{stuck:#?}");
+    assert_eq!(logs.count(NOBODY_TOLD), steps.len());
 }
 
 /// The sender is there and then says nothing more, at each step before the transfer.
 #[tokio::test]
 async fn start_receive_ends_when_a_person_cancels_and_the_other_side_is_silent() {
+    let (logs, _guard) = capture_logs();
     let server = TestServer::start();
     let steps = [
         "spake2",
@@ -926,8 +958,8 @@ async fn start_receive_ends_when_a_person_cancels_and_the_other_side_is_silent()
         "relay_request",
         "stream",
     ];
-    let stages = steps.map(async |stage| {
-        let mut relay = Relay::with_stored_rule(false).await;
+    let stages = with_and_without_homes(&steps).map(async |(stage, homes)| {
+        let mut relay = Relay::with_stored_rule(false).await.homes(homes).await;
         let quic = QuicEndpoint::new(0).await.unwrap();
         // An address that takes everything and never answers, but for the last step.
         let nobody = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -953,11 +985,13 @@ async fn start_receive_ends_when_a_person_cancels_and_the_other_side_is_silent()
         } else if stage == "stream" {
             _connection = Some(quic.accept_peer_with_lock().await.unwrap());
         }
+        let name = format!("{stage} {homes}");
         let late = (stage == ANSWERED).then_some((code.as_str(), &mut silent));
-        stuck_after_cancel(stage, &mut relay, id, late).await
+        stuck_after_cancel(&name, &mut relay, id, late).await
     });
     let stuck: Vec<String> = join_all(stages).await.into_iter().flatten().collect();
     assert!(stuck.is_empty(), "{stuck:#?}");
+    assert_eq!(logs.count(NOBODY_TOLD), steps.len());
 }
 
 /// Something takes the connection and never answers, before there is any other side.

@@ -8,7 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- The server can tell clients their outside address over UDP, in the standard STUN format. Off unless `RELAY_STUN_ADDR` is set. No client uses it yet.
+- The server can tell clients their outside address over UDP, in the standard STUN format. Off unless `RELAY_STUN_ADDR` is set.
+- A new setting, "Try direct connections between homes" (off by default, IPv4 only). When both sides turn it on, each tells the other its outside address, sealed, and both send to each other so that their routers let the connection in. It needs a server that tells clients their outside address. Tested with pretend routers in memory, not yet between two real homes.
 - The server can take a client's address from `X-Forwarded-For`, only from the reverse proxies named in `RELAY_TRUSTED_PROXIES`. Off unless set.
 
 ### Changed

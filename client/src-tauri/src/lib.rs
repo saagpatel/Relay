@@ -5,7 +5,7 @@ pub mod network;
 pub mod protocol;
 pub mod transfer;
 
-use commands::{lock_rule, receive, send, transfer as transfer_cmds};
+use commands::{connect_homes, lock_rule, receive, send, transfer as transfer_cmds};
 use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -28,6 +28,9 @@ pub fn run() {
             if let Some(home) = app.path().home_dir().ok().filter(|home| home.is_absolute()) {
                 app.manage(lock_rule::RuleFolder(home));
             }
+            if let Ok(folder) = app.path().app_data_dir() {
+                app.manage(connect_homes::SettingFolder(folder));
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -35,6 +38,8 @@ pub fn run() {
             receive::start_receive,
             receive::accept_transfer,
             transfer_cmds::cancel_transfer,
+            connect_homes::get_connect_homes,
+            connect_homes::set_connect_homes,
             lock_rule::get_require_post_quantum,
             lock_rule::set_require_post_quantum,
         ])
