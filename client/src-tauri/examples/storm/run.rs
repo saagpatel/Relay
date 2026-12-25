@@ -130,7 +130,7 @@ fn read_rows(out: &Path, first_seed: u64, nights: u64) -> Result<BTreeMap<u64, V
     Ok(rows)
 }
 
-/// Write a short summary next to the rows. Fails, after
+/// Write the map page and a short summary next to the rows. Fails, after
 /// writing them, when a night is missing or red.
 pub fn report(out: &Path, first_seed: u64, nights: u64) -> Result<String, String> {
     let rows = read_rows(out, first_seed, nights)?;
@@ -149,6 +149,8 @@ pub fn report(out: &Path, first_seed: u64, nights: u64) -> Result<String, String
     for r in &red {
         summary.push_str(&format!("  {} {}\n", r["verdict"], r["schedule"]));
     }
+    let page = crate::map::page(&rows, first_seed, nights);
+    std::fs::write(out.join("map.html"), page).map_err(|e| e.to_string())?;
     std::fs::write(out.join("summary.txt"), &summary).map_err(|e| e.to_string())?;
     if rows.len() as u64 == nights && red.is_empty() {
         Ok(summary)
@@ -176,6 +178,7 @@ mod tests {
         run_all(&cfg).await.unwrap();
         let summary = report(dir.path(), 1, 25).unwrap();
         assert!(summary.starts_with("25 of 25 nights ran"), "{summary}");
+        assert!(dir.path().join("map.html").exists());
         // A missing night fails the report.
         assert!(report(dir.path(), 1, 26).is_err());
         // A second run would mix its nights with these.

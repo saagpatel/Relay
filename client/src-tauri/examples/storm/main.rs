@@ -7,9 +7,10 @@
 //!
 //! A seed decides every accident (schedule.rs), a middleman applies them to
 //! whole relay frames (middleman.rs), and each night ends in a verdict
-//! (night.rs). `run` plays many nights and sums them up (run.rs); `report` does
-//! that again from rows collected in one folder.
+//! (night.rs). `run` plays many nights and draws a map (run.rs, map.rs);
+//! `report` draws it again from rows collected in one folder.
 
+mod map;
 mod middleman;
 mod night;
 mod run;
@@ -114,7 +115,7 @@ async fn command(args: &[String]) -> Result<String, String> {
                 out: out.clone(),
             })
             .await;
-            // Sum up what was recorded, even when the run broke off.
+            // Draw what was recorded, even when the run broke off.
             let report = run::report(&out, seed, nights);
             played?;
             report
