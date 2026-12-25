@@ -74,20 +74,52 @@ pub async fn within<T>(limit: Duration, step: impl Future<Output = AppResult<T>>
 
 pub struct SecureChannel<'a> {
     transport: &'a mut Transport,
-    send_key: LessSafeKey,
-    recv_key: LessSafeKey,
-    send_seq: u64,
-    recv_seq: u64,
+    sealing: Direction,
+    opening: Direction,
+}
+
+/// The key and the frame counter of one direction. They only ever
+/// move together.
+struct Direction {
+    key: LessSafeKey,
+    seq: u64,
+}
+
+impl Direction {
+    fn new(key: &[u8; 32]) -> AppResult<Self> {
+        Ok(Self {
+            key: aead_key(key)?,
+            seq: 0,
+        })
+    }
+
+    fn seal(&mut self, msg: &PeerMessage) -> AppResult<Vec<u8>> {
+        let frame = seal_frame(&self.key, self.seq, msg)?;
+        self.advance()?;
+        Ok(frame)
+    }
+
+    fn open(&mut self, frame: Vec<u8>) -> AppResult<PeerMessage> {
+        let msg = open_frame(&self.key, self.seq, frame)?;
+        self.advance()?;
+        Ok(msg)
+    }
+
+    fn advance(&mut self) -> AppResult<()> {
+        self.seq = self
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| AppError::Crypto("frame counter exhausted".into()))?;
+        Ok(())
+    }
 }
 
 impl<'a> SecureChannel<'a> {
     pub fn new(transport: &'a mut Transport, keys: &SessionKeys) -> AppResult<Self> {
         Ok(Self {
             transport,
-            send_key: aead_key(&keys.send)?,
-            recv_key: aead_key(&keys.recv)?,
-            send_seq: 0,
-            recv_seq: 0,
+            sealing: Direction::new(&keys.send)?,
+            opening: Direction::new(&keys.recv)?,
         })
     }
 
@@ -107,11 +139,7 @@ impl<'a> SecureChannel<'a> {
     /// nothing, which looks the same from here. An error ends the transfer, so a half-written
     /// frame is never continued.
     pub async fn send(&mut self, msg: &PeerMessage) -> AppResult<()> {
-        let frame = seal_frame(&self.send_key, self.send_seq, msg)?;
-        self.send_seq = self
-            .send_seq
-            .checked_add(1)
-            .ok_or_else(|| AppError::Crypto("frame counter exhausted".into()))?;
+        let frame = self.sealing.seal(msg)?;
         within_idle_limit(self.transport.send_frame(frame)).await
     }
 
@@ -124,12 +152,7 @@ impl<'a> SecureChannel<'a> {
     /// transfer, so a half-read frame is never continued.
     pub async fn recv_within(&mut self, limit: Duration) -> AppResult<PeerMessage> {
         let frame = within(limit, self.transport.recv_frame()).await?;
-        let msg = open_frame(&self.recv_key, self.recv_seq, frame)?;
-        self.recv_seq = self
-            .recv_seq
-            .checked_add(1)
-            .ok_or_else(|| AppError::Crypto("frame counter exhausted".into()))?;
-        Ok(msg)
+        self.opening.open(frame)
     }
 
     /// Throw away what still arrives until the other side closes or `limit` is
