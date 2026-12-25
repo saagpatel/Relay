@@ -5,6 +5,7 @@ import {
   parseRequirePostQuantum,
   readRequirePostQuantum,
   saveRequirePostQuantum,
+  watchRequirePostQuantum,
 } from "./require-post-quantum.mjs";
 
 test("only a missing value or the text false is off", () => {
@@ -62,4 +63,28 @@ test("a setting that cannot be read means required", () => {
   };
   assert.equal(readRequirePostQuantum(refuse), true);
   assert.equal(readRequirePostQuantum(() => ({ getItem: refuse })), true);
+});
+
+test("open settings follow what another copy of Relay changes", () => {
+  const shared = {};
+  const storage = () => ({
+    getItem: (key) => shared[key] ?? null,
+    setItem: (key, value) => void (shared[key] = value),
+  });
+  saveRequirePostQuantum(storage, true);
+  const window = new EventTarget();
+  let shown = readRequirePostQuantum(storage);
+  const stop = watchRequirePostQuantum(window, () => (shown = readRequirePostQuantum(storage)));
+  for (const event of ["storage", "focus"]) {
+    saveRequirePostQuantum(storage, false);
+    window.dispatchEvent(new Event(event));
+    assert.equal(shown, false, event);
+    saveRequirePostQuantum(storage, true);
+    window.dispatchEvent(new Event(event));
+    assert.equal(shown, true, event);
+  }
+  stop();
+  saveRequirePostQuantum(storage, false);
+  window.dispatchEvent(new Event("focus"));
+  assert.equal(shown, true, "closed settings no longer listen");
 });
