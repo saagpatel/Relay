@@ -1,7 +1,8 @@
 // The client's question for its outside address, asked of the real server's
 // address responder on this computer.
 
-use std::path::PathBuf;
+mod common;
+
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -15,18 +16,8 @@ fn free_port() -> u16 {
 
 #[tokio::test]
 async fn the_server_tells_a_socket_its_own_address() {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../server");
-    let built = Command::new("go")
-        .args(["build", "-o", "relay-server", "."])
-        .current_dir(&dir)
-        .status();
-    let binary = match built {
-        Ok(status) if status.success() => dir.join("relay-server"),
-        // As the other tests with the server do.
-        _ => std::env::var_os("RELAY_SERVER_BIN").unwrap().into(),
-    };
     let place = format!("127.0.0.1:{}", free_port());
-    let mut server = Command::new(binary)
+    let mut server = Command::new(common::server_binary())
         .args(["-addr", "127.0.0.1:0", "-stun-addr", &place])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
