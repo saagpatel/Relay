@@ -67,6 +67,36 @@ pub enum AppError {
     InvalidCode(String),
 }
 
+impl AppError {
+    /// What the log says about an error. The full text can hold words of the server, of the other
+    /// side or of a library, and those can name an address. The window shows the full text.
+    pub fn kind(&self) -> String {
+        let kind = match self {
+            Self::Crypto(_) => "crypto error",
+            Self::Network(_) => "network error",
+            Self::Transfer(_) => "transfer error",
+            // The words of the standard library for this kind, without a path.
+            Self::Io(e) => return format!("file error: {}", e.kind()),
+            Self::Serialization(_) => "serialization error",
+            Self::WebSocket(_) => "signaling or relay error",
+            Self::SessionExpired => "session expired",
+            Self::Cancelled => "cancelled",
+            Self::PeerRejected => "rejected by the other side",
+            Self::ChecksumMismatch(_) => "checksum mismatch",
+            Self::FileNotSaved { .. } => "a file was not saved",
+            Self::CodeInUse => "code already in use",
+            Self::PostQuantumRequired => "post-quantum lock required",
+            Self::IdleTimeout(_) => "the other side went silent",
+            Self::NoAnswer => "no answer from the other side",
+            Self::SenderStopped(_) => "stopped by the sender",
+            Self::ConnectionLost => "connection lost",
+            Self::ConnectionTimeout => "timed out",
+            Self::InvalidCode(_) => "invalid code",
+        };
+        kind.into()
+    }
+}
+
 impl serde::Serialize for AppError {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -77,3 +107,17 @@ impl serde::Serialize for AppError {
 }
 
 pub type AppResult<T> = Result<T, AppError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_log_tells_file_errors_apart_but_not_what_they_say() {
+        use std::io::{Error, ErrorKind};
+        let full = AppError::Io(Error::new(ErrorKind::StorageFull, "198.51.100.7"));
+        let forbidden = AppError::Io(Error::new(ErrorKind::PermissionDenied, "198.51.100.7"));
+        assert_eq!(full.kind(), "file error: no storage space");
+        assert_eq!(forbidden.kind(), "file error: permission denied");
+    }
+}

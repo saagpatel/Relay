@@ -286,7 +286,7 @@ async fn receive_files(
                     })?;
                 verified[idx] = true;
                 missing -= 1;
-                info!("receiver: file '{}' verified", files[idx].name);
+                info!("receiver: file {} verified", idx + 1);
 
                 let told = channel
                     .send(&PeerMessage::FileVerified { file_index })
@@ -311,7 +311,7 @@ async fn receive_files(
             }
             PeerMessage::Cancel { reason } => {
                 let reason = short_reason(&reason);
-                warn!("receiver: sender stopped: {reason}");
+                warn!("receiver: sender stopped");
                 return Err(AppError::SenderStopped(reason));
             }
             _ => {

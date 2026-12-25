@@ -77,8 +77,8 @@ pub async fn start_receive<R: Runtime>(
     // Forward progress events
     tokio::spawn(async move {
         while let Some(event) = progress_rx.recv().await {
-            if let Err(e) = app_handle.emit("transfer:progress", &event) {
-                error!("failed to emit progress event: {e}");
+            if app_handle.emit("transfer:progress", &event).is_err() {
+                error!("failed to emit a progress event");
             }
         }
     });
@@ -116,7 +116,7 @@ pub async fn start_receive<R: Runtime>(
                 info!("receive pipeline completed successfully");
             }
             Err(e) => {
-                error!("receive pipeline failed: {e}");
+                error!("receive pipeline failed: {}", e.kind());
                 app_handle2
                     .emit(
                         "transfer:progress",
@@ -227,7 +227,7 @@ pub async fn run_receive_with_route(
     let mut transport = match peer_addr {
         Ok(addr) => {
             info!(
-                "receive: attempting QUIC connect to {addr} (timeout {}s)",
+                "receive: attempting QUIC connect (timeout {}s)",
                 RECEIVER_QUIC_TIMEOUT.as_secs()
             );
             match tokio::time::timeout(
@@ -250,13 +250,13 @@ pub async fn run_receive_with_route(
                     .await?;
                     Transport::Direct { send, recv }
                 }
-                Ok(Err(e)) => {
+                Ok(Err(_)) => {
                     if policy.requires_post_quantum() {
-                        warn!("receive: QUIC connect failed: {e}; post-quantum lock required, no relay");
+                        warn!("receive: QUIC connect failed; post-quantum lock required, no relay");
                         signaling.disconnect().await.ok();
                         return Err(crate::error::AppError::PostQuantumRequired);
                     }
-                    warn!("receive: QUIC connect failed: {e}, falling back to relay");
+                    warn!("receive: QUIC connect failed, falling back to relay");
                     activate_relay(signaling, &progress_tx, &session_id).await?
                 }
                 Err(_) => {
@@ -272,15 +272,13 @@ pub async fn run_receive_with_route(
                 }
             }
         }
-        Err(e) => {
+        Err(_) => {
             if policy.requires_post_quantum() {
-                warn!(
-                    "receive: no usable peer address ({e}); post-quantum lock required, no relay"
-                );
+                warn!("receive: no usable peer address; post-quantum lock required, no relay");
                 signaling.disconnect().await.ok();
                 return Err(crate::error::AppError::PostQuantumRequired);
             }
-            warn!("receive: no usable peer address ({e}), going direct to relay");
+            warn!("receive: no usable peer address, going direct to relay");
             activate_relay(signaling, &progress_tx, &session_id).await?
         }
     };

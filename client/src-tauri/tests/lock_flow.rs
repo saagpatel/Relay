@@ -113,6 +113,15 @@ impl LogCapture {
     fn text(&self) -> String {
         String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
     }
+
+    /// Both ends and the server are at IPv4 addresses here.
+    fn assert_no_address(&self) {
+        for line in self.text().lines() {
+            let mut words = line.split(|c: char| !(c.is_ascii_digit() || c == '.'));
+            let found = words.any(|word| word.parse::<std::net::Ipv4Addr>().is_ok());
+            assert!(!found, "{line}");
+        }
+    }
 }
 
 /// Route Relay's logs into a buffer (and stderr, for `--nocapture`) for the
@@ -313,6 +322,7 @@ async fn photo_over_the_new_lock_matches_and_is_named() {
         text.contains("receive: connection lock: Direct, post-quantum lock"),
         "{text}"
     );
+    logs.assert_no_address();
     eprintln!("photo sha256 {} (sent and received)", out.sent_sha256);
 }
 
@@ -377,6 +387,7 @@ async fn relayed_transfer_is_named_relayed_older_lock() {
         Some(out.sent_sha256.as_str())
     );
     assert!(logs.text().contains("connection lock: Relayed, older lock"));
+    logs.assert_no_address();
 }
 
 /// "Require post-quantum lock" on the receiving side, sender on the older

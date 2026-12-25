@@ -1,7 +1,8 @@
-use quinn::{RecvStream, SendStream};
+use quinn::{ReadError, ReadExactError, RecvStream, SendStream, WriteError};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
+use crate::network::quic::kind;
 
 /// All messages exchanged between peers over QUIC.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,7 +99,7 @@ pub async fn read_frame(stream: &mut RecvStream) -> AppResult<Vec<u8>> {
     stream
         .read_exact(&mut len_buf)
         .await
-        .map_err(|e| lost("read message length", e))?;
+        .map_err(|e| lost("read message length", read_kind(e)))?;
 
     let len = u32::from_be_bytes(len_buf) as usize;
     if len > MAX_FRAME_BYTES {
@@ -111,7 +112,7 @@ pub async fn read_frame(stream: &mut RecvStream) -> AppResult<Vec<u8>> {
     stream
         .read_exact(&mut payload)
         .await
-        .map_err(|e| lost("read message payload", e))?;
+        .map_err(|e| lost("read message payload", read_kind(e)))?;
     Ok(payload)
 }
 
@@ -122,17 +123,32 @@ pub async fn write_frame(stream: &mut SendStream, frame: &[u8]) -> AppResult<()>
     stream
         .write_all(&len.to_be_bytes())
         .await
-        .map_err(|e| lost("write message length", e))?;
+        .map_err(|e| lost("write message length", write_kind(e)))?;
     stream
         .write_all(frame)
         .await
-        .map_err(|e| lost("write message payload", e))?;
+        .map_err(|e| lost("write message payload", write_kind(e)))?;
     Ok(())
 }
 
-/// The connection is gone. The log keeps the detail; people get one clear line.
-fn lost(step: &str, e: impl std::fmt::Display) -> AppError {
-    tracing::debug!("failed to {step}: {e}");
+/// For the log. Only an error of the whole connection can hold words of the other side.
+fn read_kind(e: ReadExactError) -> String {
+    match e {
+        ReadExactError::ReadError(ReadError::ConnectionLost(e)) => kind(&e),
+        e => e.to_string(),
+    }
+}
+
+fn write_kind(e: WriteError) -> String {
+    match e {
+        WriteError::ConnectionLost(e) => kind(&e),
+        e => e.to_string(),
+    }
+}
+
+/// The connection is gone. The log keeps the kind of the error; people get one clear line.
+fn lost(step: &str, kind: String) -> AppError {
+    tracing::debug!("failed to {step}: {kind}");
     AppError::ConnectionLost
 }
 

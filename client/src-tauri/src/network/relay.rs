@@ -107,17 +107,27 @@ pub(crate) async fn recv_from(
             Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {
                 continue;
             }
-            Message::Text(text) => {
+            Message::Text(_) => {
                 // During relay mode, we might get a JSON error from the server
-                debug!("relay: ignoring text message: {text}");
+                debug!("relay: ignoring text message");
                 continue;
             }
         }
     }
 }
 
-/// The connection is gone. The log keeps the detail; people get one clear line.
+/// For the log: what went wrong, without words of the server or a library.
+pub(crate) fn kind(error: &WsError) -> String {
+    match error {
+        WsError::Io(e) => e.kind().to_string(),
+        WsError::ConnectionClosed | WsError::AlreadyClosed => "closed".into(),
+        WsError::Http(answer) => format!("HTTP status {}", answer.status().as_u16()),
+        _ => "WebSocket error".into(),
+    }
+}
+
+/// The connection is gone. The log keeps the kind of the error; people get one clear line.
 fn lost(step: &str, e: WsError) -> AppError {
-    debug!("relay {step}: {e}");
+    debug!("relay {step}: {}", kind(&e));
     AppError::ConnectionLost
 }

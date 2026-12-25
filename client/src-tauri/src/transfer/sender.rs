@@ -156,7 +156,7 @@ async fn send_session(
                     "the receiver answered with version '{version}', which does not fit"
                 )));
             }
-            info!("sender: peer accepted transfer ({version})");
+            info!("sender: peer accepted transfer (3.0.1 or later)");
         }
         PeerMessage::FileDecline => {
             warn!("sender: peer declined transfer");

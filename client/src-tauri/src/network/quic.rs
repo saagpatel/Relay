@@ -42,6 +42,21 @@ pub struct QuicEndpoint {
     no_shared_group: AtomicBool,
 }
 
+/// For the log: why a connection failed, without the words that the other side gave for it.
+pub(crate) fn kind(error: &quinn::ConnectionError) -> String {
+    use quinn::ConnectionError::*;
+    match error {
+        VersionMismatch => "no common QUIC version".into(),
+        TransportError(e) => format!("transport error {}", u64::from(e.code)),
+        ConnectionClosed(close) => format!("closed with code {}", u64::from(close.error_code)),
+        ApplicationClosed(close) => format!("closed by the app with code {}", close.error_code),
+        Reset => "reset".into(),
+        TimedOut => "timed out".into(),
+        LocallyClosed => "closed here".into(),
+        CidsExhausted => "no connection ids left".into(),
+    }
+}
+
 impl QuicEndpoint {
     /// Create a new QUIC endpoint bound to `0.0.0.0:{port}`.
     /// Use port 0 for OS-assigned. It rejects every incoming connection until
@@ -96,12 +111,11 @@ impl QuicEndpoint {
         let endpoint = Endpoint::server(server_config, addr)
             .map_err(|e| AppError::Network(format!("failed to bind QUIC endpoint: {e}")))?;
 
-        info!(
-            "QUIC endpoint listening on {}",
-            endpoint
-                .local_addr()
-                .map_err(|e| AppError::Network(e.to_string()))?
-        );
+        let port = endpoint
+            .local_addr()
+            .map_err(|e| AppError::Network(e.to_string()))?
+            .port();
+        info!("QUIC endpoint listening on port {port}");
 
         Ok(Self {
             endpoint,
@@ -148,19 +162,15 @@ impl QuicEndpoint {
                 .accept()
                 .await
                 .ok_or_else(|| AppError::Network("endpoint closed".into()))?;
-            let remote = incoming.remote_address();
             match incoming.await {
                 Ok(conn) => {
                     let group = negotiated_group(&conn);
                     if self.lacks_required_lock(group) {
-                        warn!("refused QUIC connection from {remote}: not a post-quantum lock");
+                        warn!("refused QUIC connection: not a post-quantum lock");
                         conn.close(1u32.into(), b"post-quantum lock required");
                         continue;
                     }
-                    info!(
-                        "accepted pinned QUIC connection from {} ({group:?})",
-                        conn.remote_address()
-                    );
+                    info!("accepted pinned QUIC connection ({group:?})");
                     return Ok((conn, group));
                 }
                 Err(e) => {
@@ -169,7 +179,7 @@ impl QuicEndpoint {
                     if e.to_string().contains("NoKxGroupsInCommon") {
                         self.no_shared_group.store(true, Ordering::SeqCst);
                     }
-                    warn!("rejected QUIC connection from {remote}: {e}");
+                    warn!("rejected QUIC connection: {}", kind(&e));
                 }
             }
         }
@@ -244,16 +254,25 @@ impl QuicEndpoint {
         let conn = self
             .endpoint
             .connect_with(client_config, addr, "relay.local")
-            .map_err(|e| AppError::Network(format!("connect: {e}")))?
+            .map_err(|e| match e {
+                // The library's own text has the address in it.
+                quinn::ConnectError::InvalidRemoteAddress(_) => {
+                    AppError::Network("connect: this address cannot be used".into())
+                }
+                e => AppError::Network(format!("connect: {e}")),
+            })?
             .await
-            .map_err(|e| AppError::Network(format!("connection failed: {e}")))?;
+            .map_err(|e| {
+                warn!("QUIC connection failed: {}", kind(&e));
+                AppError::Network(format!("connection failed: {e}"))
+            })?;
 
         let group = negotiated_group(&conn);
         if self.lacks_required_lock(group) {
             conn.close(1u32.into(), b"post-quantum lock required");
             return Err(AppError::PostQuantumRequired);
         }
-        info!("connected to pinned peer at {addr} ({group:?})");
+        info!("connected to pinned peer ({group:?})");
         Ok((conn, group))
     }
 
@@ -417,5 +436,21 @@ impl ServerCertVerifier for PinnedServerVerifier {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.algorithms.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_reason_that_the_other_side_gives_is_not_logged() {
+        let reason = quinn::ApplicationClose {
+            error_code: 7u32.into(),
+            reason: b"no room for 198.51.100.7".as_slice().into(),
+        };
+        let error = quinn::ConnectionError::ApplicationClosed(reason);
+        assert!(error.to_string().contains("198.51.100.7"));
+        assert_eq!(kind(&error), "closed by the app with code 7");
     }
 }
