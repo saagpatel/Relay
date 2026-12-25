@@ -824,3 +824,37 @@ test("when a title gets the focus, what belongs to it is there already", async (
     "Transfer FailedError: start_send refused",
   ]);
 });
+
+test("while a start waits, its button keeps the focus, says so, and starts nothing more", async () => {
+  const relay = await openRelay();
+  let answer;
+  relay.late.set("start_send", new Promise((resolve) => (answer = resolve)));
+  await sendFiles(relay);
+  assert.equal(relay.focused(), "Starting...");
+  assert.equal(relay.document.activeElement.getAttribute("aria-disabled"), "true");
+  assert.equal(relay.find('[role="status"]').textContent, "Starting...");
+  await relay.press("Starting...");
+  answer();
+  await settle();
+  assert.equal(relay.calls.filter(([command]) => command === "start_send").length, 1);
+  assert.equal(relay.focused(), "Transfer Code");
+});
+
+test("a lock change that is refused leaves the box unknown until the window has heard what holds", async () => {
+  const relay = await openRelay();
+  await relay.press("Settings");
+  const box = lockBox(relay);
+  let answer;
+  relay.late.set("get_require_post_quantum", new Promise((resolve) => (answer = resolve)));
+  relay.refused.add("set_require_post_quantum");
+  await box.click();
+  assert.equal(box.state(), "unknown, locked");
+  assert.match(relay.find('[role="alert"]').textContent, /answered with an error/);
+  await box.click();
+  assert.equal(box.state(), "unknown, locked");
+  assert.equal(relay.calls.filter(([command]) => command === "set_require_post_quantum").length, 1);
+  answer();
+  await settle();
+  assert.equal(box.state(), "off");
+  assert.ok(relay.find('[role="alert"]'), "the error stays");
+});

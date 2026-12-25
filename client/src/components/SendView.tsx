@@ -114,12 +114,14 @@ export default function SendView() {
               }))}
             />
             <button
-              class="w-full py-3 bg-accent hover:bg-accent-strong text-on-accent disabled:opacity-40 disabled:cursor-not-allowed rounded-lg font-semibold transition-colors"
+              class="w-full py-3 bg-accent hover:bg-accent-strong text-on-accent aria-disabled:opacity-40 aria-disabled:cursor-not-allowed rounded-lg font-semibold transition-colors"
               onClick={handleSend}
-              disabled={starting()}
+              // Not `disabled`, which would take the keyboard focus away.
+              aria-disabled={starting()}
             >
               {starting() ? "Starting..." : "Start Sending"}
             </button>
+            <p role="status" class="sr-only">{starting() ? "Starting..." : ""}</p>
           </Show>
 
           <button
