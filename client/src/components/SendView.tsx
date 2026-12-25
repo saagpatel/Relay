@@ -1,6 +1,6 @@
 import { Show, onCleanup } from "solid-js";
 import { open } from "@tauri-apps/plugin-dialog";
-import { refuseFiles, transfer, setTransfer } from "../stores/transfer";
+import { addFiles, transfer, setTransfer } from "../stores/transfer";
 import { lockRule } from "../stores/lock-rule";
 import { settings } from "../stores/settings";
 import { startSend } from "../lib/tauri-bridge";
@@ -24,18 +24,12 @@ export default function SendView() {
     setStarting(false);
   });
 
-  /** A file picker can stay open for long: this screen may be gone, or its start on the way. */
-  function add(paths: string[]) {
-    if (left || refuseFiles() || transfer.phase !== "selecting") return;
-    setTransfer("selectedFiles", [...transfer.selectedFiles, ...paths]);
-  }
-
   async function selectFiles() {
     const selected = await open({
       multiple: true,
       directory: false,
     });
-    if (selected) add(Array.isArray(selected) ? selected : [selected]);
+    if (selected && !left) addFiles(Array.isArray(selected) ? selected : [selected]);
   }
 
   async function selectFolder() {
@@ -43,7 +37,7 @@ export default function SendView() {
       multiple: false,
       directory: true,
     });
-    if (selected) add([Array.isArray(selected) ? selected[0] : selected]);
+    if (selected && !left) addFiles([Array.isArray(selected) ? selected[0] : selected]);
   }
 
   async function handleSend() {

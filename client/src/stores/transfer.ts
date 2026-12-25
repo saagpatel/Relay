@@ -114,6 +114,12 @@ export function refuseFiles(): boolean {
   return transfer.starting !== false;
 }
 
+/** For a choice on the send screen. A file picker can stay open until long after that. */
+export function addFiles(paths: string[]) {
+  if (refuseFiles() || transfer.phase !== "selecting") return;
+  setTransfer("selectedFiles", [...transfer.selectedFiles, ...paths]);
+}
+
 export function addSpeedDataPoint(speedBps: number) {
   const now = Date.now();
   setTransfer("progress", "speedHistory", (prev) => {
