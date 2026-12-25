@@ -12,7 +12,7 @@ use crate::network::quic::QuicEndpoint;
 use crate::network::relay::RelayStream;
 use crate::network::secure::{source_wait, within, within_idle_limit};
 use crate::network::signaling::{PeerInfo, SignalingClient};
-use crate::network::transport::Transport;
+use crate::network::transport::{Route, Transport};
 use crate::transfer::code::TransferCode;
 use crate::transfer::progress::ProgressEvent;
 use crate::transfer::receiver;
@@ -150,6 +150,35 @@ pub async fn run_receive_with_signaling(
     cancel: tokio_util::sync::CancellationToken,
     policy: KxPolicy,
 ) -> Result<(), crate::error::AppError> {
+    run_receive_with_route(
+        session_id,
+        save_dir,
+        code,
+        server_url,
+        progress_tx,
+        accept_rx,
+        cancel,
+        policy,
+        Route::Auto,
+    )
+    .await
+}
+
+/// `run_receive_with_signaling` with an explicit route; `Route::RelayOnly`
+/// asks for the relay without trying a direct connection.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn run_receive_with_route(
+    session_id: String,
+    save_dir: PathBuf,
+    code: &str,
+    server_url: &str,
+    progress_tx: mpsc::UnboundedSender<ProgressEvent>,
+    accept_rx: oneshot::Receiver<bool>,
+    cancel: tokio_util::sync::CancellationToken,
+    policy: KxPolicy,
+    route: Route,
+) -> Result<(), crate::error::AppError> {
     progress_tx
         .send(ProgressEvent::StateChanged {
             session_id: session_id.clone(),
@@ -190,7 +219,10 @@ pub async fn run_receive_with_signaling(
     info!("receive: cert fingerprint exchange complete");
 
     // 6. Try QUIC connection to sender, fall back to relay on timeout/failure.
-    let peer_addr = resolve_peer_addr(&peer_info);
+    let peer_addr = match route {
+        Route::Auto => resolve_peer_addr(&peer_info),
+        Route::RelayOnly => Err(crate::error::AppError::Network("relay-only route".into())),
+    };
 
     let mut transport = match peer_addr {
         Ok(addr) => {
