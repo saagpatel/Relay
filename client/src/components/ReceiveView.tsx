@@ -39,8 +39,8 @@ export default function ReceiveView() {
         apply: (session) => setTransfer(session),
         cancel: cancelAbandoned,
         fail: (e) => {
-          setTransfer("phase", "error");
           setTransfer("error", String(e));
+          setTransfer("phase", "error");
         },
       }
     );
@@ -52,8 +52,8 @@ export default function ReceiveView() {
     if (!failed) return;
     if (!failed.ended) return couldNotStop(sessionId);
     if (transfer.sessionId !== sessionId) return;
-    setTransfer("phase", "error");
     setTransfer("error", String(failed.error));
+    setTransfer("phase", "error");
   }
 
   return (
