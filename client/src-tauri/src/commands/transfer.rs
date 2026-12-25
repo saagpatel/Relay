@@ -3,7 +3,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Manager, Runtime};
 use tokio::sync::{oneshot, Mutex};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
@@ -117,7 +117,10 @@ pub async fn remove_session(
 
 /// Cancel an active transfer.
 #[tauri::command]
-pub async fn cancel_transfer(app: AppHandle, session_id: String) -> Result<(), String> {
+pub async fn cancel_transfer<R: Runtime>(
+    app: AppHandle<R>,
+    session_id: String,
+) -> Result<(), String> {
     let store = app.state::<SessionStore>().inner().clone();
     let sessions = store.lock().await;
 
