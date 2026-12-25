@@ -1,23 +1,60 @@
-import { onMount, createEffect } from "solid-js";
+import { onMount, onCleanup, createEffect, createSignal } from "solid-js";
 import type { SpeedDataPoint } from "../stores/transfer";
 
 interface Props {
   speedHistory: SpeedDataPoint[];
 }
 
+/** The graph's colors, read from the theme variables in app.css. */
+interface Palette {
+  background: string;
+  text: string;
+  textStrong: string;
+  grid: string;
+  axis: string;
+  line: string;
+}
+
+function readPalette(): Palette {
+  const styles = getComputedStyle(document.documentElement);
+  const read = (name: string) => styles.getPropertyValue(name).trim();
+  return {
+    background: read("--bg-primary"),
+    text: read("--text-secondary"),
+    textStrong: read("--text-primary"),
+    grid: read("--border-subtle"),
+    axis: read("--border-primary"),
+    line: read("--accent-line"),
+  };
+}
+
 export default function SpeedGraph(props: Props) {
   let canvasRef: HTMLCanvasElement | undefined;
+  // Bumped whenever the theme changes so the graph redraws in the new colors.
+  const [themeVersion, setThemeVersion] = createSignal(0);
 
   onMount(() => {
-    // Redraw when speed history changes
+    const observer = new MutationObserver(() => setThemeVersion((v) => v + 1));
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["class"],
+    });
+    onCleanup(() => observer.disconnect());
+
+    // Redraw when speed history or the theme changes
     createEffect(() => {
+      themeVersion();
       if (canvasRef) {
-        drawGraph(canvasRef, props.speedHistory);
+        drawGraph(canvasRef, props.speedHistory, readPalette());
       }
     });
   });
 
-  function drawGraph(canvas: HTMLCanvasElement, history: SpeedDataPoint[]) {
+  function drawGraph(
+    canvas: HTMLCanvasElement,
+    history: SpeedDataPoint[],
+    palette: Palette
+  ) {
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
@@ -26,12 +63,12 @@ export default function SpeedGraph(props: Props) {
     const padding = 30;
 
     // Clear canvas
-    ctx.fillStyle = "#0a0a0a";
+    ctx.fillStyle = palette.background;
     ctx.fillRect(0, 0, width, height);
 
     if (history.length < 2) {
       // Not enough data points
-      ctx.fillStyle = "#a0a0a0";
+      ctx.fillStyle = palette.text;
       ctx.font = "12px Inter, sans-serif";
       ctx.textAlign = "center";
       ctx.fillText("Waiting for data...", width / 2, height / 2);
@@ -44,33 +81,38 @@ export default function SpeedGraph(props: Props) {
     const maxTimestamp = history[history.length - 1].timestamp;
     const timeRange = maxTimestamp - minTimestamp || 1;
 
+    // The labels of the speed axis, and room for the widest of them.
+    const labels = [0, 1, 2, 3, 4].map((i) => formatSpeed(maxSpeed * (1 - i / 4)));
+    ctx.font = "10px Inter, sans-serif";
+    const left = Math.ceil(Math.max(...labels.map((l) => ctx.measureText(l).width))) + 10;
+
     // Draw grid lines
-    ctx.strokeStyle = "#1e1e1e";
+    ctx.strokeStyle = palette.grid;
     ctx.lineWidth = 1;
     for (let i = 0; i <= 4; i++) {
       const y = padding + (height - 2 * padding) * (i / 4);
       ctx.beginPath();
-      ctx.moveTo(padding, y);
+      ctx.moveTo(left, y);
       ctx.lineTo(width - padding, y);
       ctx.stroke();
     }
 
     // Draw axes
-    ctx.strokeStyle = "#333";
+    ctx.strokeStyle = palette.axis;
     ctx.lineWidth = 2;
     ctx.beginPath();
-    ctx.moveTo(padding, padding);
-    ctx.lineTo(padding, height - padding);
+    ctx.moveTo(left, padding);
+    ctx.lineTo(left, height - padding);
     ctx.lineTo(width - padding, height - padding);
     ctx.stroke();
 
     // Draw line graph
-    ctx.strokeStyle = "#3b82f6";
+    ctx.strokeStyle = palette.line;
     ctx.lineWidth = 2;
     ctx.beginPath();
 
     history.forEach((point, i) => {
-      const x = padding + ((point.timestamp - minTimestamp) / timeRange) * (width - 2 * padding);
+      const x = left + ((point.timestamp - minTimestamp) / timeRange) * (width - left - padding);
       const y = height - padding - (point.speedBps / maxSpeed) * (height - 2 * padding);
 
       if (i === 0) {
@@ -83,31 +125,29 @@ export default function SpeedGraph(props: Props) {
     ctx.stroke();
 
     // Fill area under the curve
-    ctx.fillStyle = "rgba(59, 130, 246, 0.2)";
+    ctx.fillStyle = palette.line;
+    ctx.globalAlpha = 0.2;
     ctx.lineTo(width - padding, height - padding);
-    ctx.lineTo(padding, height - padding);
+    ctx.lineTo(left, height - padding);
     ctx.closePath();
     ctx.fill();
+    ctx.globalAlpha = 1;
 
     // Draw labels
-    ctx.fillStyle = "#a0a0a0";
-    ctx.font = "10px Inter, sans-serif";
+    ctx.fillStyle = palette.text;
     ctx.textAlign = "right";
 
     // Y-axis labels (speed)
-    for (let i = 0; i <= 4; i++) {
-      const speed = maxSpeed * (1 - i / 4);
-      const y = padding + (height - 2 * padding) * (i / 4);
-      const label = formatSpeed(speed);
-      ctx.fillText(label, padding - 5, y + 3);
-    }
+    labels.forEach((label, i) => {
+      ctx.fillText(label, left - 5, padding + (height - 2 * padding) * (i / 4) + 3);
+    });
 
     // Current speed label
     const currentSpeed = history[history.length - 1]?.speedBps || 0;
-    ctx.fillStyle = "#ffffff";
+    ctx.fillStyle = palette.textStrong;
     ctx.font = "12px Inter, sans-serif";
     ctx.textAlign = "left";
-    ctx.fillText(`Current: ${formatSpeed(currentSpeed)}`, padding + 5, padding + 15);
+    ctx.fillText(`Current: ${formatSpeed(currentSpeed)}`, left + 5, padding + 15);
   }
 
   function formatSpeed(bps: number): string {
@@ -120,8 +160,8 @@ export default function SpeedGraph(props: Props) {
   }
 
   return (
-    <div class="mt-4 p-4 bg-[#0f0f0f] rounded-lg border border-[#1e1e1e]">
-      <h3 class="text-xs text-[#a0a0a0] mb-2">Transfer Speed</h3>
+    <div class="mt-4 p-4 bg-bar rounded-lg border border-line-subtle">
+      <h3 class="text-xs text-muted mb-2">Transfer Speed</h3>
       <canvas
         ref={canvasRef}
         width={400}
