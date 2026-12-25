@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - The server can tell clients their outside address over UDP, in the standard STUN format. Off unless `RELAY_STUN_ADDR` is set. No client uses it yet.
+- The server can take a client's address from `X-Forwarded-For`, only from the reverse proxies named in `RELAY_TRUSTED_PROXIES`. Off unless set.
 
 ### Security
 
