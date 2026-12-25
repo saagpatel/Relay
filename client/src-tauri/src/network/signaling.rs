@@ -314,7 +314,7 @@ impl SignalingClient {
             encryptor.encrypt_one(our_fingerprint, &confirmation_aad(role))?;
 
         let payload = our_address
-            .map(|address| homes::seal(address, &keys, role))
+            .map(|address| homes::seal(address, encryption_key, role))
             .transpose()?
             .map(|sealed| serde_json::json!({ (ADDRESS_FIELD): sealed }));
 
@@ -380,8 +380,14 @@ impl SignalingClient {
                         .payload
                         .as_ref()
                         .and_then(|payload| payload.get(ADDRESS_FIELD)?.as_str())
-                        .and_then(|text| homes::unseal(text, &keys, role));
+                        .and_then(|text| homes::unseal(text, encryption_key, role));
                     return Ok((fingerprint, their_address));
+                }
+                // Cancelled just now, for example. Nothing more comes from there.
+                "peer_disconnected" => {
+                    return Err(AppError::WebSocket(
+                        "the other side left before the connection was made".into(),
+                    ));
                 }
                 "error" => {
                     return Err(refused("server", msg));
@@ -623,6 +629,27 @@ mod tests {
             to_sender.send(answer).await.unwrap();
         });
         (sender, receiver)
+    }
+
+    #[tokio::test]
+    async fn a_side_that_leaves_before_the_confirmation_is_not_waited_for() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let left = json!({"type": "peer_disconnected"}).to_string();
+            ws.send(Message::Text(left.into())).await.unwrap();
+            ws
+        };
+        let (client, _ws) = tokio::join!(SignalingClient::open(&url, "/ws/7"), server);
+        let mut client = client.unwrap();
+        client.role = Some(Role::Receiver);
+        let limit = std::time::Duration::from_secs(5);
+        let confirmed = client.confirm(&[1; 32], &[5; 32], None);
+        let confirmed = tokio::time::timeout(limit, confirmed).await;
+        let error = confirmed.expect("it waited").unwrap_err().to_string();
+        assert!(error.contains("the other side left"), "{error}");
     }
 
     /// Whatever becomes of an address, the fingerprints are confirmed as always.

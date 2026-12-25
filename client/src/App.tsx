@@ -1,9 +1,11 @@
 import { createSignal, onMount, onCleanup, Switch, Match, Show } from "solid-js";
-import { transfer, setTransfer, resetTransfer, addSpeedDataPoint } from "./stores/transfer";
+import { transfer, setTransfer, resetTransfer, refuseFiles, addSpeedDataPoint } from "./stores/transfer";
+import { showSettings, setShowSettings, thisVisit } from "./stores/transfer";
 import { settings, applyTheme } from "./stores/settings";
 import { onTransferProgress, type ProgressEvent } from "./lib/tauri-bridge";
 import { open } from "@tauri-apps/plugin-dialog";
 import { eventFate, phaseForState } from "./lib/phase-transition.mjs";
+import { connectionForEvent } from "./lib/connection-line.mjs";
 import { hasEnded, leaveTransfer, stopAgain, unstopped } from "./lib/leave-transfer";
 import { escapeAction } from "./lib/escape-action.mjs";
 import { earlyEvents } from "./lib/start-session.mjs";
@@ -13,11 +15,11 @@ import TransferProgress from "./components/TransferProgress";
 import CompletionView from "./components/CompletionView";
 import ConnectionStatus from "./components/ConnectionStatus";
 import Settings from "./components/Settings";
+import { lockRule } from "./stores/lock-rule";
 import "./styles/app.css";
 
 export default function App() {
   let unlisten: (() => void) | undefined;
-  const [showSettings, setShowSettings] = createSignal(false);
   const [isDragActive, setIsDragActive] = createSignal(false);
 
   onMount(async () => {
@@ -29,8 +31,9 @@ export default function App() {
       e.preventDefault();
       e.stopPropagation();
       if (e.dataTransfer) {
-        e.dataTransfer.dropEffect = "copy";
+        e.dataTransfer.dropEffect = transfer.starting ? "none" : "copy";
       }
+      if (transfer.starting) return;
       setIsDragActive(true);
     };
 
@@ -61,7 +64,7 @@ export default function App() {
           }
         }
 
-        if (paths.length > 0) {
+        if (paths.length > 0 && !refuseFiles()) {
           setTransfer("phase", "selecting");
           setTransfer("role", "sender");
           setTransfer("selectedFiles", paths);
@@ -83,6 +86,7 @@ export default function App() {
     mediaQuery.addEventListener("change", handleThemeChange);
 
     // Add keyboard shortcuts
+    const isHome = () => transfer.phase === "idle" && !showSettings();
     const handleKeyDown = async (e: KeyboardEvent) => {
       const isMac = navigator.platform.toUpperCase().indexOf("MAC") >= 0;
       const metaKey = isMac ? e.metaKey : e.ctrlKey;
@@ -105,9 +109,10 @@ export default function App() {
       // Cmd+O / Ctrl+O: Open file picker
       if (metaKey && e.key === "o") {
         e.preventDefault();
-        if (transfer.phase === "idle") {
+        if (isHome()) {
+          const here = thisVisit();
           const selected = await open({ multiple: true, directory: false });
-          if (selected) {
+          if (selected && here()) {
             const paths = Array.isArray(selected) ? selected : [selected];
             setTransfer("phase", "selecting");
             setTransfer("role", "sender");
@@ -118,11 +123,12 @@ export default function App() {
 
       // Cmd+V / Ctrl+V: Paste transfer code
       if (metaKey && e.key === "v") {
-        if (transfer.phase === "idle") {
+        if (isHome()) {
           e.preventDefault();
           try {
+            const here = thisVisit();
             const clipboardText = await navigator.clipboard.readText();
-            if (clipboardText) {
+            if (clipboardText && here()) {
               // Check if it matches transfer code format (number-word-word)
               const codePattern = /^[1-9]\d{0,4}-[a-z]+-[a-z]+$/i;
               if (codePattern.test(clipboardText.trim())) {
@@ -221,23 +227,23 @@ export default function App() {
         }
         break;
       case "connectionTypeChanged":
-        setTransfer(
-          "connectionType",
-          event.connection_type === "relay" ? "relay" : "direct"
-        );
-        setTransfer(
-          "connectionLock",
-          event.connection_type !== "relay" && event.lock === "post_quantum"
-            ? "post_quantum"
-            : "classical"
-        );
+        setTransfer(connectionForEvent(event.connection_type, event.lock));
         break;
     }
   }
 
   return (
-    <div class="flex flex-col h-screen bg-[#0a0a0a] text-[#f5f5f5]">
-      <main class="flex-1 flex items-center justify-center p-6 overflow-auto">
+    <div class="flex flex-col h-screen bg-app text-fg">
+      <Show when={lockRule.unconfirmed() && !showSettings()}>
+        <p role="alert" class="px-6 py-3 text-sm text-center text-bad">
+          The last change to "Require post-quantum lock" is not confirmed. Check
+          it in Settings before you start a transfer.
+        </p>
+      </Show>
+      <main class="flex-1 flex p-6 overflow-auto">
+        {/* m-auto centers short screens and lets tall ones scroll from the top;
+            items-center on the scrolling box would push the top out of reach. */}
+        <div class="m-auto flex w-full justify-center">
         <Switch>
           <Match when={showSettings()}>
             <Settings onClose={() => setShowSettings(false)} />
@@ -271,9 +277,10 @@ export default function App() {
             <ErrorScreen />
           </Match>
         </Switch>
+        </div>
       </main>
       <Show when={unstopped().length > 0}>
-        <p role="alert" class="px-6 py-3 text-sm text-center">
+        <p role="alert" class="px-6 py-3 text-sm text-center text-bad">
           A transfer could not be stopped and may still be running.{" "}
           <button class="underline" onClick={() => stopAgain()}>
             Try again
@@ -286,11 +293,11 @@ export default function App() {
       <Show when={isDragActive()}>
         <div class="drag-overlay">
           <div class="drag-overlay-content">
-            <svg class="w-16 h-16 text-white mb-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <svg class="w-16 h-16 text-on-scrim mb-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12"></path>
             </svg>
-            <p class="text-2xl font-bold text-white">Drop files to send</p>
-            <p class="text-sm text-gray-400 mt-2">Files and folders are supported</p>
+            <p class="text-2xl font-bold text-on-scrim">Drop files to send</p>
+            <p class="text-sm text-on-scrim-muted mt-2">Files and folders are supported</p>
           </div>
         </div>
       </Show>
@@ -303,7 +310,7 @@ function HomeScreen(props: { onOpenSettings: () => void }) {
     <div class="text-center space-y-8 max-w-md">
       <div class="flex justify-end">
         <button
-          class="text-sm text-[#a0a0a0] hover:text-white transition-colors"
+          class="text-sm text-muted hover:text-fg transition-colors"
           onClick={props.onOpenSettings}
         >
           Settings
@@ -311,13 +318,13 @@ function HomeScreen(props: { onOpenSettings: () => void }) {
       </div>
       <div class="space-y-2">
         <h1 class="text-4xl font-bold tracking-tight">Relay</h1>
-        <p class="text-[#a0a0a0] text-lg">
+        <p class="text-muted text-lg">
           Share files. No cloud. No accounts.
         </p>
       </div>
       <div class="flex gap-4 justify-center">
         <button
-          class="px-8 py-4 bg-[#3b82f6] hover:bg-[#2563eb] rounded-xl text-lg font-semibold transition-colors"
+          class="px-8 py-4 bg-accent hover:bg-accent-strong text-on-accent rounded-xl text-lg font-semibold transition-colors"
           onClick={() => {
             setTransfer("phase", "selecting");
             setTransfer("role", "sender");
@@ -326,7 +333,7 @@ function HomeScreen(props: { onOpenSettings: () => void }) {
           Send
         </button>
         <button
-          class="px-8 py-4 bg-[#1e1e1e] hover:bg-[#2a2a2a] border border-[#333] rounded-xl text-lg font-semibold transition-colors"
+          class="px-8 py-4 bg-raised hover:bg-raised-hover border border-line rounded-xl text-lg font-semibold transition-colors"
           onClick={() => {
             setTransfer("phase", "entering-code");
             setTransfer("role", "receiver");
@@ -342,15 +349,15 @@ function HomeScreen(props: { onOpenSettings: () => void }) {
 function ErrorScreen() {
   return (
     <div class="text-center space-y-6 max-w-md">
-      <div class="w-16 h-16 mx-auto rounded-full bg-red-500/20 flex items-center justify-center">
-        <span class="text-red-400 text-2xl">!</span>
+      <div class="w-16 h-16 mx-auto rounded-full bg-bad/20 flex items-center justify-center">
+        <span class="text-bad text-2xl">!</span>
       </div>
-      <div class="space-y-2">
+      <div class="space-y-2" role="alert">
         <h2 class="text-xl font-semibold">Transfer Failed</h2>
-        <p class="text-[#a0a0a0]">{transfer.error}</p>
+        <p class="text-muted">{transfer.error}</p>
       </div>
       <button
-        class="px-6 py-3 bg-[#1e1e1e] hover:bg-[#2a2a2a] border border-[#333] rounded-lg transition-colors"
+        class="px-6 py-3 bg-raised hover:bg-raised-hover border border-line rounded-lg transition-colors"
         onClick={resetTransfer}
       >
         Try Again

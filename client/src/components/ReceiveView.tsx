@@ -1,9 +1,9 @@
 import { createSignal, onCleanup, Show } from "solid-js";
-import { transfer, setTransfer, resetTransfer } from "../stores/transfer";
+import { thisVisit, transfer, setTransfer, resetTransfer } from "../stores/transfer";
+import { lockRule } from "../stores/lock-rule";
 import { settings } from "../stores/settings";
 import { startReceive } from "../lib/tauri-bridge";
 import { formatBytes } from "../lib/format";
-import { useStartGuard } from "../lib/start-guard.mjs";
 import { startSession } from "../lib/start-session.mjs";
 import { acceptOffer } from "../lib/end-session.mjs";
 import { backend, cancelAbandoned, couldNotStop, leaveTransfer } from "../lib/leave-transfer";
@@ -13,9 +13,6 @@ import FileList from "./FileList";
 export default function ReceiveView() {
   const [saveDir, setSaveDir] = createSignal("");
 
-  // Cancel, Escape or Settings while start_receive is in flight make its
-  // answer stale: that session is cancelled instead of shown.
-  const guard = useStartGuard();
   onCleanup(() => {
     // Settings opened mid-start: come back to the code, not to a spinner
     // that waits for a session nobody started.
@@ -27,15 +24,14 @@ export default function ReceiveView() {
   async function handleCodeSubmit(code: string) {
     setTransfer("phase", "connecting");
     const dir = saveDir() || settings.defaultSaveDir || "/tmp/relay-received";
+    // Cancel, Escape or Settings while start_receive is in flight end this visit:
+    // that session is cancelled instead of shown.
     await startSession(
-      guard,
-      () =>
-        startReceive(
-          code,
-          dir,
-          settings.signalServerUrl || undefined
-        ),
+      thisVisit(),
+      startReceive,
       {
+        values: [code, dir, settings.signalServerUrl || undefined],
+        ready: lockRule.settled,
         apply: (session) => setTransfer(session),
         cancel: cancelAbandoned,
         fail: (e) => {
@@ -68,14 +64,15 @@ export default function ReceiveView() {
               type="text"
               value={saveDir()}
               onInput={(e) => setSaveDir(e.currentTarget.value)}
-              class="w-full px-3 py-2 text-sm bg-[#1e1e1e] border border-[#333] rounded-lg focus:border-[#3b82f6] focus:outline-none"
+              class="w-full px-3 py-2 text-sm bg-raised border border-line rounded-lg focus:border-focus focus:outline-none"
+              aria-label="Folder to save received files in"
               placeholder="Save to (default: /tmp/relay-received)"
             />
           </div>
 
           <div class="text-center">
             <button
-              class="text-sm text-[#a0a0a0] hover:text-white transition-colors"
+              class="text-sm text-muted hover:text-fg transition-colors"
               onClick={resetTransfer}
             >
               Back
@@ -86,14 +83,11 @@ export default function ReceiveView() {
 
       <Show when={transfer.phase === "connecting"}>
         <div class="text-center space-y-4">
-          <div class="w-12 h-12 mx-auto border-2 border-[#3b82f6] border-t-transparent rounded-full animate-spin" />
-          <p class="text-[#a0a0a0]">Connecting to sender...</p>
+          <div class="w-12 h-12 mx-auto border-2 border-focus border-t-transparent rounded-full animate-spin" />
+          <p class="text-muted">Connecting to sender...</p>
           <button
-            class="text-sm text-[#a0a0a0] hover:text-white transition-colors"
-            onClick={() => {
-              guard.invalidate();
-              void leaveTransfer();
-            }}
+            class="text-sm text-muted hover:text-fg transition-colors"
+            onClick={() => void leaveTransfer()}
           >
             Cancel
           </button>
@@ -103,14 +97,14 @@ export default function ReceiveView() {
       <Show when={transfer.phase === "offer"}>
         <div class="space-y-6">
           <h2 class="text-xl font-semibold text-center">Incoming Files</h2>
-          <div class="bg-[#141414] border border-[#333] rounded-xl p-4">
+          <div class="bg-surface border border-line rounded-xl p-4">
             <FileList
               files={transfer.offerFiles.map((f) => ({
                 name: f.name,
                 size: f.size,
               }))}
             />
-            <div class="mt-3 pt-3 border-t border-[#333] text-sm text-[#a0a0a0] text-right">
+            <div class="mt-3 pt-3 border-t border-line text-sm text-muted text-right">
               {transfer.offerFiles.length} file(s),{" "}
               {formatBytes(
                 transfer.offerFiles.reduce((sum, f) => sum + f.size, 0)
@@ -119,13 +113,13 @@ export default function ReceiveView() {
           </div>
           <div class="flex gap-3 justify-center">
             <button
-              class="px-6 py-3 bg-[#3b82f6] hover:bg-[#2563eb] rounded-lg font-semibold transition-colors"
+              class="px-6 py-3 bg-accent hover:bg-accent-strong text-on-accent rounded-lg font-semibold transition-colors"
               onClick={handleAccept}
             >
               Accept
             </button>
             <button
-              class="px-6 py-3 bg-[#1e1e1e] hover:bg-[#2a2a2a] border border-[#333] rounded-lg transition-colors"
+              class="px-6 py-3 bg-raised hover:bg-raised-hover border border-line rounded-lg transition-colors"
               onClick={() => leaveTransfer("decline")}
             >
               Decline

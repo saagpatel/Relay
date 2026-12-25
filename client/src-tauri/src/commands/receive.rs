@@ -324,11 +324,10 @@ async fn connect_to_either(
     pin: [u8; 32],
 ) -> Result<(quinn::Connection, KeyLock), crate::error::AppError> {
     let attempt = |address: Option<SocketAddr>, wait: Duration| async move {
+        // Without an address there is nothing to wait for.
+        let address = address.ok_or(crate::error::AppError::ConnectionTimeout)?;
         tokio::time::sleep(wait).await;
-        match address {
-            Some(address) => quic.connect_with_lock(address, pin).await,
-            None => Err(crate::error::AppError::ConnectionTimeout),
-        }
+        quic.connect_with_lock(address, pin).await
     };
     tokio::select! {
         Ok(connected) = attempt(passed_on, Duration::ZERO) => Ok(connected),
@@ -390,5 +389,22 @@ pub async fn accept_transfer(
         tx.send(accept).map_err(|_| "channel closed".to_string())
     } else {
         Err(format!("no pending accept for session {session_id}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The relay is asked at once then, not after a wait for an address that nobody has.
+    #[tokio::test]
+    async fn without_an_outside_address_a_failure_ends_the_attempt_at_once() {
+        let quic = QuicEndpoint::new(0).await.unwrap();
+        // The socket does IPv4 only.
+        let useless = Some("[2001:db8::1]:50000".parse().unwrap());
+        let started = std::time::Instant::now();
+        let connected = connect_to_either(&quic, useless, None, [0; 32]).await;
+        assert!(connected.is_err());
+        assert!(started.elapsed() < Duration::from_millis(250));
     }
 }
