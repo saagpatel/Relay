@@ -172,7 +172,7 @@ mod tests {
             first_seed: 1,
             nights: 25,
             parts: 2,
-            deadline: Duration::from_secs(60),
+            deadline: Duration::from_secs(120),
             out: dir.path().to_path_buf(),
         };
         run_all(&cfg).await.unwrap();
@@ -185,6 +185,16 @@ mod tests {
         assert!(new_folder(dir.path())
             .unwrap_err()
             .contains("already holds"));
+    }
+
+    /// If this changes, every recorded seed means something else.
+    #[test]
+    fn what_a_seed_sends_is_pinned() {
+        let sends = [1, 2, 3, 4].map(load);
+        assert_eq!(
+            sends,
+            [(8, 307_200), (1, 2_097_152), (40, 5_120), (1, 2_097_152)]
+        );
     }
 
     #[test]

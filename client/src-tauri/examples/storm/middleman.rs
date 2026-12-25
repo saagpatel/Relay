@@ -5,7 +5,7 @@
 //! and can be faulted, by direction and message number.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -33,8 +33,9 @@ struct Shared {
     applied: Mutex<Vec<Applied>>,
     /// Cancelled when the schedule cuts the network.
     cut: CancellationToken,
-    /// Set when the schedule silences the network: later frames vanish.
-    silent: AtomicBool,
+    /// Cancelled when the schedule silences the network. From then on nothing is
+    /// read or passed on, closes included, and both connections stay open.
+    silent: CancellationToken,
     /// How fast messages leave in each direction, if the link is slow.
     bytes_per_sec: Option<u32>,
 }
@@ -59,7 +60,7 @@ impl Middleman {
             seen: [AtomicU32::new(0), AtomicU32::new(0)],
             applied: Mutex::new(Vec::new()),
             cut: CancellationToken::new(),
-            silent: AtomicBool::new(false),
+            silent: CancellationToken::new(),
             bytes_per_sec,
         });
         let stop = CancellationToken::new();
@@ -152,14 +153,16 @@ async fn handle(
 
     // Server to client: everything passes, in order.
     let to_client = {
-        let cut = shared.cut.clone();
+        let (cut, silent) = (shared.cut.clone(), shared.silent.clone());
         let stop = stop.clone();
         async move {
             loop {
                 let msg = tokio::select! {
-                    m = up_rx.next() => m,
-                    _ = cut.cancelled() => None,
+                    biased;
                     _ = stop.cancelled() => None,
+                    _ = cut.cancelled() => None,
+                    _ = silent.cancelled() => { stop.cancelled().await; None }
+                    m = up_rx.next() => m,
                 };
                 match msg {
                     Some(Ok(m)) => {
@@ -179,9 +182,11 @@ async fn handle(
         async move {
             loop {
                 let msg = tokio::select! {
-                    m = down_rx.next() => m,
-                    _ = shared.cut.cancelled() => None,
+                    biased;
                     _ = stop.cancelled() => None,
+                    _ = shared.cut.cancelled() => None,
+                    _ = shared.silent.cancelled() => { stop.cancelled().await; None }
+                    m = down_rx.next() => m,
                 };
                 let Some(Ok(msg)) = msg else { break };
                 if !matches!(msg, Message::Binary(_)) {
@@ -191,9 +196,6 @@ async fn handle(
                     continue;
                 }
                 let n = shared.seen[dir.index()].fetch_add(1, Ordering::SeqCst);
-                if shared.silent.load(Ordering::SeqCst) {
-                    continue;
-                }
                 // A fault counts once it has taken effect, not when it is planned.
                 let applied = |kind| {
                     let fault = Applied { dir, msg: n, kind };
@@ -204,12 +206,15 @@ async fn handle(
                     None => up_tx.send(msg),
                     Some(Kind::Drop) => Ok(()),
                     Some(Kind::Silence) => {
-                        shared.silent.store(true, Ordering::SeqCst);
+                        shared.silent.cancel();
                         Ok(())
                     }
                     Some(Kind::Duplicate) => up_tx.send(msg.clone()).and(up_tx.send(msg)),
                     Some(Kind::Delay { ms }) => {
                         tokio::time::sleep(Duration::from_millis(u64::from(ms))).await;
+                        if shared.silent.is_cancelled() {
+                            continue;
+                        }
                         up_tx.send(msg)
                     }
                     Some(Kind::Cut) => {
