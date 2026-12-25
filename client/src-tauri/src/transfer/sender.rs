@@ -12,7 +12,7 @@ use crate::crypto::aes_gcm::ChunkEncryptor;
 use crate::crypto::session_keys::{Role, SessionKeys};
 use crate::error::{AppError, AppResult};
 use crate::network::secure::{
-    idle_limit, verify_wait, SecureChannel, SecureRecv, SecureSend, ACCEPT_WAIT,
+    accept_wait, idle_limit, verify_wait, SecureChannel, SecureRecv, SecureSend,
 };
 use crate::network::transport::Transport;
 use crate::protocol::chunker::FileChunker;
@@ -71,14 +71,18 @@ async fn last_word(channel: &mut SecureChannel<'_>) -> AppError {
         .unwrap_or(AppError::ConnectionLost)
 }
 
-/// Say that a person cancelled, and wait a moment for the receiver to close, so
-/// that closing here does not cut the message off.
-async fn tell_cancelled(channel: &mut SecureChannel<'_>) -> AppError {
-    let reason = "cancelled by sender".into();
+/// Tell the receiver why this side stops, and wait a moment for it to close, so
+/// that closing here does not cut that off.
+async fn tell_stopped(channel: &mut SecureChannel<'_>, why: AppError) -> AppError {
+    let reason = match why {
+        AppError::Cancelled => "cancelled by sender",
+        _ => "the sender stopped because of an error, shown on its screen",
+    };
+    let reason = reason.into();
     if channel.send(&PeerMessage::Cancel { reason }).await.is_ok() {
         channel.linger(Duration::from_millis(1500)).await;
     }
-    AppError::Cancelled
+    why
 }
 
 fn peer_cancelled(reason: &str) -> AppError {
@@ -118,7 +122,7 @@ async fn send_session(
 
     // Cancelled while a big folder was listed: the names do not go out.
     if cancel.is_cancelled() {
-        return Err(tell_cancelled(channel).await);
+        return Err(tell_stopped(channel, AppError::Cancelled).await);
     }
 
     // Send file offer
@@ -131,8 +135,13 @@ async fn send_session(
 
     // Wait for accept/decline: a person decides, so this wait is long.
     let response = tokio::select! {
-        response = channel.recv_within(ACCEPT_WAIT) => response?,
-        _ = cancel.cancelled() => return Err(tell_cancelled(channel).await),
+        response = channel.recv_within(accept_wait()) => response,
+        _ = cancel.cancelled() => Err(AppError::Cancelled),
+    };
+    let response = match response {
+        Err(AppError::IdleTimeout(_)) => return Err(AppError::NoAnswer),
+        Err(AppError::Cancelled) => return Err(tell_stopped(channel, AppError::Cancelled).await),
+        response => response?,
     };
     match response {
         PeerMessage::FileAccept => {
@@ -170,7 +179,10 @@ async fn send_session(
     // One half sends files, the other reads the confirmations. The transfer is
     // done when every file is confirmed, so only the reader can end it well.
     let flow = Flow::new();
-    let cancelled = {
+    // Cancel, or an error on this computer, for example a file that cannot be
+    // read. After an error, files that are on their way still arrive.
+    let mut own_error = None;
+    {
         let (mut to_receiver, mut from_receiver) = channel.split();
         let send_files = send_files(
             &session_id,
@@ -192,30 +204,45 @@ async fn send_session(
         );
         tokio::pin!(send_files, confirmations);
         let mut sending = true;
-        // Says whether it was cancelled.
         loop {
             tokio::select! {
-                confirmed = &mut confirmations => {
-                    confirmed?;
-                    break false;
-                }
+                confirmed = &mut confirmations => match confirmed {
+                    // What this side has to say comes first.
+                    Err(_) if own_error.is_some() => break,
+                    confirmed => {
+                        confirmed?;
+                        break;
+                    }
+                },
+                _ = flow.all_confirmed(), if own_error.is_some() => break,
                 // While it sends, the sending half stops between two frames.
-                _ = cancel.cancelled(), if !sending => break true,
+                _ = cancel.cancelled(), if !sending => {
+                    own_error = Some(AppError::Cancelled);
+                    break;
+                }
                 sent = &mut send_files, if sending => {
                     sending = false;
                     match sent {
                         // The receiver may have said why it stopped before it
                         // closed. The reader finds that, or the same loss.
                         Err(AppError::ConnectionLost) => {}
-                        Err(AppError::Cancelled) => break true,
-                        other => other?,
+                        Err(AppError::Cancelled) => {
+                            own_error = Some(AppError::Cancelled);
+                            break;
+                        }
+                        Err(e) => {
+                            // The file that failed will never be confirmed.
+                            flow.places.add_permits(1);
+                            own_error = Some(e);
+                        }
+                        Ok(()) => {}
                     }
                 }
             }
         }
-    };
-    if cancelled {
-        return Err(tell_cancelled(channel).await);
+    }
+    if let Some(e) = own_error {
+        return Err(tell_stopped(channel, e).await);
     }
 
     // The receiver has confirmed that it verified and saved every file, so the
