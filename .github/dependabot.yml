@@ -74,3 +74,6 @@ updates:
       - dependencies
     commit-message:
       prefix: "build(deps)"
+    groups:
+      minor-and-patch:
+        update-types: [minor, patch]
