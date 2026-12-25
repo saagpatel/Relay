@@ -13,9 +13,11 @@ const FILE: &str = "require-post-quantum";
 /// Off only when nothing was ever saved, or exactly "false". Whatever else is there, or
 /// cannot be read, means that the lock is required.
 fn read(folder: &Path) -> bool {
-    match fs::read(folder.join(FILE)) {
+    let file = folder.join(FILE);
+    match fs::read(&file) {
         Ok(saved) => saved != b"false",
-        Err(error) => error.kind() != ErrorKind::NotFound,
+        // A link that leads nowhere is not nothing.
+        Err(error) => error.kind() != ErrorKind::NotFound || fs::symlink_metadata(&file).is_ok(),
     }
 }
 
@@ -28,7 +30,12 @@ fn save(folder: &Path, required: bool) -> io::Result<()> {
         file.write_all(if required { b"true" } else { b"false" })?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&new, folder.join(FILE))
+        fs::rename(&new, folder.join(FILE))?;
+        // The new name survives a power cut only once the folder is on the disk, too.
+        if cfg!(unix) {
+            File::open(folder)?.sync_all()?;
+        }
+        Ok(())
     };
     write().inspect_err(|_| drop(fs::remove_file(&new)))
 }
@@ -72,6 +79,14 @@ mod tests {
         // A save that fails says so and leaves nothing behind.
         assert!(save(dir.path(), false).is_err());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_leads_nowhere_means_required() {
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(dir.path().join("away"), dir.path().join(FILE)).unwrap();
+        assert!(read(dir.path()));
     }
 
     const FOLDER: &str = "RELAY_TEST_LOCK_RULE_FOLDER";

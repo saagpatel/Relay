@@ -6,6 +6,8 @@
  */
 export function lockRule(saved, show) {
   let latest = 0;
+  /** The save before this one. They go one after the other, so the last click wins. */
+  let before = Promise.resolve(true);
 
   /** An answer that something newer has overtaken is not shown. */
   async function refresh() {
@@ -18,10 +20,13 @@ export function lockRule(saved, show) {
   /** Returns false when the change could not be saved. */
   async function change(required) {
     const mine = ++latest;
-    const done = await saved.set(required).then(
-      () => true,
-      () => false
+    before = before.then(() =>
+      saved.set(required).then(
+        () => true,
+        () => false
+      )
     );
+    const done = await before;
     if (mine === latest) await refresh();
     return done;
   }
