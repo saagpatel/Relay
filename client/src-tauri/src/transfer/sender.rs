@@ -1,15 +1,19 @@
 // Sender pipeline — orchestrates the full send flow.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
+use tokio::time::Instant;
 use tracing::{info, warn};
 
 use crate::crypto::aes_gcm::ChunkEncryptor;
 use crate::crypto::session_keys::{Role, SessionKeys};
 use crate::error::{AppError, AppResult};
-use crate::network::secure::{verify_wait, SecureChannel, ACCEPT_WAIT};
+use crate::network::secure::{
+    idle_limit, verify_wait, SecureChannel, SecureRecv, SecureSend, ACCEPT_WAIT,
+};
 use crate::network::transport::Transport;
 use crate::protocol::chunker::FileChunker;
 use crate::protocol::messages::{short_reason, FileInfo, PeerMessage};
@@ -128,88 +132,46 @@ async fn send_session(
 
     let mut tracker = ProgressTracker::new(total_bytes);
 
-    // Transfer each file
-    for (file_index, path) in files.iter().enumerate() {
-        let wire_index = u16::try_from(file_index)
-            .map_err(|_| AppError::Transfer("too many files in transfer".into()))?;
-        let encryptor = ChunkEncryptor::new(&keys.chunk, file_index as u32)?;
-        let mut chunker = FileChunker::new(path, encryptor).await?;
-        let file_name = &file_infos[file_index].name;
-
-        info!("sender: sending file '{file_name}'");
-
-        // Send chunks
-        while let Some((data, nonce, chunk_index)) = chunker.next_chunk().await? {
-            if cancel.is_cancelled() {
-                channel
-                    .send(&PeerMessage::Cancel {
-                        reason: "cancelled by sender".into(),
-                    })
-                    .await
-                    .ok();
-                return Err(AppError::Cancelled);
-            }
-
-            let chunk_len = data.len().saturating_sub(16) as u64;
-            channel
-                .send(&PeerMessage::FileChunk {
-                    file_index: wire_index,
-                    chunk_index,
-                    data,
-                    nonce,
-                })
-                .await?;
-
-            tracker.update(chunk_len);
-            progress_tx
-                .send(ProgressEvent::TransferProgress {
-                    session_id: session_id.clone(),
-                    bytes_transferred: tracker.bytes_transferred(),
-                    bytes_total: tracker.bytes_total(),
-                    speed_bps: tracker.speed_bps(),
-                    eta_seconds: tracker.eta_seconds(),
-                    current_file: file_name.clone(),
-                    percent: tracker.percent().min(100.0),
-                })
-                .ok();
-        }
-
-        // Send file complete with checksum
-        let checksum = chunker.finalize();
-        channel
-            .send(&PeerMessage::FileComplete {
-                file_index: wire_index,
-                sha256: checksum,
-            })
-            .await?;
-
-        // Wait for verification
-        let size = file_infos[file_index].size;
-        let verify = channel.recv_within(verify_wait(size)).await?;
-        match verify {
-            PeerMessage::FileVerified {
-                file_index: ack_index,
-            } if ack_index == wire_index => {
-                info!("sender: file '{file_name}' verified by receiver");
-                progress_tx
-                    .send(ProgressEvent::FileCompleted {
-                        session_id: session_id.clone(),
-                        name: file_name.clone(),
-                    })
-                    .ok();
-            }
-            PeerMessage::Cancel { reason } => {
-                return Err(peer_cancelled(&reason));
-            }
-            PeerMessage::FileVerified {
-                file_index: ack_index,
-            } => {
-                return Err(AppError::Transfer(format!(
-                    "receiver acknowledged file {ack_index}, expected {wire_index}"
-                )));
-            }
-            _ => {
-                return Err(AppError::Transfer("expected FileVerified message".into()));
+    // One half sends files, the other reads the confirmations. The transfer is
+    // done when every file is confirmed, so only the reader can end it well.
+    let flow = Flow::new();
+    {
+        let (mut to_receiver, mut from_receiver) = channel.split();
+        let send_files = send_files(
+            &session_id,
+            &files,
+            &file_infos,
+            keys,
+            &mut to_receiver,
+            &flow,
+            &mut tracker,
+            &progress_tx,
+            &cancel,
+        );
+        let confirmations = read_confirmations(
+            &session_id,
+            &file_infos,
+            &mut from_receiver,
+            &flow,
+            &progress_tx,
+        );
+        tokio::pin!(send_files, confirmations);
+        let mut sending = true;
+        loop {
+            tokio::select! {
+                confirmed = &mut confirmations => {
+                    confirmed?;
+                    break;
+                }
+                sent = &mut send_files, if sending => {
+                    sending = false;
+                    match sent {
+                        // The receiver may have said why it stopped before it
+                        // closed. The reader finds that, or the same loss.
+                        Err(AppError::ConnectionLost) => {}
+                        other => other?,
+                    }
+                }
             }
         }
     }
@@ -233,5 +195,219 @@ async fn send_session(
         channel.recv().await.ok();
     }
     channel.finish_send().await.ok();
+    Ok(())
+}
+
+/// How many files may be sent before the first of them is confirmed. Waiting
+/// for each one costs a round trip per file.
+const WINDOW: u32 = 32;
+
+/// Flushing a file of this size can take a while on a slow disk.
+const BIG_FILE: u64 = 64 * 1024 * 1024;
+
+/// What the two halves of a transfer tell each other.
+struct Flow {
+    /// Free places in the window.
+    places: Semaphore,
+    /// A frame is on its way out right now.
+    sending: AtomicBool,
+    /// Files and bytes sent whole.
+    files_sent: AtomicUsize,
+    files_confirmed: AtomicUsize,
+    bytes_sent: AtomicU64,
+    bytes_confirmed: AtomicU64,
+    started: Instant,
+    /// When something last moved, in milliseconds after `started`.
+    last_moved: AtomicU64,
+}
+
+impl Flow {
+    fn new() -> Self {
+        Self {
+            places: Semaphore::new(WINDOW as usize),
+            sending: AtomicBool::new(false),
+            files_sent: AtomicUsize::new(0),
+            files_confirmed: AtomicUsize::new(0),
+            bytes_sent: AtomicU64::new(0),
+            bytes_confirmed: AtomicU64::new(0),
+            started: Instant::now(),
+            last_moved: AtomicU64::new(0),
+        }
+    }
+
+    fn moved(&self) {
+        let now = self.started.elapsed().as_millis() as u64;
+        self.last_moved.store(now, Ordering::SeqCst);
+    }
+
+    fn quiet_for(&self) -> Duration {
+        let last_moved = Duration::from_millis(self.last_moved.load(Ordering::SeqCst));
+        self.started.elapsed().saturating_sub(last_moved)
+    }
+
+    async fn send(&self, channel: &mut SecureSend<'_>, msg: &PeerMessage) -> AppResult<()> {
+        self.moved();
+        self.sending.store(true, Ordering::SeqCst);
+        // After an error this frame stays on its way out for good, so the
+        // clock of the reader keeps running.
+        channel.send(msg).await?;
+        self.sending.store(false, Ordering::SeqCst);
+        self.moved();
+        Ok(())
+    }
+
+    /// Wait until every file that was sent is confirmed.
+    async fn all_confirmed(&self) -> AppResult<()> {
+        match self.places.acquire_many(WINDOW).await {
+            Ok(_places) => Ok(()),
+            Err(_) => Err(AppError::Transfer("the window is closed".into())),
+        }
+    }
+
+    /// When to give up. A big file sends for a long time before there is
+    /// anything to confirm, so data that still goes out counts as life too. And
+    /// while the receiver has nothing to answer and this side only reads its own
+    /// disk, nobody is late.
+    fn deadline(&self) -> Instant {
+        let all_confirmed =
+            self.files_sent.load(Ordering::SeqCst) == self.files_confirmed.load(Ordering::SeqCst);
+        if all_confirmed && !self.sending.load(Ordering::SeqCst) {
+            return Instant::now() + idle_limit();
+        }
+        let sent = self.bytes_sent.load(Ordering::SeqCst);
+        let unconfirmed = sent.saturating_sub(self.bytes_confirmed.load(Ordering::SeqCst));
+        let last_moved = Duration::from_millis(self.last_moved.load(Ordering::SeqCst));
+        self.started + last_moved + verify_wait(unconfirmed)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_files(
+    session_id: &str,
+    files: &[PathBuf],
+    file_infos: &[FileInfo],
+    keys: &SessionKeys,
+    channel: &mut SecureSend<'_>,
+    flow: &Flow,
+    tracker: &mut ProgressTracker,
+    progress_tx: &mpsc::UnboundedSender<ProgressEvent>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> AppResult<()> {
+    for (file_index, path) in files.iter().enumerate() {
+        // Every confirmation frees a place again.
+        flow.places
+            .acquire()
+            .await
+            .map_err(|_| AppError::Transfer("the window is closed".into()))?
+            .forget();
+        let wire_index = u16::try_from(file_index)
+            .map_err(|_| AppError::Transfer("too many files in transfer".into()))?;
+        let encryptor = ChunkEncryptor::new(&keys.chunk, file_index as u32)?;
+        let mut chunker = FileChunker::new(path, encryptor).await?;
+        let file_name = &file_infos[file_index].name;
+
+        info!("sender: sending file '{file_name}'");
+
+        // Send chunks
+        while let Some((data, nonce, chunk_index)) = chunker.next_chunk().await? {
+            if cancel.is_cancelled() {
+                channel
+                    .send(&PeerMessage::Cancel {
+                        reason: "cancelled by sender".into(),
+                    })
+                    .await
+                    .ok();
+                return Err(AppError::Cancelled);
+            }
+
+            let chunk_len = data.len().saturating_sub(16) as u64;
+            let chunk = PeerMessage::FileChunk {
+                file_index: wire_index,
+                chunk_index,
+                data,
+                nonce,
+            };
+            flow.send(channel, &chunk).await?;
+
+            tracker.update(chunk_len);
+            progress_tx
+                .send(ProgressEvent::TransferProgress {
+                    session_id: session_id.to_string(),
+                    bytes_transferred: tracker.bytes_transferred(),
+                    bytes_total: tracker.bytes_total(),
+                    speed_bps: tracker.speed_bps(),
+                    eta_seconds: tracker.eta_seconds(),
+                    current_file: file_name.clone(),
+                    percent: tracker.percent().min(100.0),
+                })
+                .ok();
+        }
+
+        // Send file complete with checksum. Counted first: the confirmation can
+        // be read before this call returns.
+        flow.bytes_sent
+            .fetch_add(file_infos[file_index].size, Ordering::SeqCst);
+        flow.files_sent.fetch_add(1, Ordering::SeqCst);
+        let complete = PeerMessage::FileComplete {
+            file_index: wire_index,
+            sha256: chunker.finalize(),
+        };
+        flow.send(channel, &complete).await?;
+        // The receiver flushes the file to its disk now and takes nothing from
+        // the network meanwhile. What went out behind a big one would fill every
+        // buffer on the way, and a relay gives up after ten seconds of that.
+        if file_infos[file_index].size >= BIG_FILE {
+            flow.all_confirmed().await?;
+        }
+    }
+    Ok(())
+}
+
+/// Read one confirmation per file, in order. `Ok` means that the receiver has
+/// verified and saved every file.
+async fn read_confirmations(
+    session_id: &str,
+    file_infos: &[FileInfo],
+    channel: &mut SecureRecv<'_>,
+    flow: &Flow,
+    progress_tx: &mpsc::UnboundedSender<ProgressEvent>,
+) -> AppResult<()> {
+    for (expected, info) in file_infos.iter().enumerate() {
+        let answer = channel.recv_until(|| flow.deadline()).await;
+        let answer = answer.map_err(|e| match e {
+            // The wait may have been longer than the plain limit.
+            AppError::IdleTimeout(_) => AppError::IdleTimeout(flow.quiet_for().as_secs().max(1)),
+            e => e,
+        });
+        match answer? {
+            PeerMessage::FileVerified { file_index }
+                if usize::from(file_index) == expected
+                    && expected < flow.files_sent.load(Ordering::SeqCst) =>
+            {
+                info!("sender: file '{}' verified by receiver", info.name);
+                flow.bytes_confirmed.fetch_add(info.size, Ordering::SeqCst);
+                flow.files_confirmed.fetch_add(1, Ordering::SeqCst);
+                flow.moved();
+                flow.places.add_permits(1);
+                progress_tx
+                    .send(ProgressEvent::FileCompleted {
+                        session_id: session_id.to_string(),
+                        name: info.name.clone(),
+                    })
+                    .ok();
+            }
+            PeerMessage::Cancel { reason } => {
+                return Err(peer_cancelled(&reason));
+            }
+            PeerMessage::FileVerified { file_index } => {
+                return Err(AppError::Transfer(format!(
+                    "receiver confirmed file {file_index} out of turn, expected {expected}"
+                )));
+            }
+            _ => {
+                return Err(AppError::Transfer("expected FileVerified message".into()));
+            }
+        }
+    }
     Ok(())
 }
