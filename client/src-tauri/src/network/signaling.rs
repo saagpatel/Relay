@@ -83,6 +83,8 @@ pub enum RelaySignal {
 pub struct SignalingClient {
     ws: WsStream,
     role: Option<Role>,
+    /// The other side's first message, if it came before the word that they joined.
+    early_spake2: Option<SignalMessage>,
 }
 
 /// How long to wait in all for the other peer to opt in to the relay.
@@ -144,7 +146,11 @@ impl SignalingClient {
         .map_err(|e| failed("failed to connect", e))?;
 
         info!("signaling: connected");
-        Ok(Self { ws, role: None })
+        Ok(Self {
+            ws,
+            role: None,
+            early_spake2: None,
+        })
     }
 
     /// Register with the signaling server as sender or receiver.
@@ -219,7 +225,9 @@ impl SignalingClient {
         }
     }
 
-    /// Wait for the peer to join. Returns the peer's network info.
+    /// Wait for the peer to join. Returns the peer's network info. The server tells one side after
+    /// the other, so the first message of the side that hears it first can be here earlier. It is
+    /// never sent again, so it is kept for the key exchange.
     pub async fn wait_for_peer(&mut self) -> AppResult<PeerInfo> {
         loop {
             let msg = self.recv_json().await?;
@@ -234,6 +242,9 @@ impl SignalingClient {
                 "error" => {
                     return Err(refused("server", msg));
                 }
+                "spake2" => self.early_spake2 = Some(msg),
+                // Whoever comes next begins anew.
+                "peer_disconnected" => self.early_spake2 = None,
                 _ => {
                     debug!("signaling: ignoring another message while waiting for peer");
                 }
@@ -260,7 +271,10 @@ impl SignalingClient {
 
         // Wait for peer's SPAKE2 message
         loop {
-            let msg = self.recv_json().await?;
+            let msg = match self.early_spake2.take() {
+                Some(early) => early,
+                None => self.recv_json().await?,
+            };
             match msg.msg_type.as_str() {
                 "spake2" => {
                     let encoded = msg.message.ok_or_else(|| {
@@ -639,6 +653,41 @@ mod tests {
             to_sender.send(answer).await.unwrap();
         });
         (sender, receiver)
+    }
+
+    /// The server has told the other side, but not yet this one, that both are there. The first
+    /// message of one that left again is not kept.
+    #[tokio::test]
+    async fn a_first_message_before_the_word_that_the_peer_joined_is_kept() {
+        let first = |text| json!({"type": "spake2", "message": BASE64_STANDARD.encode(text)});
+        let joined = || json!({"type": "peer_joined", "peer_info": {"public_ip": ""}});
+        let left = || json!({"type": "peer_disconnected"});
+        for said in [
+            vec![first("right"), joined()],
+            vec![first("wrong"), left(), joined(), first("right")],
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let server = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                for text in said {
+                    ws.send(Message::Text(text.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+                ws
+            };
+            let client = async {
+                let mut client = SignalingClient::open(&url, "/ws/7").await.unwrap();
+                client.wait_for_peer().await.unwrap();
+                client.exchange_spake2(b"ours").await.unwrap()
+            };
+            let both = async { tokio::join!(client, server) };
+            let done = tokio::time::timeout(std::time::Duration::from_secs(20), both).await;
+            let (theirs, _ws) = done.expect("the first message was thrown away");
+            assert_eq!(theirs, b"right");
+        }
     }
 
     #[tokio::test]

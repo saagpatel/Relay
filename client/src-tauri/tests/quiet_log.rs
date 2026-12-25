@@ -143,7 +143,7 @@ async fn what_others_say_is_shown_but_not_logged() {
     let log = Log::default();
     let writer = log.clone();
     tracing_subscriber::fmt()
-        .with_env_filter("relay=debug")
+        .with_env_filter(relay_lib::log_filter())
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .init();
@@ -212,6 +212,10 @@ async fn what_others_say_is_shown_but_not_logged() {
     let error = send_to_one_that_refuses().await;
     assert!(error.contains(ADDRESS), "{error}");
     relay_that_talks().await;
+    // The network libraries under Relay write lines like these.
+    tracing::error!(target: "quinn_udp", "sendmsg error to {ADDRESS}");
+    tracing::error!(target: "quinn_proto::connection", "from {ADDRESS}");
+    tracing::error!(target: "tungstenite::handshake", "to {ADDRESS}");
 
     let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
     for pipeline in ["send", "receive"] {

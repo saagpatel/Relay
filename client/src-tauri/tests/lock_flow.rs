@@ -116,7 +116,7 @@ fn capture_logs() -> (LogCapture, tracing::subscriber::DefaultGuard) {
     let capture = LogCapture::default();
     let writer = capture.clone();
     let subscriber = tracing_subscriber::fmt()
-        .with_env_filter("relay=debug")
+        .with_env_filter(relay_lib::log_filter())
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
@@ -840,6 +840,7 @@ async fn silent_from(
 ) -> WebSocketStream<MaybeTlsStream<TcpStream>> {
     let last = if last == ANSWERED { "spake2" } else { last };
     if last != "spake2" {
+        signaling.wait_for_peer().await.unwrap();
         let kx = KeyExchange::new(code);
         let outbound = kx.outbound_message().to_vec();
         let key = kx
@@ -860,6 +861,12 @@ async fn silent_from(
         waits = message["type"] != last;
     }
     ws
+}
+
+/// No step before the cancel may hold the tests up for good.
+async fn soon<T>(step: impl std::future::Future<Output = T>) -> T {
+    let done = tokio::time::timeout(Duration::from_secs(60), step).await;
+    done.expect("a step of the other side did not come")
 }
 
 /// A step at which the other side does answer, but only after the cancel.
@@ -888,7 +895,7 @@ async fn stuck_after_cancel(
     let app = relay.app.handle().clone();
     cancel_transfer(app.clone(), id.clone()).await.unwrap();
     if let Some((code, ws)) = late_answer {
-        answer(code, ws).await;
+        soon(answer(code, ws)).await;
     }
     let ended = async {
         let told = relay.connection_or_error(&id).await;
@@ -932,10 +939,9 @@ async fn start_send_ends_when_a_person_cancels_and_the_other_side_is_silent() {
             .await
             .unwrap();
         signaling.register("receiver", None).await.unwrap();
-        signaling.wait_for_peer().await.unwrap();
         // It never connects, so the sender asks for the relay after ten seconds.
         let quic = QuicEndpoint::new(0).await.unwrap();
-        let mut silent = silent_from(stage, signaling, &started.code, &quic).await;
+        let mut silent = soon(silent_from(stage, signaling, &started.code, &quic)).await;
         let name = format!("{stage} {homes}");
         let late = (stage == ANSWERED).then_some((started.code.as_str(), &mut silent));
         stuck_after_cancel(&name, &mut relay, started.session_id, late).await
@@ -977,13 +983,12 @@ async fn start_receive_ends_when_a_person_cancels_and_the_other_side_is_silent()
         let into = relay.folder.path().join("received").display().to_string();
         let url = Some(server.url.clone());
         let id = start_receive(app, code.clone(), into, url).await.unwrap();
-        signaling.wait_for_peer().await.unwrap();
-        let mut silent = silent_from(stage, signaling, &code, &quic).await;
+        let mut silent = soon(silent_from(stage, signaling, &code, &quic)).await;
         let mut _connection = None;
         if stage == "connection" {
-            nobody.recv_from(&mut [0; 2048]).await.unwrap();
+            soon(nobody.recv_from(&mut [0; 2048])).await.unwrap();
         } else if stage == "stream" {
-            _connection = Some(quic.accept_peer_with_lock().await.unwrap());
+            _connection = Some(soon(quic.accept_peer_with_lock()).await.unwrap());
         }
         let name = format!("{stage} {homes}");
         let late = (stage == ANSWERED).then_some((code.as_str(), &mut silent));
@@ -1005,7 +1010,7 @@ async fn start_receive_ends_when_a_person_cancels_and_the_server_is_silent() {
     let id = start_receive(app, "7-guitar-tiger".into(), into, Some(url))
         .await
         .unwrap();
-    let _silent = listener.accept().await.unwrap();
+    let _silent = soon(listener.accept()).await.unwrap();
     assert_eq!(
         stuck_after_cancel("server", &mut relay, id, None).await,
         None

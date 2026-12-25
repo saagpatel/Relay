@@ -8,12 +8,16 @@ pub mod transfer;
 use commands::{connect_homes, lock_rule, receive, send, transfer as transfer_cmds};
 use tauri::Manager;
 
+/// Relay's own lines only: they name nobody's address. The network libraries
+/// under it do. The tests of the log use this too, so a wider one is noticed.
+pub fn log_filter() -> tracing_subscriber::EnvFilter {
+    "relay=debug".into()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tracing_subscriber::fmt()
-        // Relay's own lines only: they name nobody's address. The network
-        // libraries under it do.
-        .with_env_filter("relay=debug")
+        .with_env_filter(log_filter())
         .init();
 
     let (session_store, accept_store) = transfer_cmds::create_stores();
