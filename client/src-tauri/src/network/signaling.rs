@@ -64,11 +64,25 @@ struct SignalMessage {
 type WsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+/// What the other peer's signaling traffic meant while a sender waits for a direct connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelaySignal {
+    /// The peer asked for the relay.
+    Requested,
+    /// The peer left the signaling room (it also does so once its direct connection is up).
+    PeerLeft,
+    /// Something else; the caller decides what to do with it.
+    Other,
+}
+
 /// WebSocket client for the signaling server.
 pub struct SignalingClient {
     ws: WsStream,
     role: Option<Role>,
 }
+
+/// How long to wait in all for the other peer to opt in to the relay.
+const RELAY_SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How long to wait for the signaling handshake, and for a sender's nameplate.
 pub const ALLOCATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -356,6 +370,20 @@ impl SignalingClient {
     /// Request relay mode from the signaling server.
     /// Sends a relay_request, waits for relay_active confirmation.
     pub async fn request_relay(&mut self) -> AppResult<()> {
+        self.request_relay_within(RELAY_SETUP_TIMEOUT).await
+    }
+
+    /// `request_relay` with the limit given; tests pass a short one.
+    #[doc(hidden)]
+    pub async fn request_relay_within(&mut self, limit: std::time::Duration) -> AppResult<()> {
+        // The other peer must opt in too, so one deadline covers the whole
+        // exchange, writes included: a peer that never does cannot hold this open.
+        tokio::time::timeout(limit, self.request_relay_exchange())
+            .await
+            .map_err(|_| AppError::ConnectionTimeout)?
+    }
+
+    async fn request_relay_exchange(&mut self) -> AppResult<()> {
         let msg = SignalMessage {
             msg_type: "relay_request".into(),
             role: None,
@@ -368,7 +396,7 @@ impl SignalingClient {
         self.send_json(&msg).await?;
         info!("signaling: sent relay_request");
 
-        // Wait for relay_active
+        // Wait for relay_active.
         loop {
             let msg = self.recv_json().await?;
             match msg.msg_type.as_str() {
@@ -392,6 +420,11 @@ impl SignalingClient {
                     let err_msg = msg.message.unwrap_or_else(|| "unknown error".into());
                     return Err(AppError::WebSocket(format!("relay error: {err_msg}")));
                 }
+                "peer_disconnected" => {
+                    return Err(AppError::WebSocket(
+                        "the other side left before the relay was ready".into(),
+                    ));
+                }
                 other => {
                     debug!("signaling: ignoring '{other}' while waiting for relay_active");
                 }
@@ -399,22 +432,23 @@ impl SignalingClient {
         }
     }
 
-    /// Check for an incoming relay request from the peer.
-    /// Returns Ok(true) if a relay_request was received, Ok(false) for other messages.
-    pub async fn check_for_relay_request(&mut self) -> AppResult<bool> {
+    /// Wait for the next signaling message and say what it was. A departure is
+    /// reported as `PeerLeft`, never as a request for the relay.
+    pub async fn watch_for_relay_request(&mut self) -> AppResult<RelaySignal> {
         let msg = self.recv_json().await?;
         match msg.msg_type.as_str() {
             "relay_request" => {
                 info!("signaling: peer requested relay");
-                Ok(true)
+                Ok(RelaySignal::Requested)
             }
+            "peer_disconnected" => Ok(RelaySignal::PeerLeft),
             "error" => {
                 let err_msg = msg.message.unwrap_or_else(|| "unknown error".into());
                 Err(AppError::WebSocket(format!("server error: {err_msg}")))
             }
             other => {
                 debug!("signaling: got '{other}' instead of relay_request");
-                Ok(false)
+                Ok(RelaySignal::Other)
             }
         }
     }

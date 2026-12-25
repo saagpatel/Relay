@@ -16,6 +16,7 @@ type Server struct {
 	maxSessions  int
 	sessionTTL   time.Duration
 	relayLimiter *RateLimiter
+	testPause    func(where string) // nil outside tests, see pauseForTest
 
 	proxies     trustedProxies
 	noForwarded sync.Once // see forwardedInfo

@@ -9,7 +9,7 @@ use crate::crypto::spake::KeyExchange;
 use crate::network::lock::KeyLock;
 use crate::network::quic::QuicEndpoint;
 use crate::network::relay::RelayStream;
-use crate::network::signaling::SignalingClient;
+use crate::network::signaling::{RelaySignal, SignalingClient};
 use crate::network::transport::Transport;
 use crate::protocol::messages::FileInfo;
 use crate::transfer::code::TransferCode;
@@ -216,13 +216,13 @@ pub async fn run_send_with_signaling(
             }
         }
 
-        result = signaling.check_for_relay_request() => {
+        result = signaling.watch_for_relay_request() => {
             match result {
-                Ok(true) => {
+                Ok(RelaySignal::Requested) => {
                     info!("send: peer requested relay");
                     RaceOutcome::FallbackToRelay
                 }
-                Ok(false) | Err(_) => {
+                Ok(RelaySignal::PeerLeft | RelaySignal::Other) | Err(_) => {
                     warn!("send: signaling message during QUIC wait, falling back to relay");
                     RaceOutcome::FallbackToRelay
                 }
