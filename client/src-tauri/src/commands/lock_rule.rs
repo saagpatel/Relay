@@ -60,8 +60,9 @@ fn switch_and(folder: &Path, on: bool, flush: impl Fn() -> io::Result<()>) -> io
                 // It was off already, maybe since a try whose flush failed. So flush it now.
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
                 done => {
-                    done?;
+                    // Also after an error: a network disk can lose the answer, not the delete.
                     removed = true;
+                    done?;
                 }
             }
         }

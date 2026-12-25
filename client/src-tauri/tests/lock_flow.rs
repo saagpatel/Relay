@@ -11,7 +11,9 @@ use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use relay_lib::commands::lock_rule::{set_require_post_quantum, RuleFolder};
+use relay_lib::commands::lock_rule::{
+    get_require_post_quantum, set_require_post_quantum, RuleFolder,
+};
 use relay_lib::commands::receive::{run_receive_with_signaling, start_receive};
 use relay_lib::commands::send::{run_send_with_signaling, start_send};
 use relay_lib::commands::transfer::create_stores;
@@ -596,6 +598,14 @@ impl Relay {
         let heard = tokio::time::timeout(Duration::from_secs(60), heard).await;
         heard.expect("neither a connection nor an error")
     }
+}
+
+#[tokio::test]
+async fn without_a_home_folder_the_lock_is_required() {
+    let app = mock_builder().build(mock_context(noop_assets())).unwrap();
+    assert!(get_require_post_quantum(app.handle().clone()));
+    let changed = set_require_post_quantum(app.handle().clone(), false).await;
+    assert!(changed.is_err());
 }
 
 /// With a peer that knows only the older lock: whether the rule is stored, and what follows.
