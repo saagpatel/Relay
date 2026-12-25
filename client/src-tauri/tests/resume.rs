@@ -14,6 +14,7 @@ use relay_lib::error::{AppError, AppResult};
 use relay_lib::network::secure::SecureChannel;
 use relay_lib::protocol::messages::{FileInfo, PeerMessage};
 use relay_lib::transfer::progress::ProgressEvent;
+use relay_lib::transfer::resume::allowed;
 use sha2::{Digest, Sha256};
 
 const CHUNK: usize = 256 * 1024;
@@ -348,6 +349,24 @@ async fn a_sender_without_the_setting_goes_on_with_nothing() {
     received.unwrap();
     setting.assert_complete();
     assert_eq!(restarted(&events), [BIG]);
+}
+
+/// Until resuming is proved nobody can switch this on, whatever the
+/// window says. Switching it on has to change this test, too, on purpose.
+#[test]
+fn the_wish_to_keep_counts_for_nothing_until_resuming_is_proven() {
+    assert!([Some(true), Some(false), None].map(allowed) == [false; 3]);
+    // Both commands ask before they pass the wish on, and use it nowhere else.
+    for command in [
+        include_str!("../src/commands/send.rs"),
+        include_str!("../src/commands/receive.rs"),
+    ] {
+        let start = command.find("pub async fn start_").unwrap();
+        let end = start + command[start..].find("\n}\n").unwrap();
+        let body = &command[start..end];
+        assert_eq!(body.matches("keep_unfinished").count(), 2);
+        assert_eq!(body.matches("allowed(keep_unfinished)").count(), 1);
+    }
 }
 
 /// A sender that sends a chunk of a file without a word about the resume point.

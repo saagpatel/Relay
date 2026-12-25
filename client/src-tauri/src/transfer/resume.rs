@@ -41,6 +41,17 @@ pub(crate) async fn slow_disk() {
     }
 }
 
+/// Whether people can switch this on. It stays off until resuming has a formal
+/// model in formal/, like the rest, and every property of it is proved. While it
+/// is off, a wish to keep unfinished transfers counts for nothing.
+pub const RESUME_PROVEN: bool = false;
+
+/// What the window's wish to keep unfinished transfers amounts to. A window that
+/// says nothing does not want it.
+pub fn allowed(wanted: Option<bool>) -> bool {
+    wanted == Some(true) && RESUME_PROVEN
+}
+
 /// How often a side that reads its own disk says that it is still there.
 fn still_here_every() -> Duration {
     idle_limit() / 3

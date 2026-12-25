@@ -343,4 +343,4 @@ If issues persist:
 - **Windows support**: Limited (Tauri WebView2 dependency)
 - **Very large files** (>10 GB): May require more memory
 - **Concurrent transfers**: One session per app instance
-- **Pause/Resume**: Not currently supported (cancel + restart)
+- **Pause/Resume**: Not available yet (cancel and start again). Going on with a broken transfer is built in but switched off, see [RESUMING.md](RESUMING.md)

@@ -15,6 +15,7 @@ use crate::network::transport::{Route, Transport};
 use crate::protocol::messages::FileInfo;
 use crate::transfer::code::TransferCode;
 use crate::transfer::progress::ProgressEvent;
+use crate::transfer::resume::allowed;
 use crate::transfer::sender;
 use crate::transfer::session::{TransferRole, TransferSession};
 
@@ -42,6 +43,7 @@ pub async fn start_send(
     app: AppHandle,
     file_paths: Vec<String>,
     signal_server_url: Option<String>,
+    keep_unfinished: Option<bool>,
 ) -> Result<SendStarted, String> {
     // Read once: this transfer keeps the rule it starts with.
     let require_post_quantum = get_require_post_quantum(app.clone());
@@ -111,13 +113,15 @@ pub async fn start_send(
         let _cleanup_guard =
             crate::commands::transfer::SessionCleanupGuard::new(store, None, cleanup_id.clone());
         let cancel_wait = cancel_token.clone();
-        let transfer = run_send_with_signaling(
+        let transfer = run_send_with_route(
             input_paths,
             quic,
             &code_clone,
             signaling,
             (cleanup_id.clone(), progress_tx.clone()),
             cancel_token,
+            Route::Auto,
+            allowed(keep_unfinished),
         );
         let result = crate::commands::transfer::until_cancelled(cancel_wait, transfer).await;
 
@@ -158,8 +162,8 @@ enum RaceOutcome {
 /// Full send flow with signaling server for peer discovery, SPAKE2 key exchange,
 /// and fallback to relay if QUIC fails.
 ///
-/// Public so integration tests can run the real flow; the app calls it only
-/// through `start_send`.
+/// Public so integration tests can run the real flow. The app calls
+/// `run_send_with_route` through `start_send`.
 #[doc(hidden)]
 pub async fn run_send_with_signaling(
     input_paths: Vec<PathBuf>,

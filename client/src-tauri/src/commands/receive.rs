@@ -16,6 +16,7 @@ use crate::network::transport::{Route, Transport};
 use crate::transfer::code::TransferCode;
 use crate::transfer::progress::ProgressEvent;
 use crate::transfer::receiver;
+use crate::transfer::resume::allowed;
 use crate::transfer::session::{TransferRole, TransferSession};
 
 use super::lock_rule::get_require_post_quantum;
@@ -33,6 +34,7 @@ pub async fn start_receive(
     code: String,
     save_dir: String,
     signal_server_url: Option<String>,
+    keep_unfinished: Option<bool>,
 ) -> Result<String, String> {
     // Read once: this transfer keeps the rule it starts with.
     let require_post_quantum = get_require_post_quantum(app.clone());
@@ -99,7 +101,7 @@ pub async fn start_receive(
             cleanup_id.clone(),
         );
         let cancel_wait = cancel_token.clone();
-        let transfer = run_receive_with_signaling(
+        let transfer = run_receive_with_route(
             receive_session_id,
             save_path,
             &code_clone,
@@ -108,6 +110,8 @@ pub async fn start_receive(
             accept_rx,
             cancel_token,
             policy,
+            Route::Auto,
+            allowed(keep_unfinished),
         );
         let result = crate::commands::transfer::until_cancelled(cancel_wait, transfer).await;
 
@@ -136,8 +140,8 @@ pub async fn start_receive(
 /// Full receive flow with signaling server, SPAKE2 key exchange,
 /// and fallback to relay if QUIC connection fails.
 ///
-/// Public so integration tests can run the real flow; the app calls it only
-/// through `start_receive`.
+/// Public so integration tests can run the real flow. The app calls
+/// `run_receive_with_route` through `start_receive`.
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
 pub async fn run_receive_with_signaling(
