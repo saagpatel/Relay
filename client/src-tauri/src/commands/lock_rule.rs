@@ -84,10 +84,30 @@ fn switch(folder: &Path, on: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// Changes the rule in every folder, also after an error in one of them. Only then it looks at all
-/// of them again: another copy of Relay may have changed the rule meanwhile, or a disk was away. If
-/// two copies change it at once, at most one of them hears that it worked, or both files agree.
+/// Changes the rule in every folder. Only one copy of Relay does that at a time. When switching
+/// off fails halfway, the lock is still required, so the rule goes back into every folder.
 fn switch_all(folders: &[PathBuf], on: bool) -> io::Result<()> {
+    // Held to the end, also over the checks. Some network disks cannot lock; the look at all
+    // folders after the change is what is left there. Windows has one folder and needs no lock.
+    let _only_one = one_at_a_time(folders);
+    let changed = change(folders, on);
+    if changed.is_err() && !on && folders.iter().any(|folder| is_on(folder)) {
+        // The error of the change is the one to tell.
+        let _ = change(folders, true);
+    }
+    changed
+}
+
+/// A lock on the folder above the first one, which every copy of Relay has.
+fn one_at_a_time(folders: &[PathBuf]) -> Option<File> {
+    let above = File::open(folders.first()?.parent()?).ok()?;
+    above.lock().ok()?;
+    Some(above)
+}
+
+/// Also after an error in one folder it goes on with the others. Then it looks at all of them
+/// again, because a disk may have been away.
+fn change(folders: &[PathBuf], on: bool) -> io::Result<()> {
     // The person has to know where to look.
     let named = |folder: &Path, e: io::Error| {
         io::Error::new(e.kind(), format!("{}: {e}", folder.display()))
@@ -107,7 +127,8 @@ fn switch_all(folders: &[PathBuf], on: bool) -> io::Result<()> {
 }
 
 /// Whether one of the folders requires the lock. The first is looked at again at the end, because
-/// its disk may have come back just when the other one went away.
+/// its disk may have come back just when the other one went away. Disks that come and go several
+/// times within these milliseconds are not covered.
 fn is_required(folders: &[PathBuf], mut is_on: impl FnMut(&Path) -> bool) -> bool {
     folders
         .iter()
@@ -231,12 +252,12 @@ mod tests {
             switch_all(&folders, false).unwrap();
             assert!(!on());
         }
-        // An error in the first does not keep the second as it was.
+        // Switching off that fails in one of them leaves the rule in both.
         fs::create_dir(folders[0].join(FILE)).unwrap();
         fs::write(folders[1].join(FILE), "").unwrap();
         let error = switch_all(&folders, false).unwrap_err().to_string();
         assert!(error.contains(&*folders[0].to_string_lossy()), "{error}");
-        assert!(!is_on(&folders[1]) && on());
+        assert!(is_on(&folders[1]) && on());
     }
 
     #[test]
@@ -252,21 +273,27 @@ mod tests {
         assert!(!is_required(&folders, |_| false));
     }
 
+    #[cfg(unix)]
     #[test]
-    fn two_copies_that_change_it_at_once_never_leave_half_a_rule_unsaid() {
+    fn only_one_copy_changes_it_at_a_time() {
         let dir = tempfile::tempdir().unwrap();
         let folders = ["data", "settings"].map(|name| dir.path().join(name));
-        switch_all(&folders, true).unwrap();
-        for _ in 0..80 {
-            let both = std::thread::scope(|scope| {
+        let first = one_at_a_time(&folders).unwrap();
+        std::thread::scope(|scope| {
+            let second = scope.spawn(|| switch_all(&folders, true));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!second.is_finished() && !folders.iter().any(|folder| is_on(folder)));
+            drop(first);
+            second.join().unwrap().unwrap();
+        });
+        for _ in 0..40 {
+            std::thread::scope(|scope| {
                 let folders = &folders;
-                [true, false]
-                    .map(|on| scope.spawn(move || switch_all(folders, on).is_ok()))
-                    .map(|copy| copy.join().unwrap())
+                [true, false, true]
+                    .map(|on| scope.spawn(move || switch_all(folders, on)))
+                    .map(|copy| copy.join().unwrap().unwrap())
             });
-            if both == [true, true] {
-                assert_eq!(is_on(&folders[0]), is_on(&folders[1]));
-            }
+            assert_eq!(is_on(&folders[0]), is_on(&folders[1]));
         }
     }
 
