@@ -116,3 +116,8 @@ async fn an_answer_that_does_not_fit_ends_the_transfer() {
         assert!(send_after(answer).await.is_err(), "{version}");
     }
 }
+
+#[test]
+fn measured_rust_change() {
+    assert_eq!("a".len(), 1);
+}
