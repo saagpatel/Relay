@@ -87,7 +87,7 @@ func FuzzStunReply(f *testing.F) {
 	f.Add([]byte{0, 1, 0, 0})
 	from := netip.MustParseAddrPort("[2001:db8::1]:443")
 	f.Fuzz(func(t *testing.T, packet []byte) {
-		if reply := stunReply(packet, from); len(reply) > 44 || (reply != nil && len(packet) < stunHeaderBytes) {
+		if reply := stunReply(packet, from); reply != nil && (len(packet) < stunHeaderBytes || len(reply) > max(44, len(packet)+12)) {
 			t.Fatalf("%d bytes for %d", len(reply), len(packet))
 		}
 	})
@@ -170,7 +170,7 @@ func TestAnswersComeFromTheAddressThatWasAsked(t *testing.T) {
 	if err := startAddressResponder(ctx, fmt.Sprintf(":%d", port)); err != nil {
 		t.Fatal(err)
 	}
-	addresses, err := localAddresses(&net.UDPAddr{Port: port})
+	addresses, err := responderAddresses(fmt.Sprintf(":%d", port))
 	if err != nil || len(addresses) == 0 {
 		t.Fatalf("no local address to ask: %v", err)
 	}
@@ -195,18 +195,98 @@ func TestAnswersComeFromTheAddressThatWasAsked(t *testing.T) {
 	}
 }
 
-func TestLocalAddresses(t *testing.T) {
-	one := &net.UDPAddr{IP: net.ParseIP("192.0.2.7"), Port: 3478}
-	if got, err := localAddresses(one); err != nil || len(got) != 1 || got[0] != one {
-		t.Fatalf("an address that is named is used as it is, got %v, %v", got, err)
+func TestWildcardAddresses(t *testing.T) {
+	var found []net.Addr
+	for _, text := range []string{
+		"127.0.0.1/8", "::1/128", "192.0.2.7/24", "2001:db8::7/64",
+		"192.0.2.7/32", "2001:db8::7/128", // the same ones on a second interface
+		"169.254.10.1/16", "fe80::1/64", // link-local
+	} {
+		ip, network, err := net.ParseCIDR(text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found = append(found, &net.IPNet{IP: ip, Mask: network.Mask})
 	}
-	only4, err := localAddresses(&net.UDPAddr{IP: net.IPv4zero, Port: 3478})
-	if err != nil {
-		t.Fatal(err)
+	found = append(found, &net.TCPAddr{IP: net.ParseIP("192.0.2.9")})
+
+	tests := []struct{ host, want string }{
+		{"", "127.0.0.1:3478 [::1]:3478 192.0.2.7:3478 [2001:db8::7]:3478"},
+		{"0.0.0.0", "127.0.0.1:3478 192.0.2.7:3478"},
+		{"::", "[::1]:3478 [2001:db8::7]:3478"},
 	}
-	for _, address := range only4 {
-		if address.IP.To4() == nil {
-			t.Fatalf("0.0.0.0 asks for IPv4 only, got %s", address)
+	for _, test := range tests {
+		var got []string
+		for _, address := range wildcardAddresses(test.host, 3478, found) {
+			got = append(got, address.String())
+		}
+		if strings.Join(got, " ") != test.want {
+			t.Errorf("host %q:\n got %s\nwant %s", test.host, strings.Join(got, " "), test.want)
+		}
+	}
+}
+
+func TestResponderAddressesReadsTheSetting(t *testing.T) {
+	named, err := responderAddresses("192.0.2.7:3478")
+	if err != nil || len(named) != 1 || named[0].String() != "192.0.2.7:3478" {
+		t.Fatalf("an address that is named is used as it is, got %v, %v", named, err)
+	}
+	families := func(setting string) (four, six bool) {
+		t.Helper()
+		list, err := responderAddresses(setting)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, address := range list {
+			if address.IP.To4() != nil {
+				four = true
+			} else {
+				six = true
+			}
+		}
+		return four, six
+	}
+	if _, six := families("0.0.0.0:3478"); six {
+		t.Error("0.0.0.0 must not open IPv6")
+	}
+	if four, _ := families("[::]:3478"); four {
+		t.Error("[::] must not open IPv4")
+	}
+}
+
+func TestStunReplyRefusesWhatItDoesNotUnderstand(t *testing.T) {
+	from := netip.MustParseAddrPort("192.0.2.1:32853")
+	request := func(attributes string) []byte {
+		body := mustHex(t, attributes)
+		packet := append(mustHex(t, stunVectorRequest), body...)
+		binary.BigEndian.PutUint16(packet[2:], uint16(len(body)))
+		return packet
+	}
+	const (
+		optional   = "8022" + "0003" + "61626300" // SOFTWARE "abc", padded
+		required   = "0003" + "0004" + "00000006" // CHANGE-REQUEST
+		alsoNeeded = "0024" + "0004" + "6e7f1eff" // PRIORITY
+	)
+	if got := stunReply(request(optional), from); len(got) < 2 || !bytes.Equal(got[:2], mustHex(t, "0101")) {
+		t.Errorf("an optional attribute must not stop the answer, got %x", got)
+	}
+	for attributes, unknown := range map[string]string{
+		required:                         "000a" + "0002" + "00030000",
+		optional + required:              "000a" + "0002" + "00030000",
+		required + optional + alsoNeeded: "000a" + "0004" + "00030024",
+	} {
+		asked := request(attributes)
+		got := stunReply(asked, from)
+		want := append(mustHex(t, "0111"), 0, byte(8+len(unknown)/2))
+		want = append(want, asked[4:20]...)
+		want = append(want, mustHex(t, "0009"+"0004"+"00000414"+unknown)...)
+		if !bytes.Equal(got, want) {
+			t.Errorf("%s:\n got %x\nwant %x", attributes, got, want)
+		}
+	}
+	for _, cut := range []string{"0003" + "0008" + "00000006", "8022" + "0005" + "61626364", "0003ffff"} {
+		if got := stunReply(request(cut), from); got != nil {
+			t.Errorf("%s runs past the end and must get no reply, got %x", cut, got)
 		}
 	}
 }
