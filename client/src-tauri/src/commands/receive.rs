@@ -191,7 +191,11 @@ pub async fn run_receive_with_route(
     signaling.register("receiver", None).await?;
 
     // 3. Wait for sender to join
-    let peer_info = signaling.wait_for_peer().await?;
+    let peer_info = tokio::select! {
+        peer = signaling.wait_for_peer() => peer?,
+        // Nobody to tell. Leave at once, so that the code is free again.
+        _ = cancel.cancelled() => return Err(crate::error::AppError::Cancelled),
+    };
     info!("receive: sender discovered via signaling");
 
     // 4. SPAKE2 key exchange. Both programs are there now, so from here on a
