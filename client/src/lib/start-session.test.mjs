@@ -3,6 +3,9 @@ import assert from "node:assert/strict";
 import { createStartGuard } from "./start-guard.mjs";
 import { createEarlyEvents, startSession } from "./start-session.mjs";
 
+/** Lets a start get as far as it can without an answer. */
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+
 /** A screen whose last session used the new lock, and the calls it received. */
 function screen() {
   const state = { sessionId: "old", connectionType: "direct", connectionLock: "post_quantum" };
@@ -13,6 +16,7 @@ function screen() {
     cancelled,
     errors,
     on: {
+      ready: async () => {},
       apply: (session) => Object.assign(state, session),
       cancel: async (id) => cancelled.push(id),
       fail: (e) => errors.push(e),
@@ -45,6 +49,7 @@ test("a start cancelled before its answer is cancelled, not applied", async () =
   const { state, cancelled, on } = screen();
   let answer;
   const first = startSession(guard, () => new Promise((resolve) => (answer = resolve)), on);
+  await settle();
   guard.invalidate();
   await startSession(guard, async () => "second", on);
   answer("first");
@@ -58,6 +63,7 @@ test("only the current start reports its error", async () => {
   const { errors, on } = screen();
   let refuse;
   const stale = startSession(guard, () => new Promise((_, reject) => (refuse = reject)), on);
+  await settle();
   guard.invalidate();
   refuse(new Error("late"));
   await stale;
@@ -99,4 +105,30 @@ test("the events of an abandoned start are not heard", async () => {
   };
   await startSession(guard, start, { ...on, early });
   assert.deepEqual(cancelled, ["gone"]);
+});
+
+test("a start waits until it is ready, and then goes out once", async () => {
+  const { state, on } = screen();
+  let ready;
+  let starts = 0;
+  const started = startSession(createStartGuard(), async () => `s${++starts}`, {
+    ...on,
+    ready: () => new Promise((resolve) => (ready = resolve)),
+  });
+  await settle();
+  assert.equal(starts, 0);
+  ready();
+  await started;
+  assert.deepEqual([starts, state.sessionId], [1, "s1"]);
+});
+
+test("nothing is started when it does not get ready, or was left before", async () => {
+  const { state, cancelled, errors, on } = screen();
+  let starts = 0;
+  const start = async () => `s${++starts}`;
+  await startSession(createStartGuard(), start, { ...on, ready: () => Promise.reject("not yet") });
+  assert.deepEqual(errors, ["not yet"]);
+  const guard = createStartGuard();
+  await startSession(guard, start, { ...on, ready: async () => guard.invalidate() });
+  assert.deepEqual([starts, errors.length, cancelled, state.sessionId], [0, 1, [], "old"]);
 });
