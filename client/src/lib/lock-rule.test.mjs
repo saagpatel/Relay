@@ -55,3 +55,13 @@ test("an older answer does not replace a newer one", async () => {
   await old;
   assert.equal(state.shown, true);
 });
+
+test("two quick clicks are saved in their order, however long each takes", async () => {
+  const { state, backend, rule } = open();
+  backend.set = async (required) => {
+    await new Promise((resolve) => setTimeout(resolve, required ? 20 : 1));
+    state.saved = required;
+  };
+  await Promise.all([rule.change(true), rule.change(false)]);
+  assert.deepEqual(state, { saved: false, shown: false });
+});
