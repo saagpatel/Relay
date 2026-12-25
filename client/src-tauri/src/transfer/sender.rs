@@ -374,7 +374,12 @@ async fn send_files(
         let wire_index = u16::try_from(file_index)
             .map_err(|_| AppError::Transfer("too many files in transfer".into()))?;
         let encryptor = ChunkEncryptor::new(&keys.chunk, file_index as u32)?;
-        let mut chunker = FileChunker::new(path, encryptor).await?;
+        // Opening can take long, too: the file may have to come from the cloud.
+        let mut chunker = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(AppError::Cancelled),
+            chunker = FileChunker::new(path, encryptor) => chunker?,
+        };
         let file_name = &file_infos[file_index].name;
 
         info!("sender: sending file '{file_name}'");
