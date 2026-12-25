@@ -29,8 +29,9 @@ export default function App() {
 
   /** Files over the window. The page itself hears nothing of them: Tauri keeps such drags. */
   function handleFileDrag(event: FileDrag) {
-    // A dragged text comes as well, without a path.
-    if ("paths" in event) setIsDragging(event.paths.length > 0);
+    // A dragged text comes as well, without a path, and on Linux a web link as if it were one.
+    const paths = "paths" in event ? event.paths.filter((path) => !/^https?:\/\//i.test(path)) : [];
+    if ("paths" in event) setIsDragging(paths.length > 0);
     if (event.type === "leave") setIsDragging(false);
     // A start on its way says why it takes none.
     if (isDragging()) refuseFiles();
@@ -38,7 +39,7 @@ export default function App() {
     if (isDragging() && takesFiles()) {
       setTransfer("phase", "selecting");
       setTransfer("role", "sender");
-      setTransfer("selectedFiles", event.paths);
+      setTransfer("selectedFiles", paths);
     }
     setIsDragging(false);
   }

@@ -681,13 +681,20 @@ const roundTrips = {
     await relay.press("Back");
     await relay.press("Send");
   },
+  async "Back and another start"(relay) {
+    relay.late.set("start_send", new Promise(() => {}));
+    await relay.press("Back");
+    await drop(relay, "/pretend/other.jpg");
+    await relay.press("Start Sending");
+    assert.ok(relay.has("Starting..."));
+  },
 };
 
 for (const [what, begin, trips] of [
   ["a file picker of the first screen", (relay) => relay.key("o", { metaKey: true, ctrlKey: true }), ["Settings", "Send and Back"]],
   ["a paste on the first screen", (relay) => relay.key("v", { metaKey: true, ctrlKey: true }), ["Settings", "Send and Back"]],
-  ["a file picker of the send screen", (relay) => relay.press("Select Files"), ["Settings", "Back and Send"]],
-  ["a folder picker of the send screen", (relay) => relay.press("Select Folder"), ["Settings", "Back and Send"]],
+  ["a file picker of the send screen", (relay) => relay.press("Select Files"), ["Settings", "Back and Send", "Back and another start"]],
+  ["a folder picker of the send screen", (relay) => relay.press("Select Folder"), ["Settings", "Back and Send", "Back and another start"]],
 ]) {
   test(`${what} does not count after leaving and coming back`, async () => {
     for (const trip of trips) {
@@ -1099,11 +1106,13 @@ test("dropped files and folders are taken as they come, and the window invites t
   assert.ok(relay.has("Waiting for receiver..."));
 });
 
-test("a dragged text, which has no path, does nothing", async () => {
+test("a dragged text or web link does nothing", async () => {
   const relay = await openRelay();
-  for (const type of ["enter", "over", "drop"]) {
-    await relay.drag(type, type === "over" ? undefined : []);
-    assert.ok(!invited(relay) && relay.has("Share files. No cloud."), type);
+  for (const paths of [[], ["https://example.com/a.jpg"], ["http://example.com/"]]) {
+    for (const type of ["enter", "over", "drop"]) {
+      await relay.drag(type, type === "over" ? undefined : paths);
+      assert.ok(!invited(relay) && relay.has("Share files. No cloud."), `${type} ${paths}`);
+    }
   }
 });
 

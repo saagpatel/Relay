@@ -12,14 +12,19 @@ import FileList from "./FileList";
 export default function SendView() {
   // While a start is on its way, its files are fixed: no new choice and no drop.
   const starting = () => transfer.starting !== false;
-  onCleanup(() => setTransfer("starting", false));
+  let left = false;
+  onCleanup(() => {
+    left = true;
+    setTransfer("starting", false);
+  });
 
   async function select(directory: boolean) {
     const here = thisVisit();
     const selected = await open({ multiple: !directory, directory });
     if (!selected) return;
     if (here()) setTransfer("selectedFiles", [...transfer.selectedFiles, ...[selected].flat()]);
-    else refuseFiles();
+    // Only a start of this very screen can have begun while the picker was open.
+    else if (!left) refuseFiles();
   }
 
   async function handleSend() {
