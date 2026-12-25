@@ -30,3 +30,13 @@ src-tauri/gen/
 
 # Go
 server/relay-server
+
+# Keys and signing files never belong in Git
+.env.*
+!.env.example
+*.pem
+*.p12
+*.p8
+*.key
+id_ed25519
+*.mobileprovision
