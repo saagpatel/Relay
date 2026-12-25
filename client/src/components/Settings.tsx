@@ -1,10 +1,11 @@
-import { Show, createSignal } from "solid-js";
+import { Show, createSignal, onCleanup } from "solid-js";
 import {
   settings,
   requirePostQuantumNow,
   setRequirePostQuantum,
   updateSetting,
 } from "../stores/settings";
+import { watchRequirePostQuantum } from "../lib/require-post-quantum.mjs";
 
 interface Props {
   onClose: () => void;
@@ -12,8 +13,9 @@ interface Props {
 
 export default function Settings(props: Props) {
   const [saveFailed, setSaveFailed] = createSignal(false);
-  // Show what is stored now.
+  // Show what is stored now, also when another copy changes it while this is open.
   requirePostQuantumNow();
+  onCleanup(watchRequirePostQuantum(window, () => void requirePostQuantumNow()));
 
   return (
     <div class="w-full max-w-md space-y-6">
@@ -61,7 +63,7 @@ export default function Settings(props: Props) {
               onChange={(e) => {
                 const wanted = e.currentTarget.checked;
                 const saved = setRequirePostQuantum(wanted);
-                if (!saved) e.currentTarget.checked = settings.requirePostQuantum;
+                if (!saved) e.currentTarget.checked = requirePostQuantumNow();
                 setSaveFailed(!saved);
               }}
             />
