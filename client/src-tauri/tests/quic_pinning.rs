@@ -199,7 +199,7 @@ async fn copied_certificate_without_its_key_is_refused() {
     );
 }
 
-/// The error reaches the log, so it must not name the address. The socket does
+/// The error must not name the address, wherever it is shown. The socket does
 /// IPv4 only, so nothing is sent.
 #[tokio::test]
 async fn an_address_that_cannot_be_used_is_refused_at_once_and_not_named() {
