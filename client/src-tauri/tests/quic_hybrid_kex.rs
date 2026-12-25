@@ -82,6 +82,41 @@ async fn relay_client_connects_to(group: &'static dyn SupportedKxGroup) -> Optio
     relay_client_connects_to_with(QuicEndpoint::new(0).await.unwrap(), group).await
 }
 
+/// Two connects overlapping on one endpoint, one to a hybrid server and one to
+/// a classical-only server, each report their own lock.
+#[tokio::test]
+async fn overlapping_connects_each_report_their_own_lock() {
+    let (hybrid, hybrid_fp) = server_with(X25519MLKEM768);
+    let (classical, classical_fp) = server_with(X25519);
+    let (hybrid_addr, classical_addr) = (
+        loopback(hybrid.local_addr().unwrap()),
+        loopback(classical.local_addr().unwrap()),
+    );
+    for server in [hybrid, classical] {
+        tokio::spawn(async move {
+            while let Some(incoming) = server.accept().await {
+                tokio::spawn(async move {
+                    let _ = incoming.await;
+                });
+            }
+        });
+    }
+    let endpoint = Arc::new(QuicEndpoint::new(0).await.unwrap());
+    for _ in 0..5 {
+        let (a, b) = (endpoint.clone(), endpoint.clone());
+        let hybrid_conn =
+            tokio::spawn(async move { a.connect_with_lock(hybrid_addr, hybrid_fp).await });
+        let classical_conn =
+            tokio::spawn(async move { b.connect_with_lock(classical_addr, classical_fp).await });
+        let (h, c) = (
+            hybrid_conn.await.unwrap().unwrap(),
+            classical_conn.await.unwrap().unwrap(),
+        );
+        assert_eq!(h.1, KeyLock::PostQuantum);
+        assert_eq!(c.1, KeyLock::Classical);
+    }
+}
+
 #[test]
 fn hybrid_group_is_offered_first() {
     let provider = crypto_provider();
