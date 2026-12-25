@@ -15,6 +15,9 @@ type serverConfig struct {
 	// StunAddr is the UDP address of the address responder, or several with
 	// commas between them. Empty means off.
 	StunAddr string
+	// TrustedProxies are the reverse proxies whose X-Forwarded-For is
+	// believed, as addresses or networks with commas. Empty means none.
+	TrustedProxies string
 }
 
 func loadConfigFromEnv() (serverConfig, error) {
@@ -53,6 +56,7 @@ func loadConfigFromEnv() (serverConfig, error) {
 		cfg.RelayRateLimit = parsed
 	}
 	cfg.StunAddr = os.Getenv("RELAY_STUN_ADDR")
+	cfg.TrustedProxies = os.Getenv("RELAY_TRUSTED_PROXIES")
 	if err := cfg.validate(); err != nil {
 		return serverConfig{}, err
 	}
