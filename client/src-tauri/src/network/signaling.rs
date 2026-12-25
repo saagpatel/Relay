@@ -120,9 +120,13 @@ impl SignalingClient {
         let config = WebSocketConfig::default()
             .max_message_size(Some(limit))
             .max_frame_size(Some(limit));
+        // Relay frames go over this connection too. Each is written whole, so
+        // TCP must not hold a small one back until the one before is
+        // acknowledged: that costs about 40 ms for every small file.
+        let send_at_once = true;
         let (ws, _response) = tokio::time::timeout(
             ALLOCATION_TIMEOUT,
-            connect_async_with_config(&url, Some(config), false),
+            connect_async_with_config(&url, Some(config), send_at_once),
         )
         .await
         .map_err(|_| AppError::WebSocket("timed out connecting to the signaling server".into()))?
