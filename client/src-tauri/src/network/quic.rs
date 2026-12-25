@@ -84,10 +84,11 @@ impl QuicEndpoint {
             .with_single_cert(vec![cert_der.clone()], key_der.clone_key().into())
             .map_err(|e| AppError::Crypto(format!("server TLS config: {e}")))?;
 
-        let server_config = ServerConfig::with_crypto(
+        let mut server_config = ServerConfig::with_crypto(
             lock::server_config(server_crypto)
                 .map_err(|e| AppError::Crypto(format!("QUIC server config: {e}")))?,
         );
+        server_config.transport_config(keep_alive());
 
         let addr: SocketAddr = format!("0.0.0.0:{port}")
             .parse()
@@ -229,10 +230,11 @@ impl QuicEndpoint {
             )
             .map_err(|e| AppError::Crypto(format!("client TLS config: {e}")))?;
 
-        let client_config = quinn::ClientConfig::new(
+        let mut client_config = quinn::ClientConfig::new(
             lock::client_config(client_crypto)
                 .map_err(|e| AppError::Crypto(format!("QUIC client config: {e}")))?,
         );
+        client_config.transport_config(keep_alive());
 
         let conn = self
             .endpoint
@@ -280,6 +282,14 @@ impl Drop for QuicEndpoint {
         // The connection should drain naturally via QUIC's protocol.
         self.endpoint.close(0u32.into(), b"done");
     }
+}
+
+/// QUIC drops a connection after 30 quiet seconds. A person may take longer to
+/// press Accept, so an open connection sends a small packet now and then.
+fn keep_alive() -> Arc<quinn::TransportConfig> {
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
+    Arc::new(transport)
 }
 
 /// The rustls provider behind every QUIC handshake, on both sides.
