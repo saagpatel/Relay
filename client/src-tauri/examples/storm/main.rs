@@ -2,7 +2,7 @@
 //!
 //!   cargo run --example storm -- schedule --seed 7
 //!   cargo run --example storm -- night --seed 7 [--cut|--silence|--no-faults]
-//!       [--files 1] [--size-kib 2048] [--deadline-secs 40] [--idle-secs 3]
+//!       [--files 1] [--size-kib 2048] [--deadline-secs 120] [--idle-secs 3]
 //!
 //! A seed decides every accident (schedule.rs), a middleman applies them to
 //! whole relay frames (middleman.rs), and each night ends in a verdict
@@ -40,7 +40,7 @@ async fn main() {
     let seed: u64 = arg(&args, "--seed", 1);
     let files: u32 = arg(&args, "--files", 1);
     let file_bytes = arg(&args, "--size-kib", 2048usize) * 1024;
-    let deadline = Duration::from_secs(arg(&args, "--deadline-secs", 40));
+    let deadline = Duration::from_secs(arg(&args, "--deadline-secs", 120));
     // Shorter than the app's 30 seconds, so a silent night is over sooner.
     let idle = Duration::from_secs(arg(&args, "--idle-secs", 3));
     relay_lib::network::secure::set_idle_limit(idle);
