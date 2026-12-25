@@ -97,8 +97,8 @@ pub async fn start_send<R: Runtime>(
     // Forward progress events to frontend
     tokio::spawn(async move {
         while let Some(event) = progress_rx.recv().await {
-            if let Err(e) = app_handle.emit("transfer:progress", &event) {
-                error!("failed to emit progress event: {e}");
+            if app_handle.emit("transfer:progress", &event).is_err() {
+                error!("failed to emit a progress event");
             }
         }
     });

@@ -20,14 +20,15 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio_tungstenite::{
     connect_async_with_config,
-    tungstenite::{protocol::WebSocketConfig, Message},
+    tungstenite::{protocol::WebSocketConfig, Error as WsError, Message},
 };
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::crypto::aes_gcm::{ChunkDecryptor, ChunkEncryptor};
 use crate::crypto::session_keys::{Role, SessionKeys};
 use crate::error::{AppError, AppResult};
 use crate::network::homes;
+use crate::network::relay::kind;
 use crate::protocol::version::{is_peer_protocol_compatible, CURRENT_PROTOCOL_VERSION};
 use crate::transfer::code::{parse_nameplate, TransferCode};
 
@@ -134,7 +135,7 @@ impl SignalingClient {
         )
         .await
         .map_err(|_| AppError::WebSocket("timed out connecting to the signaling server".into()))?
-        .map_err(|e| AppError::WebSocket(format!("failed to connect: {e}")))?;
+        .map_err(|e| failed("failed to connect", e))?;
 
         info!("signaling: connected");
         Ok(Self { ws, role: None })
@@ -203,8 +204,7 @@ impl SignalingClient {
                     return Ok(nameplate);
                 }
                 "error" => {
-                    let err_msg = msg.message.unwrap_or_else(|| "unknown error".into());
-                    return Err(AppError::WebSocket(format!("server error: {err_msg}")));
+                    return Err(refused("server", msg));
                 }
                 _ => {
                     debug!("signaling: ignoring another message while waiting for allocation");
@@ -226,8 +226,7 @@ impl SignalingClient {
                     return Ok(info);
                 }
                 "error" => {
-                    let err_msg = msg.message.unwrap_or_else(|| "unknown error".into());
-                    return Err(AppError::WebSocket(format!("server error: {err_msg}")));
+                    return Err(refused("server", msg));
                 }
                 _ => {
                     debug!("signaling: ignoring another message while waiting for peer");
@@ -271,8 +270,7 @@ impl SignalingClient {
                     return Ok(decoded);
                 }
                 "error" => {
-                    let err_msg = msg.message.unwrap_or_else(|| "unknown error".into());
-                    return Err(AppError::WebSocket(format!("server error: {err_msg}")));
+                    return Err(refused("server", msg));
                 }
                 _ => {
                     debug!("signaling: ignoring another message during SPAKE2 exchange");
@@ -386,8 +384,7 @@ impl SignalingClient {
                     return Ok((fingerprint, their_address));
                 }
                 "error" => {
-                    let err_msg = msg.message.unwrap_or_else(|| "unknown error".into());
-                    return Err(AppError::WebSocket(format!("server error: {err_msg}")));
+                    return Err(refused("server", msg));
                 }
                 _ => {
                     debug!("signaling: ignoring another message during fingerprint exchange");
@@ -446,8 +443,7 @@ impl SignalingClient {
                     return Ok(());
                 }
                 "error" => {
-                    let err_msg = msg.message.unwrap_or_else(|| "unknown error".into());
-                    return Err(AppError::WebSocket(format!("relay error: {err_msg}")));
+                    return Err(refused("relay", msg));
                 }
                 "peer_disconnected" => {
                     return Err(AppError::WebSocket(
@@ -471,10 +467,7 @@ impl SignalingClient {
                 Ok(RelaySignal::Requested)
             }
             "peer_disconnected" => Ok(RelaySignal::PeerLeft),
-            "error" => {
-                let err_msg = msg.message.unwrap_or_else(|| "unknown error".into());
-                Err(AppError::WebSocket(format!("server error: {err_msg}")))
-            }
+            "error" => Err(refused("server", msg)),
             _ => {
                 debug!("signaling: got another message instead of relay_request");
                 Ok(RelaySignal::Other)
@@ -518,7 +511,7 @@ impl SignalingClient {
         self.ws
             .send(Message::Text(json.into()))
             .await
-            .map_err(|e| AppError::WebSocket(format!("send: {e}")))?;
+            .map_err(|e| failed("send", e))?;
         Ok(())
     }
 
@@ -529,7 +522,7 @@ impl SignalingClient {
                 .next()
                 .await
                 .ok_or_else(|| AppError::WebSocket("connection closed".into()))?
-                .map_err(|e| AppError::WebSocket(format!("recv: {e}")))?;
+                .map_err(|e| failed("recv", e))?;
 
             match raw {
                 Message::Text(text) => {
@@ -562,6 +555,25 @@ impl SignalingClient {
             }
         }
     }
+}
+
+/// The window gets the full text of the library, the log only the kind of the error.
+fn failed(step: &str, e: WsError) -> AppError {
+    warn!("signaling: {step}: {}", kind(&e));
+    AppError::WebSocket(format!("{step}: {e}"))
+}
+
+/// The window gets the server's own words, the log one of these.
+fn refused(by: &str, msg: SignalMessage) -> AppError {
+    let why = match msg.code.as_deref() {
+        Some("CODE_IN_USE") => "the code is in use",
+        Some("NO_CAPACITY") => "the server is full",
+        Some("PEER_LEFT" | "NO_PEER") => "the other side is not there",
+        _ => "another reason",
+    };
+    warn!("signaling: refused by the server: {why}");
+    let said = msg.message.unwrap_or_else(|| "unknown error".into());
+    AppError::WebSocket(format!("{by} error: {said}"))
 }
 
 /// Get the local network IP by connecting a UDP socket to a public address.
