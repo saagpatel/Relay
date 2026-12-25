@@ -12,14 +12,19 @@ import FileList from "./FileList";
 export default function SendView() {
   // While a start is on its way, its files are fixed: no new choice and no drop.
   const starting = () => transfer.starting !== false;
-  onCleanup(() => setTransfer("starting", false));
+  let left = false;
+  onCleanup(() => {
+    left = true;
+    setTransfer("starting", false);
+  });
 
   async function select(directory: boolean) {
     const here = thisVisit();
     const selected = await open({ multiple: !directory, directory });
     if (!selected) return;
     if (here()) setTransfer("selectedFiles", [...transfer.selectedFiles, ...[selected].flat()]);
-    else refuseFiles();
+    // Only a start of this very screen can have begun while the picker was open.
+    else if (!left) refuseFiles();
   }
 
   async function handleSend() {
@@ -50,10 +55,12 @@ export default function SendView() {
   }
 
   return (
-    <div class="w-full max-w-md space-y-6">
+    // `relative` holds the hidden status line below. Without it, that line would lie
+    // outside the scrolling area, and a long list of files would make the window scroll.
+    <div class="relative w-full max-w-md space-y-6">
       <Show when={transfer.phase === "selecting"}>
         <div class="text-center space-y-6">
-          <h2 class="text-2xl font-semibold">Send Files</h2>
+          <h2 tabindex="-1" data-screen-title class="text-2xl font-semibold">Send Files</h2>
 
           <div class="flex gap-3">
             <button
@@ -83,18 +90,19 @@ export default function SendView() {
             <FileList
               files={transfer.selectedFiles.map((path) => ({
                 name: path.split("/").pop() || path,
-                size: 0,
               }))}
             />
             <div>
               <button
-                class="w-full py-3 bg-accent hover:bg-accent-strong text-on-accent disabled:opacity-40 disabled:cursor-not-allowed rounded-lg font-semibold transition-colors"
+                class="w-full py-3 bg-accent hover:bg-accent-strong text-on-accent aria-disabled:opacity-40 aria-disabled:cursor-not-allowed rounded-lg font-semibold transition-colors"
                 onClick={handleSend}
-                disabled={starting()}
+                // Not `disabled`, which would take the keyboard focus away.
+                aria-disabled={starting()}
               >
                 {starting() ? "Starting..." : "Start Sending"}
               </button>
               <p role="status" class="text-sm text-muted">
+                <span class="sr-only">{starting() ? "Starting..." : ""}</span>
                 <Show when={transfer.starting === "refused"}>
                   <span class="block pt-2">The files of this transfer are fixed.</span>
                 </Show>
