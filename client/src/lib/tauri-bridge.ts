@@ -76,28 +76,33 @@ export type ProgressEvent =
 
 export async function startSend(
   filePaths: string[],
-  signalServerUrl: string | undefined,
-  requirePostQuantum: boolean
+  signalServerUrl?: string
 ): Promise<SendStarted> {
   return invoke<SendStarted>("start_send", {
     filePaths,
     signalServerUrl,
-    requirePostQuantum,
   });
 }
 
 export async function startReceive(
   code: string,
   saveDir: string,
-  signalServerUrl: string | undefined,
-  requirePostQuantum: boolean
+  signalServerUrl?: string
 ): Promise<string> {
   return invoke<string>("start_receive", {
     code,
     saveDir,
     signalServerUrl,
-    requirePostQuantum,
   });
+}
+
+/** Both starts read this rule by themselves. It is here only for the settings. */
+export async function getRequirePostQuantum(): Promise<boolean> {
+  return invoke<boolean>("get_require_post_quantum");
+}
+
+export async function setRequirePostQuantum(required: boolean): Promise<void> {
+  return invoke("set_require_post_quantum", { required });
 }
 
 export async function acceptTransfer(
