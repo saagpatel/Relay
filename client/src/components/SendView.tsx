@@ -1,6 +1,7 @@
 import { Show, createSignal } from "solid-js";
 import { open } from "@tauri-apps/plugin-dialog";
 import { transfer, setTransfer } from "../stores/transfer";
+import { lockRule } from "../stores/lock-rule";
 import { settings } from "../stores/settings";
 import { startSend } from "../lib/tauri-bridge";
 import { cancelAbandoned, leaveTransfer } from "../lib/leave-transfer";
@@ -53,6 +54,7 @@ export default function SendView() {
           settings.signalServerUrl || undefined
         ),
       {
+        ready: lockRule.settled,
         apply: (session, answer) => {
           setTransfer({
             ...session,

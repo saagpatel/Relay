@@ -187,3 +187,52 @@ test("an answer that is the same is told again, because a click has moved the bo
   dispose();
   assert.deepEqual(told, [false, false]);
 });
+
+test("a change is being saved until the window has heard what holds, or for 2 seconds", async (t) => {
+  const { rule, hold, seconds } = open(t);
+  const answer = hold("get");
+  const change = rule.change(true);
+  await settle();
+  assert.deepEqual([rule.error(), rule.saving()], [undefined, true]);
+  await answer();
+  await change;
+  assert.deepEqual([rule.required(), rule.saving()], [true, false]);
+  hold("get");
+  rule.change(false);
+  await settle();
+  seconds(2.1);
+  assert.deepEqual([rule.required(), rule.saving()], [undefined, false]);
+});
+
+test("a start waits for the changes on their way, also when one fails", async (t) => {
+  const { calls, rule, backend, hold } = open(t);
+  await rule.settled();
+  const answer = hold("set");
+  rule.change(true);
+  const start = rule.settled().then(() => calls.push("start"));
+  await settle();
+  // Another change follows while the start waits.
+  const answerSecond = hold("set");
+  rule.change(false);
+  await answer();
+  assert.deepEqual(calls, ["set begins", "set true", "set begins"]);
+  await answerSecond();
+  await start;
+  assert.ok(calls.indexOf("start") > calls.indexOf("set false"));
+  backend.set = refuse;
+  rule.change(true);
+  await rule.settled();
+  assert.equal(rule.error(), "the-file: no answer");
+});
+
+test("a start does not wait for ever, and says what to do", async (t) => {
+  const { rule, hold, seconds } = open(t);
+  const answer = hold("set");
+  rule.change(true);
+  const start = assert.rejects(rule.settled(), (reason) => /not saved yet.*Try again/.test(reason));
+  await settle();
+  seconds(2.1);
+  await start;
+  await answer();
+  await rule.settled();
+});

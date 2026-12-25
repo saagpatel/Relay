@@ -9,6 +9,16 @@ interface Props {
 export default function Settings(props: Props) {
   let box!: HTMLInputElement;
   const unknown = () => lockRule.required() === undefined;
+  const status = () => {
+    const saving = lockRule.saving() && lockRule.error() === undefined;
+    if (!unknown()) return saving && "The last change is still being saved.";
+    return (
+      "It is not known whether this is on. " +
+      (saving
+        ? "The last change is still being saved. Relay asks again when it has its answer."
+        : "Relay asks again when its window comes to the front.")
+    );
+  };
   createEffect(() => {
     box.checked = lockRule.required() === true;
     // Neither on nor off.
@@ -65,29 +75,24 @@ export default function Settings(props: Props) {
         </div>
 
         <div class="space-y-2">
-          <div class="flex items-center gap-2">
+          <div class="flex flex-wrap items-center gap-2">
             <label class="flex items-center gap-2 text-sm">
               <input
                 type="checkbox"
                 ref={box}
-                disabled={unknown()}
-                aria-describedby="lock-rule-unknown lock-rule-help"
+                // Not `disabled`, which would take the keyboard focus away.
+                aria-disabled={unknown()}
+                class="aria-disabled:opacity-50"
+                aria-describedby="lock-rule-status lock-rule-help"
+                onClick={(e) => unknown() && e.preventDefault()}
                 onChange={() => void lockRule.change(box.checked)}
               />
               Require post-quantum lock
             </label>
-            <span role="status" class="text-xs text-[#a0a0a0]">
-              {lockRule.saving() && "The last change is still being saved."}
+            <span id="lock-rule-status" role="status" class="text-xs text-[#a0a0a0]">
+              {status()}
             </span>
           </div>
-          <Show when={unknown()}>
-            <p id="lock-rule-unknown" class="text-xs text-[#a0a0a0]">
-              It is not known whether this is on.{" "}
-              {lockRule.saving()
-                ? "Relay asks again when the last change has its answer."
-                : "Relay asks again when its window comes to the front."}
-            </p>
-          </Show>
           <Show when={lockRule.error() !== undefined}>
             <p role="alert" class="text-xs text-red-400 wrap-anywhere">
               The last change was answered with an error. Check this setting

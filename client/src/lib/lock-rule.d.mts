@@ -8,4 +8,5 @@ export declare function createLockRule(backend: {
   unconfirmed: () => boolean;
   refresh: () => Promise<void>;
   change: (on: boolean) => Promise<void>;
+  settled: () => Promise<void>;
 };

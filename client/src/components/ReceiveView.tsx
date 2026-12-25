@@ -1,5 +1,6 @@
 import { createSignal, onCleanup, Show } from "solid-js";
 import { transfer, setTransfer, resetTransfer } from "../stores/transfer";
+import { lockRule } from "../stores/lock-rule";
 import { settings } from "../stores/settings";
 import { startReceive } from "../lib/tauri-bridge";
 import { formatBytes } from "../lib/format";
@@ -36,6 +37,7 @@ export default function ReceiveView() {
           settings.signalServerUrl || undefined
         ),
       {
+        ready: lockRule.settled,
         apply: (session) => setTransfer(session),
         cancel: cancelAbandoned,
         fail: (e) => {
