@@ -580,9 +580,11 @@ test("the number field takes full-width digits, and waits for the input method",
   assert.equal(field.value, "\uff17\uff12", "untouched while it is put together");
   field.dispatchEvent(new relay.window.CompositionEvent("compositionend", { bubbles: true }));
   assert.equal(field.value, "72");
-  await relay.type(field, "\uff17\uff12\uff0d");
-  assert.equal(field.value, "72");
-  assert.equal(relay.focused(), FIRST);
+  for (const dash of ["\uff0d", "\u30fc", "\u2212"]) {
+    await relay.type(field, `\uff17\uff12${dash}`);
+    assert.equal(field.value, "72");
+    assert.equal(relay.focused(), FIRST);
+  }
 });
 
 test("Enter in the second word field connects", async () => {
@@ -660,4 +662,44 @@ test("a transfer that comes onto the list during Try again has not been tried", 
   await settle();
   assert.ok(relay.has("A transfer could not be stopped") && relay.has("Try again"));
   assert.ok(!relay.has("That did not work."));
+});
+
+test("an offer that is accepted during Try again is not stopped", async () => {
+  const relay = await openRelay();
+  let answer;
+  relay.late.set("start_receive", new Promise((resolve) => (answer = resolve)));
+  relay.refused.add("accept_transfer").add("cancel_transfer");
+  await enterCode(relay);
+  await relay.key("Escape");
+  answer();
+  await triedThrice();
+  relay.answers.start_receive = "s2";
+  await enterCode(relay);
+  await relay.emit("fileOffer", { ...FILES, session_id: "s2" });
+  await relay.press("Decline");
+  // Both are on the list. The first one takes its time, and the second is accepted.
+  relay.refused.clear();
+  relay.late.set("cancel_transfer", new Promise((resolve) => (answer = resolve)));
+  relay.calls.length = 0;
+  await relay.press("Try again");
+  await relay.press("Accept");
+  answer();
+  await settle();
+  assert.deepEqual(relay.calls, [
+    ["cancel_transfer", { sessionId: "s1" }],
+    ["accept_transfer", { sessionId: "s2", accept: true }],
+  ]);
+  assert.ok(relay.has("Incoming Files") && !relay.has("may still be running"));
+});
+
+test("an ordinary Accept does not move the focus", async () => {
+  const relay = await openRelay();
+  await enterCode(relay);
+  await relay.emit("fileOffer", FILES);
+  relay.document.activeElement.blur();
+  // WebKit gives a button no focus when it is clicked.
+  [...relay.document.querySelectorAll("button")].find((b) => b.textContent.trim() === "Accept").click();
+  await settle();
+  assert.equal(relay.calls.at(-1)[0], "accept_transfer");
+  assert.equal(relay.focused(), null);
 });

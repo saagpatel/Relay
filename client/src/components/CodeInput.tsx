@@ -20,8 +20,9 @@ export default function CodeInput(props: Props) {
   function handleNameplateInput(field: HTMLInputElement) {
     // An input method may write full-width digits and a full-width dash.
     const typed = field.value.normalize("NFKC");
-    // A dash typed after the number moves on to the first word.
-    const next = typed.endsWith("-");
+    // A dash typed after the number moves on to the first word. A Japanese keyboard
+    // writes the long vowel mark or the minus sign with the same key.
+    const next = /[-\u30fc\u2212]$/.test(typed);
     const number = cleanNumber(typed);
     // Written back by hand: when only the dash was new, the number is the same
     // as before, nothing is drawn again, and the dash would stay in the field.

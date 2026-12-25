@@ -26,7 +26,9 @@ export function couldNotStop(sessionId: string) {
 
 /** Takes it off the list, without saying that it is over: somebody wants it after all. */
 export function wanted(sessionId: string) {
-  const others = (ids: string[]) => ids.filter((id) => id !== sessionId);
+  // The same list when it is not in there: a new one would count as a change.
+  const others = (ids: string[]) =>
+    ids.includes(sessionId) ? ids.filter((id) => id !== sessionId) : ids;
   setUnstopped(others);
   setFailedAgain(others);
 }
@@ -73,7 +75,8 @@ export async function stopAgain() {
   setFailedAgain([]);
   const tried = unstopped();
   for (const sessionId of tried) {
-    if (await stop(sessionId)) goHome(sessionId);
+    // Its offer may have been accepted while the others were being stopped.
+    if (unstopped().includes(sessionId) && (await stop(sessionId))) goHome(sessionId);
   }
   // Another one may have come onto the list in the meantime.
   setFailedAgain(tried.filter((id) => unstopped().includes(id)));
