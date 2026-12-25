@@ -6,7 +6,7 @@ import { cancelTransfer } from "../lib/tauri-bridge";
 import { formatBytes } from "../lib/format";
 import { useStartGuard } from "../lib/start-guard.mjs";
 import { startSession } from "../lib/start-session.mjs";
-import { declineOffer } from "../lib/decline-offer.mjs";
+import { acceptOffer, declineOffer } from "../lib/answer-offer.mjs";
 import CodeInput from "./CodeInput";
 import FileList from "./FileList";
 
@@ -53,14 +53,10 @@ export default function ReceiveView() {
     if (transfer.sessionId === sessionId) resetTransfer();
   }
 
-  // An offer takes one answer. A second click is not an error.
-  let accepted = "";
   async function handleAccept() {
     const sessionId = transfer.sessionId;
-    if (accepted === sessionId) return;
-    accepted = sessionId;
     try {
-      await acceptTransfer(sessionId, true);
+      await acceptOffer(sessionId, { answer: acceptTransfer, cancel: cancelTransfer });
     } catch (e) {
       if (transfer.sessionId !== sessionId) return;
       setTransfer("phase", "error");

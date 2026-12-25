@@ -4,7 +4,7 @@ import { settings, applyTheme } from "./stores/settings";
 import { acceptTransfer, onTransferProgress, cancelTransfer, type ProgressEvent } from "./lib/tauri-bridge";
 import { open } from "@tauri-apps/plugin-dialog";
 import { eventFate, phaseForState } from "./lib/phase-transition.mjs";
-import { declineOffer } from "./lib/decline-offer.mjs";
+import { declineOffer } from "./lib/answer-offer.mjs";
 import { escapeAction } from "./lib/escape-action.mjs";
 import { earlyEvents } from "./lib/start-session.mjs";
 import SendView from "./components/SendView";
