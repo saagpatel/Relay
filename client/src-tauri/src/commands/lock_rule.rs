@@ -1,6 +1,6 @@
 //! "Require post-quantum lock". The rule is a file: while it is there, the lock is required.
 //! Every start of a transfer looks for it, so the rule holds for all open copies of Relay
-//! from their next transfer on, and no window can pass on an old one.
+//! on this computer from their next transfer on, and no window can pass on an old one.
 //!
 //! The file is in the person's home folder and nowhere else. The folders for data and settings
 //! can be on disks that come and go, and two files would have to be kept in step.
@@ -64,21 +64,14 @@ fn switch_with(
     flush: impl Fn() -> io::Result<()>,
 ) -> io::Result<()> {
     let file = folder.join(FILE);
-    // What a delete answers does not tell whether there was a file: a network disk that lost its
-    // first answer says "not found" to the second try.
-    let mut may_be_removed = !on && is_on(folder);
-    let mut change = || {
+    let change = || {
         if on {
             make(&file)?;
         } else {
             match remove(&file) {
                 // It was off already, maybe since a try whose flush failed. So flush it now.
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
-                done => {
-                    // Another copy of Relay may have switched it on since the look above.
-                    may_be_removed = true;
-                    done?;
-                }
+                done => done?,
             }
         }
         flush()?;
@@ -88,9 +81,11 @@ fn switch_with(
         }
     };
     let Err(error) = change() else { return Ok(()) };
-    // The lock stays required until switching it off has worked to the end. The person has to
-    // know where to look, and whether the rule still holds.
-    let lost = match may_be_removed && make(&file).and_then(|()| flush()).is_err() {
+    // The lock is required until switching it off has worked to the end. Nobody knows whether there
+    // was a file: a network disk that lost its first answer says "not found" to the second try, and
+    // another copy of Relay may have made one just now. So the file goes back in any case. The
+    // person has to know where to look, and whether the rule still holds.
+    let lost = match !on && make(&file).and_then(|()| flush()).is_err() {
         true => ". The lock may no longer be required",
         false => "",
     };
@@ -248,9 +243,13 @@ mod tests {
         assert!(!error.to_string().contains("no longer") && is_on(dir.path()));
         let error = switch_with(dir.path(), false, lost_answer, fails).unwrap_err();
         assert!(error.to_string().contains("no longer") && is_on(dir.path()));
-        // What was off stays off, and is an error all the same.
+        // Also when it was off, because another copy may have switched it on meanwhile.
         fs::remove_file(&file).unwrap();
-        assert!(!off(&fails).contains("no longer") && !is_on(dir.path()));
+        first.set(true);
+        assert!(!off(&once).contains("no longer") && is_on(dir.path()));
+        // Switching on that fails takes nothing away.
+        let error = switch_with(dir.path(), true, |file| fs::remove_file(file), fails).unwrap_err();
+        assert!(!error.to_string().contains("no longer") && is_on(dir.path()));
     }
 
     const FOLDER: &str = "RELAY_TEST_LOCK_RULE_FOLDER";
