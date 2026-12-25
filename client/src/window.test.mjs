@@ -366,3 +366,21 @@ test("the warning goes when the backend says that the transfer has ended", async
   await relay.emit("error", { message: "it broke" });
   assert.equal(relay.find('[role="alert"]'), null);
 });
+
+test("a transfer that is done before the cancel arrives shows that it is done", async () => {
+  const relay = await openRelay();
+  await enterCode(relay);
+  await relay.emit("transferProgress", progressAt(99));
+  let answer;
+  relay.late.set("cancel_transfer", new Promise((resolve) => (answer = resolve)));
+  await relay.press("Cancel");
+  await relay.emit("transferComplete", {
+    file_count: 1, total_bytes: 100, duration_seconds: 1, average_speed: 100,
+  });
+  const shown = relay.focused();
+  answer();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(relay.focused(), shown);
+  assert.ok(!relay.has("Receiving..."));
+  assert.notEqual(shown, "Relay");
+});
