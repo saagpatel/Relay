@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"strings"
@@ -93,30 +94,120 @@ func FuzzStunReply(f *testing.F) {
 }
 
 func TestAddressLimiter(t *testing.T) {
-	start := time.Unix(1_800_000_000, 0)
-	one, two := netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2")
-	sameHome := []netip.Addr{netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("2001:db8::ffff:1")}
-	limiter := newAddressLimiter(2, 5)
-
-	ask := func(source netip.Addr, after time.Duration, want bool) {
+	const anHour = time.Hour // the window ends only when the test says so
+	ask := func(l *addressLimiter, source string, want bool) {
 		t.Helper()
-		if got := limiter.allow(source, start.Add(after)); got != want {
-			t.Fatalf("%s after %s: allowed %v, want %v", source, after, got, want)
+		if got := l.allow(netip.MustParseAddr(source)); got != want {
+			t.Fatalf("%s: allowed %v, want %v", source, got, want)
 		}
 	}
-	ask(one, 0, true)
-	ask(one, 10*time.Millisecond, true)
-	ask(one, 20*time.Millisecond, false)
-	ask(two, 20*time.Millisecond, true)
-	ask(sameHome[0], 30*time.Millisecond, true)
-	ask(sameHome[1], 30*time.Millisecond, true)
-	ask(two, 40*time.Millisecond, false) // five replies in all
-	ask(one, time.Second, true)
-	if len(limiter.bySource) != 1 {
-		t.Fatalf("a new window must forget old sources, has %d", len(limiter.bySource))
+
+	t.Run("each source has its own number", func(t *testing.T) {
+		l := newAddressLimiter(2, 100)
+		l.window = anHour
+		ask(l, "192.0.2.1", true)
+		ask(l, "192.0.2.1", true)
+		ask(l, "192.0.2.1", false)
+		ask(l, "192.0.2.2", true)
+		if l.allow(netip.Addr{}) {
+			t.Fatal("an unknown source must not be answered")
+		}
+	})
+	t.Run("an IPv6 home is one source", func(t *testing.T) {
+		l := newAddressLimiter(2, 100)
+		l.window = anHour
+		ask(l, "2001:db8:0:1::1", true)
+		ask(l, "2001:db8:0:1::ffff:1", true)
+		ask(l, "2001:db8:0:1::3", false)
+		ask(l, "2001:db8:0:2::1", true)
+	})
+	t.Run("all sources together have a number too", func(t *testing.T) {
+		l := newAddressLimiter(2, 3)
+		l.window = anHour
+		ask(l, "192.0.2.1", true)
+		ask(l, "192.0.2.2", true)
+		ask(l, "192.0.2.3", true)
+		ask(l, "192.0.2.4", false)
+	})
+	t.Run("a window that ends forgets its sources, asked again or not", func(t *testing.T) {
+		l := newAddressLimiter(1, 100)
+		l.window = 20 * time.Millisecond
+		ask(l, "192.0.2.1", true)
+		kept := func() int {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			return len(l.bySource)
+		}
+		for end := time.Now().Add(5 * time.Second); kept() != 0; time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatal("the address was still held after the window")
+			}
+		}
+		ask(l, "192.0.2.1", true)
+	})
+	t.Run("the end of an old window does not touch the next", func(t *testing.T) {
+		l := newAddressLimiter(1, 100)
+		l.window = anHour
+		ask(l, "192.0.2.1", true)
+		l.end(1)
+		ask(l, "192.0.2.1", true)
+		l.end(1)
+		ask(l, "192.0.2.1", false)
+	})
+}
+
+// A connected client only takes an answer that comes from the address it asked.
+func TestAnswersComeFromTheAddressThatWasAsked(t *testing.T) {
+	taken, err := net.ListenUDP("udp", &net.UDPAddr{})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if limiter.allow(netip.Addr{}, start.Add(time.Second)) {
-		t.Fatal("an unknown source must not be answered")
+	port := taken.LocalAddr().(*net.UDPAddr).Port
+	_ = taken.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := startAddressResponder(ctx, fmt.Sprintf(":%d", port)); err != nil {
+		t.Fatal(err)
+	}
+	addresses, err := localAddresses(&net.UDPAddr{Port: port})
+	if err != nil || len(addresses) == 0 {
+		t.Fatalf("no local address to ask: %v", err)
+	}
+	for _, address := range addresses {
+		client, err := net.DialUDP("udp", nil, address)
+		if err != nil {
+			t.Fatalf("%s: %v", address, err)
+		}
+		// Ask again after silence, as clients do: a system firewall may hold
+		// the first packets to a program it has not seen before.
+		answered := false
+		for try := 0; try < 20 && !answered; try++ {
+			_, _ = client.Write(mustHex(t, stunVectorRequest))
+			_ = client.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+			_, err := client.Read(make([]byte, 128))
+			answered = err == nil
+		}
+		if !answered {
+			t.Errorf("no answer from %s", address)
+		}
+		_ = client.Close()
+	}
+}
+
+func TestLocalAddresses(t *testing.T) {
+	one := &net.UDPAddr{IP: net.ParseIP("192.0.2.7"), Port: 3478}
+	if got, err := localAddresses(one); err != nil || len(got) != 1 || got[0] != one {
+		t.Fatalf("an address that is named is used as it is, got %v, %v", got, err)
+	}
+	only4, err := localAddresses(&net.UDPAddr{IP: net.IPv4zero, Port: 3478})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, address := range only4 {
+		if address.IP.To4() == nil {
+			t.Fatalf("0.0.0.0 asks for IPv4 only, got %s", address)
+		}
 	}
 }
 
@@ -130,7 +221,9 @@ func TestAddressResponderOverRealSockets(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			ended := make(chan error, 1)
-			go func() { ended <- serveAddresses(ctx, conn, newAddressLimiter(3, 100)) }()
+			limiter := newAddressLimiter(3, 100)
+			limiter.window = time.Minute // longer than the test
+			go func() { ended <- serveAddresses(ctx, conn, limiter) }()
 
 			client, err := net.DialUDP("udp", nil, conn.LocalAddr().(*net.UDPAddr))
 			if err != nil {
@@ -158,8 +251,14 @@ func TestAddressResponderOverRealSockets(t *testing.T) {
 			}
 			oversized := append(mustHex(t, stunVectorRequest), make([]byte, 600)...)
 			binary.BigEndian.PutUint16(oversized[2:], 600)
-			if got := ask(oversized); got != nil {
-				t.Fatalf("expected silence for an oversized request, got %x", got)
+			for range 2 * stunReadAttempts {
+				if _, err := client.Write(oversized); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_ = client.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+			if n, err := client.Read(make([]byte, 128)); err == nil {
+				t.Fatalf("expected silence for oversized requests, got %d bytes", n)
 			}
 			// The limit here is three answers, and one has been given. All
 			// requests go out at once, well inside the same window.

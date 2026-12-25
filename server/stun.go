@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"net/netip"
+	"sync"
 	"time"
 )
 
@@ -32,35 +33,61 @@ const (
 
 // addressLimiter counts replies in windows of one second, so across the edge of
 // two windows a source can get twice its number. Senders can be forged, so
-// whoever asks too often is dropped without an answer.
+// whoever asks too often is dropped without an answer. The addresses are
+// forgotten when their window ends, also when nobody asks any more.
 type addressLimiter struct {
 	perSource, inAll int
-	started          time.Time
-	replies          int
-	bySource         map[netip.Prefix]int
+	window           time.Duration
+
+	mu       sync.Mutex
+	number   uint64 // of the current window; 0 before the first
+	open     bool
+	replies  int
+	bySource map[netip.Prefix]int
 }
 
 func newAddressLimiter(perSource, inAll int) *addressLimiter {
-	return &addressLimiter{perSource: perSource, inAll: inAll, bySource: make(map[netip.Prefix]int)}
+	return &addressLimiter{
+		perSource: perSource, inAll: inAll, window: time.Second,
+		bySource: make(map[netip.Prefix]int),
+	}
 }
 
-func (l *addressLimiter) allow(source netip.Addr, now time.Time) bool {
-	if now.Sub(l.started) >= time.Second {
-		l.started, l.replies = now, 0
-		clear(l.bySource)
-	}
+func (l *addressLimiter) allow(source netip.Addr) bool {
 	// One home usually holds a whole IPv6 /64, so it counts as one source.
 	bits := 32
 	if source.Is6() {
 		bits = 64
 	}
 	home, err := source.Prefix(bits)
-	if err != nil || !home.IsValid() || l.replies >= l.inAll || l.bySource[home] >= l.perSource {
+	if err != nil || !home.IsValid() {
+		return false
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.open {
+		l.open = true
+		l.number++
+		number := l.number
+		time.AfterFunc(l.window, func() { l.end(number) })
+	}
+	if l.replies >= l.inAll || l.bySource[home] >= l.perSource {
 		return false
 	}
 	l.replies++
 	l.bySource[home]++
 	return true
+}
+
+func (l *addressLimiter) end(number uint64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.number == number {
+		l.open = false
+		l.replies = 0
+		clear(l.bySource)
+	}
 }
 
 // stunReply returns the answer to one packet, or nil if it is not a Binding
@@ -108,7 +135,9 @@ func serveAddresses(ctx context.Context, conn addressConn, limiter *addressLimit
 		_ = conn.Close()
 	}()
 
-	packet := make([]byte, stunMaxRequestBytes+1)
+	// Room for any datagram: a system may report one that does not fit as a
+	// failed read, and that must not count against the socket.
+	packet := make([]byte, 1<<16)
 	for failed := 0; ; {
 		n, from, err := conn.ReadFromUDPAddrPort(packet)
 		if errors.Is(err, net.ErrClosed) {
@@ -126,7 +155,7 @@ func serveAddresses(ctx context.Context, conn addressConn, limiter *addressLimit
 			continue
 		}
 		reply := stunReply(packet[:n], from)
-		if reply == nil || !limiter.allow(from.Addr().Unmap(), time.Now()) {
+		if reply == nil || !limiter.allow(from.Addr().Unmap()) {
 			continue
 		}
 		// A lost answer is like a lost packet: the client asks again.
@@ -141,24 +170,66 @@ type addressConn interface {
 	Close() error
 }
 
+// localAddresses returns the addresses to listen on. For "every address" that
+// is each one by itself: an answer sent from a socket for all of them can leave
+// from another address than the one that was asked, and the client drops it.
+func localAddresses(asked *net.UDPAddr) ([]*net.UDPAddr, error) {
+	if asked.IP != nil && !asked.IP.IsUnspecified() {
+		return []*net.UDPAddr{asked}, nil
+	}
+	found, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil, err
+	}
+	onlyIPv4 := asked.IP.To4() != nil
+	var list []*net.UDPAddr
+	for _, one := range found {
+		network, ok := one.(*net.IPNet)
+		if !ok || network.IP.IsLinkLocalUnicast() || (onlyIPv4 && network.IP.To4() == nil) {
+			continue
+		}
+		list = append(list, &net.UDPAddr{IP: network.IP, Port: asked.Port})
+	}
+	return list, nil
+}
+
 // startAddressResponder listens on addr, or does nothing when addr is empty.
+// Without a host in addr it listens on every address the machine has now; one
+// that appears later needs a restart.
 func startAddressResponder(ctx context.Context, addr string) error {
 	if addr == "" {
 		return nil
 	}
-	local, err := net.ResolveUDPAddr("udp", addr)
+	asked, err := net.ResolveUDPAddr("udp", addr)
 	if err != nil {
 		return err
 	}
-	conn, err := net.ListenUDP("udp", local)
+	addresses, err := localAddresses(asked)
 	if err != nil {
 		return err
 	}
-	log.Printf("Address responder (STUN) listening on udp %s", conn.LocalAddr())
-	go func() {
-		if err := serveAddresses(ctx, conn, newAddressLimiter(stunRepliesPerSource, stunRepliesInAll)); err != nil {
-			log.Printf("address responder stopped: %v", err)
+	var conns []*net.UDPConn
+	for _, local := range addresses {
+		conn, err := net.ListenUDP("udp", local)
+		if err != nil {
+			for _, opened := range conns {
+				_ = opened.Close()
+			}
+			return err
 		}
-	}()
+		conns = append(conns, conn)
+	}
+	if len(conns) == 0 {
+		return errors.New("this machine has no address to listen on")
+	}
+	log.Printf("Address responder (STUN) listening on udp %s, on %d local addresses", addr, len(conns))
+	limiter := newAddressLimiter(stunRepliesPerSource, stunRepliesInAll)
+	for _, conn := range conns {
+		go func() {
+			if err := serveAddresses(ctx, conn, limiter); err != nil {
+				log.Printf("address responder on %s stopped: %v", conn.LocalAddr(), err)
+			}
+		}()
+	}
 	return nil
 }
