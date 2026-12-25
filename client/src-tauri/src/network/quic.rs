@@ -17,7 +17,9 @@ use crate::network::lock::{recording_provider, KeyLock, KxPolicy, KxRecorder};
 /// How many incoming handshakes one endpoint takes in its lifetime. The real
 /// peer needs one. A stranger who reaches the port can start handshakes that
 /// fail the pin, and each leaves a little memory behind (see
-/// `recording_provider`), so past this many the endpoint refuses them all.
+/// `recording_provider`), so past this many the endpoint refuses them all. The
+/// right peer is then refused too and goes to the relay, with the older lock.
+/// Only addresses that answered a retry count, so forged ones cannot do this.
 pub const MAX_INCOMING_HANDSHAKES: u64 = 32;
 
 /// SHA-256 of a DER certificate: what peers exchange during key confirmation.
@@ -134,6 +136,11 @@ impl QuicEndpoint {
                 .await
                 .ok_or_else(|| AppError::Network("endpoint closed".into()))?;
             let remote = incoming.remote_address();
+            // A forged address never answers this, so it costs nothing here.
+            if !incoming.remote_address_validated() {
+                incoming.retry().ok();
+                continue;
+            }
             // Counted before anything is made for this handshake.
             let seen = self.incoming_seen.fetch_add(1, Ordering::SeqCst);
             if seen >= MAX_INCOMING_HANDSHAKES {
