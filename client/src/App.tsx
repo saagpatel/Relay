@@ -1,6 +1,6 @@
 import { createEffect, createSignal, on, onMount, onCleanup, Switch, Match, Show } from "solid-js";
 import { transfer, setTransfer, resetTransfer, addSpeedDataPoint } from "./stores/transfer";
-import { lockRule, settings, applyTheme } from "./stores/settings";
+import { settings, applyTheme } from "./stores/settings";
 import { onTransferProgress, type ProgressEvent } from "./lib/tauri-bridge";
 import { open } from "@tauri-apps/plugin-dialog";
 import { eventFate, phaseForState } from "./lib/phase-transition.mjs";
@@ -14,6 +14,7 @@ import TransferProgress from "./components/TransferProgress";
 import CompletionView from "./components/CompletionView";
 import ConnectionStatus from "./components/ConnectionStatus";
 import Settings from "./components/Settings";
+import { lockRule } from "./stores/lock-rule";
 import "./styles/app.css";
 
 export default function App() {
@@ -245,6 +246,12 @@ export default function App() {
 
   return (
     <div class="flex flex-col h-screen bg-app text-fg">
+      <Show when={lockRule.unconfirmed() && !showSettings()}>
+        <p role="alert" class="px-6 py-3 text-sm text-center text-bad">
+          The last change to "Require post-quantum lock" is not confirmed. Check
+          it in Settings before you start a transfer.
+        </p>
+      </Show>
       <main class="flex-1 flex p-6 overflow-auto">
         {/* m-auto centers short screens and lets tall ones scroll from the top;
             items-center on the scrolling box would push the top out of reach. */}
@@ -290,12 +297,6 @@ export default function App() {
           <button class="underline" onClick={() => stopAgain()}>
             Try again
           </button>
-        </p>
-      </Show>
-      <Show when={lockRule.unconfirmed() && !showSettings()}>
-        <p role="alert" class="px-6 py-3 text-sm text-center text-bad">
-          The last change to "Require post-quantum lock" is not confirmed. Check
-          it in Settings before you start a transfer.
         </p>
       </Show>
       <ConnectionStatus />
