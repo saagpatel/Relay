@@ -5,7 +5,8 @@ import { onTransferProgress, type ProgressEvent } from "./lib/tauri-bridge";
 import { open } from "@tauri-apps/plugin-dialog";
 import { eventFate, phaseForState } from "./lib/phase-transition.mjs";
 import { connectionForEvent } from "./lib/connection-line.mjs";
-import { hasEnded, leaveTransfer, retry, stopAgain, unstopped } from "./lib/leave-transfer";
+import { failedAgain, hasEnded, leaveTransfer, stopAgain, trying, unstopped } from "./lib/leave-transfer";
+import { composing } from "./lib/code-entry.mjs";
 import { escapeAction } from "./lib/escape-action.mjs";
 import { earlyEvents } from "./lib/start-session.mjs";
 import SendView from "./components/SendView";
@@ -103,6 +104,7 @@ export default function App() {
 
     // Add keyboard shortcuts
     const handleKeyDown = async (e: KeyboardEvent) => {
+      if (composing(e)) return;
       const isMac = navigator.platform.toUpperCase().indexOf("MAC") >= 0;
       const metaKey = isMac ? e.metaKey : e.ctrlKey;
 
@@ -294,11 +296,11 @@ export default function App() {
       </main>
       <Show when={unstopped().length > 0}>
         <p role="alert" class="px-6 py-3 text-sm text-center text-bad">
-          {retry() === "failed"
+          {failedAgain().length > 0
             ? "That did not work. A transfer may still be running."
             : "A transfer could not be stopped and may still be running."}{" "}
           <button class="underline" onClick={() => stopAgain()}>
-            {retry() === "trying" ? "Trying..." : "Try again"}
+            {trying() ? "Trying..." : "Try again"}
           </button>
         </p>
       </Show>
@@ -368,8 +370,8 @@ function ErrorScreen() {
         <span class="text-bad text-2xl">!</span>
       </div>
       <div class="space-y-2" role="alert">
-        <h2 tabindex="-1" data-screen-title aria-describedby="error-reason" class="text-xl font-semibold">Transfer Failed</h2>
-        <p id="error-reason" class="text-muted">{transfer.error}</p>
+        <h2 tabindex="-1" data-screen-title class="text-xl font-semibold">Transfer Failed</h2>
+        <p class="text-muted">{transfer.error}</p>
       </div>
       <button
         class="px-6 py-3 bg-raised hover:bg-raised-hover border border-line rounded-lg transition-colors"

@@ -18,9 +18,11 @@ export default function CodeInput(props: Props) {
   let word2Ref: HTMLInputElement | undefined;
 
   function handleNameplateInput(field: HTMLInputElement) {
+    // An input method may write full-width digits and a full-width dash.
+    const typed = field.value.normalize("NFKC");
     // A dash typed after the number moves on to the first word.
-    const next = field.value.endsWith("-");
-    const number = cleanNumber(field.value);
+    const next = typed.endsWith("-");
+    const number = cleanNumber(typed);
     // Written back by hand: when only the dash was new, the number is the same
     // as before, nothing is drawn again, and the dash would stay in the field.
     if (field.value !== number) field.value = number;
@@ -52,7 +54,11 @@ export default function CodeInput(props: Props) {
           inputMode="numeric"
           maxLength={6}
           value={nameplate()}
-          onInput={(e) => handleNameplateInput(e.currentTarget)}
+          // Not while an input method is at work: writing back would disturb it.
+          onInput={(e) => {
+            if (!e.isComposing) handleNameplateInput(e.currentTarget);
+          }}
+          onCompositionEnd={(e) => handleNameplateInput(e.currentTarget)}
           aria-label="Transfer code number"
           class="w-20 h-14 text-center text-2xl font-mono bg-raised border border-line rounded-lg focus:border-focus focus:outline-none transition-colors"
           placeholder="1"
