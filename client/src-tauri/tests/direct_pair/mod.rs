@@ -1,4 +1,5 @@
-// A sender and a receiver joined by a local direct connection with a shared key.
+// A sender and a receiver joined by a local direct connection with a shared
+// key, for tests that play one side by hand.
 #![allow(dead_code)]
 
 use std::future::Future;
@@ -6,12 +7,17 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use relay_lib::crypto::aes_gcm::ChunkEncryptor;
+use relay_lib::crypto::session_keys::{Role, SessionKeys};
 use relay_lib::error::AppResult;
 use relay_lib::network::quic::QuicEndpoint;
+use relay_lib::network::secure::SecureChannel;
 use relay_lib::network::transport::Transport;
-use relay_lib::protocol::messages::FileInfo;
+use relay_lib::protocol::messages::{FileInfo, PeerMessage};
+use relay_lib::protocol::version::CURRENT_PROTOCOL_VERSION;
 use relay_lib::transfer::progress::ProgressEvent;
 use relay_lib::transfer::{receiver, sender};
+use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -51,6 +57,14 @@ impl Pair {
     pub async fn receiver_transport(&self) -> Transport {
         let (send, recv) = self.receiver_conn.accept_bi().await.unwrap();
         Transport::Direct { send, recv }
+    }
+
+    /// The receiver's end in two parts: a transport that only sends, and the
+    /// stream that the sender fills. Dropping the stream stops the sender.
+    pub async fn receiver_parts(&self) -> (Transport, quinn::RecvStream) {
+        let (send, filled) = self.receiver_conn.accept_bi().await.unwrap();
+        let (_, recv) = self.receiver_conn.open_bi().await.unwrap();
+        (Transport::Direct { send, recv }, filled)
     }
 
     /// The app's own sender.
@@ -105,6 +119,42 @@ pub fn names(dir: &Path) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+/// A sender played by hand: offer `files` and wait for the accept.
+pub async fn offer<'a>(
+    transport: &'a mut Transport,
+    files: Vec<FileInfo>,
+) -> (SecureChannel<'a>, SessionKeys) {
+    let (mut channel, keys) = SecureChannel::from_shared(transport, &KEY, Role::Sender).unwrap();
+    let offer = PeerMessage::FileOffer {
+        protocol_version: Some(CURRENT_PROTOCOL_VERSION.to_string()),
+        files,
+    };
+    channel.send(&offer).await.unwrap();
+    let answer = channel.recv().await.unwrap();
+    assert!(matches!(answer, PeerMessage::FileAccept), "{answer:?}");
+    (channel, keys)
+}
+
+/// The two messages that carry a small file, with a right or wrong checksum.
+pub fn small_file(keys: &SessionKeys, index: u16, body: &[u8], good: bool) -> [PeerMessage; 2] {
+    let mut encryptor = ChunkEncryptor::new(&keys.chunk, u32::from(index)).unwrap();
+    let (data, nonce) = encryptor.encrypt_chunk(body).unwrap();
+    let right: [u8; 32] = Sha256::digest(body).into();
+    let sha256 = if good { right } else { [0; 32] };
+    [
+        PeerMessage::FileChunk {
+            file_index: index,
+            chunk_index: 0,
+            data,
+            nonce,
+        },
+        PeerMessage::FileComplete {
+            file_index: index,
+            sha256,
+        },
+    ]
 }
 
 /// No test may hang: that is one of the things they check.

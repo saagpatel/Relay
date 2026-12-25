@@ -9,6 +9,7 @@ use crate::crypto::spake::KeyExchange;
 use crate::network::lock::KeyLock;
 use crate::network::quic::QuicEndpoint;
 use crate::network::relay::RelayStream;
+use crate::network::secure::within_idle_limit;
 use crate::network::signaling::{RelaySignal, SignalingClient};
 use crate::network::transport::Transport;
 use crate::protocol::messages::FileInfo;
@@ -178,17 +179,19 @@ pub async fn run_send_with_signaling(
     let _peer_info = signaling.wait_for_peer().await?;
     info!("send: peer discovered via signaling server");
 
-    // 4. SPAKE2 key exchange
+    // 4. SPAKE2 key exchange. Both programs are there now, so from here on a
+    // silent network ends the attempt.
     let key_exchange = KeyExchange::new(code);
     let outbound = key_exchange.outbound_message().to_vec();
-    let peer_spake2 = signaling.exchange_spake2(&outbound).await?;
+    let peer_spake2 = within_idle_limit(signaling.exchange_spake2(&outbound)).await?;
     let encryption_key = key_exchange.finish(&peer_spake2)?;
     info!("send: SPAKE2 key exchange complete");
 
     // 5. Exchange cert fingerprints (encrypted with SPAKE2 key)
-    let peer_fingerprint = signaling
-        .exchange_cert_fingerprint(&quic.cert_fingerprint(), &encryption_key)
-        .await?;
+    let peer_fingerprint = within_idle_limit(
+        signaling.exchange_cert_fingerprint(&quic.cert_fingerprint(), &encryption_key),
+    )
+    .await?;
     // Only the receiver whose certificate we just confirmed may connect.
     quic.pin_peer(peer_fingerprint)?;
     info!("send: cert fingerprint exchange complete");

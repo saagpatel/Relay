@@ -39,9 +39,7 @@ impl RelayStream {
         self.ws
             .send(Message::Binary(frame.into()))
             .await
-            .map_err(|e| AppError::WebSocket(format!("relay send: {e}")))?;
-
-        Ok(())
+            .map_err(|e| lost("send", e))
     }
 
     /// Receive one sealed frame from a binary WebSocket message.
@@ -51,8 +49,8 @@ impl RelayStream {
                 .ws
                 .next()
                 .await
-                .ok_or_else(|| AppError::WebSocket("relay connection closed".into()))?
-                .map_err(|e| AppError::WebSocket(format!("relay recv: {e}")))?;
+                .ok_or(AppError::ConnectionLost)?
+                .map_err(|e| lost("recv", e))?;
 
             match raw {
                 Message::Binary(data) => {
@@ -78,11 +76,7 @@ impl RelayStream {
 
                     return Ok(data[4..].to_vec());
                 }
-                Message::Close(_) => {
-                    return Err(AppError::WebSocket(
-                        "relay connection closed by peer".into(),
-                    ));
-                }
+                Message::Close(_) => return Err(AppError::ConnectionLost),
                 Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {
                     continue;
                 }
@@ -100,4 +94,10 @@ impl RelayStream {
         self.ws.close(None).await.ok();
         Ok(())
     }
+}
+
+/// The connection is gone. The log keeps the detail; people get one clear line.
+fn lost(step: &str, e: tokio_tungstenite::tungstenite::Error) -> AppError {
+    debug!("relay {step}: {e}");
+    AppError::ConnectionLost
 }

@@ -7,6 +7,10 @@
 // Direct QUIC and relay frames carry the same sealed bytes, so the guarantees
 // do not depend on which transport the race in send.rs / receive.rs picked.
 
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 
 use crate::crypto::session_keys::{Role, SessionKeys};
@@ -15,6 +19,56 @@ use crate::network::transport::Transport;
 use crate::protocol::messages::PeerMessage;
 
 const FRAME_AAD: &[u8] = b"relay/3.0.0 frame";
+
+/// How long one step of a transfer may take without a sign of life from the
+/// other side. 30 seconds in the app; tests shorten it.
+const DEFAULT_IDLE_LIMIT: Duration = Duration::from_secs(30);
+
+/// How long a sender waits for a person to press Accept.
+pub const ACCEPT_WAIT: Duration = Duration::from_secs(10 * 60);
+
+static IDLE_LIMIT_MS: AtomicU64 = AtomicU64::new(DEFAULT_IDLE_LIMIT.as_millis() as u64);
+
+/// Change the idle limit for every transfer in this process (tests only).
+#[doc(hidden)]
+pub fn set_idle_limit(limit: Duration) {
+    IDLE_LIMIT_MS.store(limit.as_millis() as u64, Ordering::SeqCst);
+}
+
+pub fn idle_limit() -> Duration {
+    Duration::from_millis(IDLE_LIMIT_MS.load(Ordering::SeqCst))
+}
+
+/// How long to wait for the receiver to confirm `bytes` bytes that have left
+/// this side. That is more than the idle limit in two cases. What has left may
+/// still sit in buffers in front of a slow link: up to 16 MiB, at 32 KiB a
+/// second. And the receiver is silent while it flushes a big file to its disk:
+/// a second for every 4 MiB, at most ten minutes.
+pub fn verify_wait(bytes: u64) -> Duration {
+    const MIB: u64 = 1024 * 1024;
+    let in_transit = Duration::from_secs(bytes.min(16 * MIB) / (32 * 1024));
+    let flushing = Duration::from_secs((bytes / (4 * MIB)).min(600));
+    idle_limit() + in_transit + flushing
+}
+
+/// How long a receiver waits for the sender's next message: ten times the idle
+/// limit. A sender is also silent while its own disk is, for example when a file
+/// has to come from cloud storage first, and it has no way to say so.
+pub fn source_wait() -> Duration {
+    idle_limit() * 10
+}
+
+/// Run one step with the other side, giving up after the idle limit.
+pub async fn within_idle_limit<T>(step: impl Future<Output = AppResult<T>>) -> AppResult<T> {
+    within(idle_limit(), step).await
+}
+
+/// Run one step with the other side, giving up after `limit`.
+pub async fn within<T>(limit: Duration, step: impl Future<Output = AppResult<T>>) -> AppResult<T> {
+    tokio::time::timeout(limit, step)
+        .await
+        .map_err(|_| AppError::IdleTimeout(limit.as_secs().max(1)))?
+}
 
 pub struct SecureChannel<'a> {
     transport: &'a mut Transport,
@@ -46,17 +100,27 @@ impl<'a> SecureChannel<'a> {
         Ok((Self::new(transport, &keys)?, keys))
     }
 
+    /// Send one message, giving up after the idle limit: on a dead network a
+    /// full buffer never drains. An error ends the transfer, so a half-written
+    /// frame is never continued.
     pub async fn send(&mut self, msg: &PeerMessage) -> AppResult<()> {
         let frame = seal_frame(&self.send_key, self.send_seq, msg)?;
         self.send_seq = self
             .send_seq
             .checked_add(1)
             .ok_or_else(|| AppError::Crypto("frame counter exhausted".into()))?;
-        self.transport.send_frame(frame).await
+        within_idle_limit(self.transport.send_frame(frame)).await
     }
 
+    /// Receive the next message, giving up after the idle limit.
     pub async fn recv(&mut self) -> AppResult<PeerMessage> {
-        let frame = self.transport.recv_frame().await?;
+        self.recv_within(idle_limit()).await
+    }
+
+    /// Receive the next message, giving up after `limit`. An error ends the
+    /// transfer, so a half-read frame is never continued.
+    pub async fn recv_within(&mut self, limit: Duration) -> AppResult<PeerMessage> {
+        let frame = within(limit, self.transport.recv_frame()).await?;
         let msg = open_frame(&self.recv_key, self.recv_seq, frame)?;
         self.recv_seq = self
             .recv_seq
@@ -65,8 +129,15 @@ impl<'a> SecureChannel<'a> {
         Ok(msg)
     }
 
+    /// Throw away what still arrives until the other side closes or `limit` is
+    /// over. Closing at once, with data unread, could cut off our last message.
+    pub async fn linger(&mut self, limit: Duration) {
+        let discard = async { while self.transport.recv_frame().await.is_ok() {} };
+        tokio::time::timeout(limit, discard).await.ok();
+    }
+
     pub async fn finish_send(&mut self) -> AppResult<()> {
-        self.transport.finish_send().await
+        within_idle_limit(self.transport.finish_send()).await
     }
 }
 

@@ -34,13 +34,14 @@ impl FileReassembler {
             .to_string_lossy();
         let (file, partial) = loop {
             let partial = parent.join(format!(".{name}.{}.part", uuid::Uuid::new_v4()));
-            match tokio::fs::OpenOptions::new()
+            // Opened in one step, without waiting: a transfer that is stopped
+            // while it waits here would leave a file that nobody removes.
+            match std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&partial)
-                .await
             {
-                Ok(file) => break (file, partial),
+                Ok(file) => break (tokio::fs::File::from_std(file), partial),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e.into()),
             }
