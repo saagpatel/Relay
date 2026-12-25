@@ -1,10 +1,9 @@
 import { createSignal, onCleanup, Show } from "solid-js";
-import { transfer, setTransfer, resetTransfer } from "../stores/transfer";
+import { thisVisit, transfer, setTransfer, resetTransfer } from "../stores/transfer";
 import { lockRule } from "../stores/lock-rule";
 import { settings } from "../stores/settings";
 import { startReceive } from "../lib/tauri-bridge";
 import { formatBytes } from "../lib/format";
-import { useStartGuard } from "../lib/start-guard.mjs";
 import { startSession } from "../lib/start-session.mjs";
 import { acceptOffer } from "../lib/end-session.mjs";
 import { backend, cancelAbandoned, couldNotStop, leaveTransfer, wanted } from "../lib/leave-transfer";
@@ -14,9 +13,6 @@ import FileList from "./FileList";
 export default function ReceiveView() {
   const [saveDir, setSaveDir] = createSignal("");
 
-  // Cancel, Escape or Settings while start_receive is in flight make its
-  // answer stale: that session is cancelled instead of shown.
-  const guard = useStartGuard();
   onCleanup(() => {
     // Settings opened mid-start: come back to the code, not to a spinner
     // that waits for a session nobody started.
@@ -28,8 +24,10 @@ export default function ReceiveView() {
   async function handleCodeSubmit(code: string) {
     setTransfer("phase", "connecting");
     const dir = saveDir() || settings.defaultSaveDir || "/tmp/relay-received";
+    // Cancel, Escape or Settings while start_receive is in flight end this visit:
+    // that session is cancelled instead of shown.
     await startSession(
-      guard,
+      thisVisit(),
       startReceive,
       {
         values: [code, dir, settings.signalServerUrl || undefined],
@@ -91,10 +89,7 @@ export default function ReceiveView() {
           <p tabindex="-1" data-screen-title class="text-muted">Connecting to sender...</p>
           <button
             class="text-sm text-muted hover:text-fg transition-colors"
-            onClick={() => {
-              guard.invalidate();
-              void leaveTransfer();
-            }}
+            onClick={() => void leaveTransfer()}
           >
             Cancel
           </button>

@@ -1,4 +1,3 @@
-import type { StartGuard } from "./start-guard.mjs";
 import type { ProgressEvent } from "./tauri-bridge";
 
 export interface NewSession {
@@ -20,7 +19,7 @@ export declare function startSession<
   T extends string | { session_id: string },
   V extends unknown[],
 >(
-  guard: StartGuard,
+  here: () => boolean,
   start: (...values: V) => Promise<T>,
   on: {
     values: V;

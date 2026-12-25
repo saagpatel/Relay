@@ -667,6 +667,63 @@ test("a picker that is still open when its screen is left adds nothing to the ne
   }
 });
 
+/** Leaves the screen and comes back to the very same one. */
+const roundTrips = {
+  async Settings(relay) {
+    await relay.key(",", { metaKey: true, ctrlKey: true });
+    await relay.key("Escape");
+  },
+  async "Send and Back"(relay) {
+    await relay.press("Send");
+    await relay.press("Back");
+  },
+  async "Back and Send"(relay) {
+    await relay.press("Back");
+    await relay.press("Send");
+  },
+};
+
+for (const [what, begin, trips] of [
+  ["a file picker of the first screen", (relay) => relay.key("o", { metaKey: true, ctrlKey: true }), ["Settings", "Send and Back"]],
+  ["a paste on the first screen", (relay) => relay.key("v", { metaKey: true, ctrlKey: true }), ["Settings", "Send and Back"]],
+  ["a file picker of the send screen", (relay) => relay.press("Select Files"), ["Settings", "Back and Send"]],
+  ["a folder picker of the send screen", (relay) => relay.press("Select Folder"), ["Settings", "Back and Send"]],
+]) {
+  test(`${what} does not count after leaving and coming back`, async () => {
+    for (const trip of trips) {
+      const relay = await openRelay();
+      let answer;
+      const waits = new Promise((resolve) => (answer = resolve));
+      relay.window.navigator.clipboard = { readText: () => waits.then(() => "8-cabin-crane") };
+      relay.late.set("plugin:dialog|open", waits);
+      const onSend = what.endsWith("send screen");
+      if (onSend) await relay.press("Send");
+      await begin(relay);
+      await roundTrips[trip](relay);
+      const before = relay.document.body.textContent;
+      answer();
+      await settle();
+      assert.equal(relay.document.body.textContent, before, trip);
+      assert.ok(relay.has(onSend ? "Choose individual files" : "Share files. No cloud."));
+    }
+  });
+}
+
+for (const [command, startFiles] of [["start_send", sendFiles], ["start_receive", enterCode]]) {
+  test(`${command} is cancelled when its answer comes after leaving and coming back`, async () => {
+    const relay = await openRelay();
+    let answer;
+    relay.late.set(command, new Promise((resolve) => (answer = resolve)));
+    await startFiles(relay);
+    await roundTrips.Settings(relay);
+    const before = relay.document.body.textContent;
+    answer();
+    await settle();
+    assert.equal(relay.document.body.textContent, before);
+    assert.deepEqual(relay.calls.at(-1), ["cancel_transfer", { sessionId: "s1" }]);
+  });
+}
+
 test("a picker or a paste from the first screen changes nothing behind open Settings", async () => {
   for (const key of ["o", "v"]) {
     const relay = await openRelay();
