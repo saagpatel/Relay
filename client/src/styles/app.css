@@ -131,3 +131,33 @@ body,
     opacity: 1;
   }
 }
+
+/* Hint text keeps 4.5 to 1 in both themes (the default is half-strength text). */
+::placeholder {
+  color: var(--text-secondary);
+  opacity: 1;
+}
+
+/* Keyboard focus is always visible, including on fields that also change border color. */
+:focus-visible {
+  outline: 2px solid var(--accent-line);
+  outline-offset: 2px;
+}
+
+/* When the Mac asks for reduced motion, nothing moves: the connecting spinner
+   and the waiting dot hold still, and fades and bar growth are instant. */
+@media (prefers-reduced-motion: reduce) {
+  .animate-spin,
+  .animate-pulse {
+    animation: none;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
