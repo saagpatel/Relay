@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- When the sender cancels, the receiver is told so. It used to see a lost connection, and on a slow line it still can. A receiver that cancels while the last file is being saved still gets that file.
 - A file that arrives damaged, or is not the size that was offered, is named to both people. The transfer still stops there.
 - A transfer no longer waits forever on a silent network. A sender stops with a named error after 30 seconds without a sign of life (later while a person decides, or while sent data may still be on its way), a receiver after 5 minutes. A receiver that stops on an error tells the sender why, also in the middle of a big file. A file name that is already taken is reported before any data is sent.
 - On a slow link the sender could close before its last message had arrived, and the receiver then reported an error although it had every file. The sender now waits for the receiver to close, and the receiver is done once every offered file is verified and saved.

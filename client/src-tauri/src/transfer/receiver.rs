@@ -49,7 +49,10 @@ pub async fn run_receive(
             let told = channel.send(&note);
             tokio::time::timeout(PARTING_WAIT, told).await.ok();
         }
-        channel.linger(PARTING_WAIT).await;
+        // A sender that said why it stops is waiting for this side to close.
+        if !matches!(e, AppError::SenderStopped(_)) {
+            channel.linger(PARTING_WAIT).await;
+        }
     }
     result
 }
@@ -63,7 +66,7 @@ const PARTING_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 fn reason_for_sender(err: &AppError) -> Option<String> {
     match err {
         // The sender knows already, or there is nobody left to tell.
-        AppError::Cancelled | AppError::ConnectionLost => None,
+        AppError::Cancelled | AppError::ConnectionLost | AppError::SenderStopped(_) => None,
         AppError::IdleTimeout(secs) => {
             Some(format!("the receiver heard nothing for {secs} seconds"))
         }
@@ -114,6 +117,10 @@ async fn receive_files(
                 )));
             }
             files
+        }
+        PeerMessage::Cancel { reason } => {
+            let reason = short_reason(&reason);
+            return Err(AppError::SenderStopped(reason));
         }
         _ => return Err(AppError::Transfer("expected FileOffer message".into())),
     };
@@ -293,8 +300,8 @@ async fn receive_files(
             }
             PeerMessage::Cancel { reason } => {
                 let reason = short_reason(&reason);
-                warn!("receiver: sender cancelled: {reason}");
-                return Err(AppError::Transfer(format!("sender cancelled: {reason}")));
+                warn!("receiver: sender stopped: {reason}");
+                return Err(AppError::SenderStopped(reason));
             }
             _ => {
                 return Err(AppError::Transfer(

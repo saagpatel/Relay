@@ -99,13 +99,17 @@ pub async fn start_receive<R: Runtime>(
             cleanup_id.clone(),
         );
         let cancel_wait = cancel_token.clone();
-        let result = tokio::select! {
-            _ = cancel_wait.cancelled() => Err(crate::error::AppError::Cancelled),
-            result = run_receive_with_signaling(
-                receive_session_id, save_path, &code_clone, &server_url,
-                progress_tx.clone(), accept_rx, cancel_token, policy,
-            ) => result,
-        };
+        let transfer = run_receive_with_signaling(
+            receive_session_id,
+            save_path,
+            &code_clone,
+            &server_url,
+            progress_tx.clone(),
+            accept_rx,
+            cancel_token,
+            policy,
+        );
+        let result = crate::commands::transfer::until_cancelled(cancel_wait, transfer).await;
 
         match result {
             Ok(()) => {
@@ -160,7 +164,11 @@ pub async fn run_receive_with_signaling(
     signaling.register("receiver", None).await?;
 
     // 3. Wait for sender to join
-    let peer_info = signaling.wait_for_peer().await?;
+    let peer_info = tokio::select! {
+        peer = signaling.wait_for_peer() => peer?,
+        // Nobody to tell. Leave at once, so that the code is free again.
+        _ = cancel.cancelled() => return Err(crate::error::AppError::Cancelled),
+    };
     info!("receive: sender discovered via signaling");
 
     // 4. SPAKE2 key exchange. Both programs are there now, so from here on a
