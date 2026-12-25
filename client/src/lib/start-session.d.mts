@@ -1,4 +1,3 @@
-import type { StartGuard } from "./start-guard.mjs";
 import type { ProgressEvent } from "./tauri-bridge";
 
 export interface NewSession {
@@ -16,10 +15,15 @@ export interface EarlyEvents<E extends { session_id: string }> {
 }
 export declare function createEarlyEvents(): EarlyEvents<ProgressEvent>;
 export declare const earlyEvents: EarlyEvents<ProgressEvent>;
-export declare function startSession<T extends string | { session_id: string }>(
-  guard: StartGuard,
-  start: () => Promise<T>,
+export declare function startSession<
+  T extends string | { session_id: string },
+  V extends unknown[],
+>(
+  here: () => boolean,
+  start: (...values: V) => Promise<T>,
   on: {
+    values: V;
+    ready: () => Promise<void>;
     apply: (session: NewSession, answer: T) => void;
     cancel: (sessionId: string) => Promise<unknown>;
     fail: (error: unknown) => void;
