@@ -8,8 +8,7 @@ use tracing::{error, info, warn};
 
 use crate::crypto::spake::KeyExchange;
 use crate::network::homes::{in_another_home, OwnEnd};
-use crate::network::lock::KeyLock;
-use crate::network::quic::QuicEndpoint;
+use crate::network::lock::{KeyLock, KxPolicy};
 use crate::network::relay::RelayStream;
 use crate::network::signaling::{PeerInfo, SignalingClient};
 use crate::network::transport::Transport;
@@ -18,6 +17,7 @@ use crate::transfer::progress::ProgressEvent;
 use crate::transfer::receiver;
 use crate::transfer::session::{TransferRole, TransferSession};
 
+use super::connect_homes::get_connect_homes;
 use super::lock_rule::get_require_post_quantum;
 use super::transfer::{announce_connection, AcceptChannelStore, SessionStore};
 
@@ -37,7 +37,9 @@ pub async fn start_receive(
     // Read once: this transfer keeps the rule it starts with.
     let require_post_quantum = get_require_post_quantum(app.clone());
     let _parsed_code = TransferCode::parse(&code).map_err(|e| e.to_string())?;
-    let quic = QuicEndpoint::new_with(0, require_post_quantum)
+    let server_url = signal_server_url.unwrap_or_else(|| DEFAULT_SIGNAL_URL.into());
+    let policy = KxPolicy::require_post_quantum(require_post_quantum);
+    let own_end = OwnEnd::open(get_connect_homes(app.clone()), &server_url, policy)
         .await
         .map_err(|e| e.to_string())?;
     let save_path = PathBuf::from(&save_dir);
@@ -72,8 +74,6 @@ pub async fn start_receive(
         .await
         .insert(session_id.clone(), accept_tx);
 
-    let server_url = signal_server_url.unwrap_or_else(|| DEFAULT_SIGNAL_URL.into());
-
     let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<ProgressEvent>();
     let app_handle = app.clone();
 
@@ -105,7 +105,7 @@ pub async fn start_receive(
             _ = cancel_wait.cancelled() => Err(crate::error::AppError::Cancelled),
             result = run_receive_with_signaling(
                 receive_session_id, save_path, &code_clone, &server_url,
-                progress_tx.clone(), accept_rx, cancel_token, quic,
+                progress_tx.clone(), accept_rx, cancel_token, own_end,
             ) => result,
         };
 

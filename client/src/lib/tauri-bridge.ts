@@ -107,6 +107,14 @@ export async function cancelTransfer(sessionId: string): Promise<void> {
   return invoke("cancel_transfer", { sessionId });
 }
 
+export async function getConnectHomes(): Promise<boolean> {
+  return invoke("get_connect_homes");
+}
+
+export async function setConnectHomes(on: boolean): Promise<void> {
+  return invoke("set_connect_homes", { on });
+}
+
 export function onTransferProgress(
   handler: (event: ProgressEvent) => void
 ): Promise<UnlistenFn> {

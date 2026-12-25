@@ -7,8 +7,7 @@ use tracing::{error, info, warn};
 
 use crate::crypto::spake::KeyExchange;
 use crate::network::homes::{in_another_home, OwnEnd};
-use crate::network::lock::KeyLock;
-use crate::network::quic::QuicEndpoint;
+use crate::network::lock::{KeyLock, KxPolicy};
 use crate::network::relay::RelayStream;
 use crate::network::signaling::{RelaySignal, SignalingClient};
 use crate::network::transport::Transport;
@@ -18,6 +17,7 @@ use crate::transfer::progress::ProgressEvent;
 use crate::transfer::sender;
 use crate::transfer::session::{TransferRole, TransferSession};
 
+use super::connect_homes::get_connect_homes;
 use super::lock_rule::get_require_post_quantum;
 use super::transfer::{announce_connection, SessionStore};
 
@@ -54,16 +54,17 @@ pub async fn start_send(
         }
     }
 
-    // Set up QUIC endpoint (OS-assigned port)
-    let quic = QuicEndpoint::new_with(0, require_post_quantum)
+    // Set up our end (OS-assigned port)
+    let server_url = signal_server_url.unwrap_or_else(|| DEFAULT_SIGNAL_URL.into());
+    let policy = KxPolicy::require_post_quantum(require_post_quantum);
+    let own_end = OwnEnd::open(get_connect_homes(app.clone()), &server_url, policy)
         .await
         .map_err(|e| e.to_string())?;
-    let port = quic.local_addr().map_err(|e| e.to_string())?.port();
-    let local_addr = quic.local_addr().map_err(|e| e.to_string())?;
+    let local_addr = own_end.local_addr().map_err(|e| e.to_string())?;
+    let port = local_addr.port();
 
     // Ask the signaling server for a nameplate, then pick the password words
     // locally. The server only ever learns the nameplate.
-    let server_url = signal_server_url.unwrap_or_else(|| DEFAULT_SIGNAL_URL.into());
     let mut signaling = SignalingClient::allocate(&server_url)
         .await
         .map_err(|e| e.to_string())?;
@@ -114,7 +115,7 @@ pub async fn start_send(
         let result = tokio::select! {
             _ = cancel_wait.cancelled() => Err(crate::error::AppError::Cancelled),
             result = run_send_with_signaling(
-                input_paths, quic, &code_clone,
+                input_paths, own_end, &code_clone,
                 signaling, (cleanup_id.clone(), progress_tx.clone()), cancel_token,
             ) => result,
         };

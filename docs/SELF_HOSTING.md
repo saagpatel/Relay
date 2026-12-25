@@ -86,7 +86,7 @@ location / {
 
 ## Address responder
 
-With `RELAY_STUN_ADDR` set, the server also answers over UDP. It tells a client the address and port it is seen at from outside, in the standard STUN format (RFC 8489). It is not a full STUN server: it takes Binding requests over UDP and nothing else. A client needs that to try a direct connection across two home networks. No current client asks yet.
+With `RELAY_STUN_ADDR` set, the server also answers over UDP. It tells a client the address and port it is seen at from outside, in the standard STUN format (RFC 8489). It is not a full STUN server: it takes Binding requests over UDP and nothing else. Clients with "Try direct connections between homes" on ask it. They ask the host of the signaling URL on port 3478 over IPv4, so use that port. The server must be outside both homes: one inside a home sees that home's computers at their inside addresses, which are of no use to the other side.
 
 - The host must let UDP in on that port. An HTTP reverse proxy does not forward UDP, so clients reach this port directly.
 - In each one-second window a source gets at most 10 answers, and the server gives at most 2,000 in all. Anything else is dropped without an answer. Senders of UDP can be forged. Someone who keeps sending that way can use up the 2,000 for everyone, or the 10 of one client. While that lasts, those clients get no answer and use the relay.

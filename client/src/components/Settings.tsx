@@ -1,3 +1,4 @@
+import ConnectHomes from "./ConnectHomes";
 import { settings, updateSetting } from "../stores/settings";
 
 interface Props {
@@ -60,6 +61,8 @@ export default function Settings(props: Props) {
             <option value="light">Light</option>
           </select>
         </div>
+
+        <ConnectHomes />
       </div>
     </div>
   );
