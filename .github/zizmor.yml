@@ -3,3 +3,7 @@ rules:
   cache-poisoning:
     ignore:
       - test-build-release.yml
+  # Moving the signing and release secrets into an environment is a repository settings step for the owner.
+  secrets-outside-env:
+    ignore:
+      - test-build-release.yml
