@@ -7,6 +7,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info, warn};
 
 use crate::crypto::spake::KeyExchange;
+use crate::network::lock::{KeyLock, KxPolicy};
 use crate::network::quic::QuicEndpoint;
 use crate::network::relay::RelayStream;
 use crate::network::signaling::{PeerInfo, SignalingClient};
@@ -16,7 +17,7 @@ use crate::transfer::progress::ProgressEvent;
 use crate::transfer::receiver;
 use crate::transfer::session::{TransferRole, TransferSession};
 
-use super::transfer::{AcceptChannelStore, SessionStore};
+use super::transfer::{announce_connection, AcceptChannelStore, SessionStore};
 
 const DEFAULT_SIGNAL_URL: &str = "ws://localhost:8080";
 
@@ -97,7 +98,7 @@ pub async fn start_receive(
             _ = cancel_wait.cancelled() => Err(crate::error::AppError::Cancelled),
             result = run_receive_with_signaling(
                 receive_session_id, save_path, &code_clone, &server_url,
-                progress_tx.clone(), accept_rx, cancel_token,
+                progress_tx.clone(), accept_rx, cancel_token, KxPolicy::Preferred,
             ) => result,
         };
 
@@ -125,7 +126,12 @@ pub async fn start_receive(
 
 /// Full receive flow with signaling server, SPAKE2 key exchange,
 /// and fallback to relay if QUIC connection fails.
-async fn run_receive_with_signaling(
+///
+/// Public so integration tests can run the real flow; the app calls it only
+/// through `start_receive`.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn run_receive_with_signaling(
     session_id: String,
     save_dir: PathBuf,
     code: &str,
@@ -133,6 +139,7 @@ async fn run_receive_with_signaling(
     progress_tx: mpsc::UnboundedSender<ProgressEvent>,
     accept_rx: oneshot::Receiver<bool>,
     cancel: tokio_util::sync::CancellationToken,
+    policy: KxPolicy,
 ) -> Result<(), crate::error::AppError> {
     progress_tx
         .send(ProgressEvent::StateChanged {
@@ -159,7 +166,7 @@ async fn run_receive_with_signaling(
     info!("receive: SPAKE2 key exchange complete");
 
     // 5. Exchange cert fingerprints
-    let quic = QuicEndpoint::new(0).await?;
+    let quic = QuicEndpoint::with_policy(0, policy).await?;
     // The sender's certificate fingerprint, authenticated by key confirmation;
     // the QUIC connection below accepts only that certificate.
     let peer_fingerprint = signaling
@@ -176,19 +183,17 @@ async fn run_receive_with_signaling(
                 "receive: attempting QUIC connect to {addr} (timeout {}s)",
                 RECEIVER_QUIC_TIMEOUT.as_secs()
             );
-            match tokio::time::timeout(RECEIVER_QUIC_TIMEOUT, quic.connect(addr, peer_fingerprint))
-                .await
+            match tokio::time::timeout(
+                RECEIVER_QUIC_TIMEOUT,
+                quic.connect_with_lock(addr, peer_fingerprint),
+            )
+            .await
             {
-                Ok(Ok(conn)) => {
+                Ok(Ok((conn, lock))) => {
                     info!("receive: direct QUIC connection established");
                     signaling.disconnect().await.ok();
 
-                    progress_tx
-                        .send(ProgressEvent::ConnectionTypeChanged {
-                            session_id: session_id.clone(),
-                            connection_type: "direct".into(),
-                        })
-                        .ok();
+                    announce_connection(&progress_tx, &session_id, "receive", false, lock);
 
                     let (send, recv) = conn.accept_bi().await.map_err(|e| {
                         crate::error::AppError::Network(format!("failed to accept stream: {e}"))
@@ -233,12 +238,7 @@ async fn activate_relay(
 ) -> Result<Transport, crate::error::AppError> {
     signaling.request_relay().await?;
 
-    progress_tx
-        .send(ProgressEvent::ConnectionTypeChanged {
-            session_id: session_id.to_owned(),
-            connection_type: "relay".into(),
-        })
-        .ok();
+    announce_connection(progress_tx, session_id, "receive", true, KeyLock::Classical);
 
     let ws = signaling.into_ws();
     Ok(Transport::Relayed {

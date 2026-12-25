@@ -212,12 +212,19 @@ export default function App() {
         setTransfer("phase", phaseForState(transfer.phase, transfer.role, event.state));
         if (event.state === "connecting" && transfer.role === "receiver") {
           setTransfer("connectionType", "negotiating");
+          setTransfer("connectionLock", "unknown");
         }
         break;
       case "connectionTypeChanged":
         setTransfer(
           "connectionType",
           event.connection_type === "relay" ? "relay" : "direct"
+        );
+        setTransfer(
+          "connectionLock",
+          event.connection_type !== "relay" && event.lock === "post_quantum"
+            ? "post_quantum"
+            : "classical"
         );
         break;
     }

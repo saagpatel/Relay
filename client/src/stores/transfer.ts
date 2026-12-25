@@ -47,6 +47,8 @@ export interface TransferStore {
   summary: TransferSummary;
   error: string;
   connectionType: "direct" | "relay" | "negotiating";
+  /** Key exchange of the connection; anything but "post_quantum" is shown as the older lock. */
+  connectionLock: "post_quantum" | "classical" | "unknown";
 }
 
 const defaultProgress: TransferProgress = {
@@ -79,6 +81,7 @@ export const [transfer, setTransfer] = createStore<TransferStore>({
   summary: { ...defaultSummary },
   error: "",
   connectionType: "negotiating",
+  connectionLock: "unknown",
 });
 
 export function resetTransfer() {
@@ -94,6 +97,7 @@ export function resetTransfer() {
     summary: { ...defaultSummary },
     error: "",
     connectionType: "negotiating",
+    connectionLock: "unknown",
   });
 }
 
