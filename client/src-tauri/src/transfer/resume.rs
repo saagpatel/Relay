@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
@@ -19,7 +19,9 @@ use crate::crypto::aes_gcm::ChunkEncryptor;
 use crate::error::{AppError, AppResult};
 use crate::network::secure::{idle_limit, SecureChannel};
 use crate::protocol::chunker::{FileChunker, CHUNK_SIZE};
-use crate::protocol::messages::{PeerMessage, ResumePoint};
+use crate::protocol::messages::{FileInfo, PeerMessage, ResumePoint};
+use crate::protocol::reassembler::{hex, read_all, KeptPart};
+use crate::transfer::unfinished::Unfinished;
 
 /// How often a side that reads its own disk says that it is still there.
 fn still_here_every() -> Duration {
@@ -47,6 +49,90 @@ pub async fn busy<T>(
             }
         }
     }
+}
+
+/// What the receiver has of one file, read just now.
+pub enum Have {
+    Beginning(Box<KeptPart>),
+    /// The whole file, under its real name.
+    Whole {
+        sha256: [u8; 32],
+    },
+}
+
+/// So many parts stay open at once. More are not worth it: a transfer leaves
+/// one or two, and a system allows only so many open files.
+const MOST_PARTS: usize = 64;
+
+/// Look at what an earlier try left of these files, and read all of it again. A
+/// file that is not in the answer starts from the beginning.
+pub async fn look_again(
+    kept: &mut Unfinished,
+    files: &[FileInfo],
+    targets: &[PathBuf],
+) -> AppResult<HashMap<u16, Have>> {
+    let mut have = HashMap::new();
+    let mut parts = 0;
+    for (index, (file, target)) in (0u16..).zip(files.iter().zip(targets)) {
+        if let Some(sha256) = kept.saved_files().get(&index) {
+            // A file that the person changed, or put there, is theirs: it is not
+            // in `have`, and the transfer refuses to touch it.
+            let there = std::fs::symlink_metadata(target);
+            if there.is_ok_and(|m| m.is_file() && m.len() == file.size) {
+                let mut open = tokio::fs::File::open(target).await?;
+                let (read, checksum) = read_all(&mut open, u64::MAX).await?;
+                let sha = checksum.finalize();
+                if read == file.size && hex(&sha) == *sha256 {
+                    have.insert(index, Have::Whole { sha256: sha });
+                }
+            }
+            continue;
+        }
+        if parts == MOST_PARTS {
+            continue;
+        }
+        let Some((path, part)) = kept.open_part(index) else {
+            continue;
+        };
+        let there = part.metadata()?.len();
+        // Whole chunks only, unless it is all there.
+        let bytes = if there == file.size {
+            there
+        } else {
+            there.min(file.size) / CHUNK_SIZE as u64 * CHUNK_SIZE as u64
+        };
+        let mut part = tokio::fs::File::from_std(part);
+        let (read, checksum) = read_all(&mut part, bytes).await?;
+        if bytes > 0 && read == bytes {
+            parts += 1;
+            let beginning = KeptPart {
+                path,
+                file: part,
+                bytes,
+                checksum,
+            };
+            have.insert(index, Have::Beginning(Box::new(beginning)));
+        }
+    }
+    Ok(have)
+}
+
+/// What to tell the sender.
+pub fn points(have: &HashMap<u16, Have>, files: &[FileInfo]) -> Vec<ResumePoint> {
+    let point = |(index, have): (&u16, &Have)| {
+        let (bytes, sha256) = match have {
+            Have::Beginning(part) => (part.bytes, part.checksum.so_far()),
+            Have::Whole { sha256 } => (files[usize::from(*index)].size, *sha256),
+        };
+        ResumePoint {
+            file_index: *index,
+            bytes,
+            sha256,
+        }
+    };
+    let mut points: Vec<ResumePoint> = have.iter().map(point).collect();
+    points.sort_by_key(|p| p.file_index);
+    points
 }
 
 /// The sender's side: at most one resume point for each offered file.

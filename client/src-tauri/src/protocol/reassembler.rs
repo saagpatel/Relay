@@ -2,12 +2,42 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 
 use crate::crypto::aes_gcm::ChunkDecryptor;
 use crate::crypto::checksum::StreamingChecksum;
 use crate::error::{AppError, AppResult};
 use crate::transfer::unfinished::was_replaced;
+
+/// The beginning of a file from an earlier try, in a file that stays open from
+/// the moment it was read again.
+pub struct KeptPart {
+    pub path: PathBuf,
+    pub file: tokio::fs::File,
+    /// So many bytes were read, and this is their checksum.
+    pub bytes: u64,
+    pub checksum: StreamingChecksum,
+}
+
+/// Read up to `most` bytes from here on. Returns how many there were.
+pub async fn read_all(
+    file: &mut tokio::fs::File,
+    most: u64,
+) -> AppResult<(u64, StreamingChecksum)> {
+    let mut file = file.take(most);
+    let mut checksum = StreamingChecksum::new();
+    let mut buffer = vec![0; crate::protocol::chunker::CHUNK_SIZE];
+    let mut read = 0;
+    loop {
+        match file.read(&mut buffer).await? {
+            0 => return Ok((read, checksum)),
+            n => {
+                checksum.update(&buffer[..n]);
+                read += n as u64;
+            }
+        }
+    }
+}
 
 /// Milliseconds that flushing a file of 64 MiB or more takes longer.
 static SLOWER: AtomicU64 = AtomicU64::new(0);
@@ -25,6 +55,8 @@ pub struct FileReassembler {
     partial: PathBuf,
     /// Somebody else looks after the partial: it stays when this is dropped.
     kept: bool,
+    /// Its beginning is from an earlier try and lay on the disk since.
+    resumed: bool,
     decryptor: ChunkDecryptor,
     checksum: Option<StreamingChecksum>,
     bytes_written: u64,
@@ -74,6 +106,30 @@ impl FileReassembler {
         Self::with(target, partial, file, true, decryptor)
     }
 
+    /// Go on with a kept partial, in the very file that was read again.
+    pub async fn go_on(
+        target: &Path,
+        part: KeptPart,
+        decryptor: ChunkDecryptor,
+    ) -> AppResult<Self> {
+        let mut file = part.file;
+        if file.metadata().await?.len() < part.bytes {
+            return Err(AppError::Transfer("the kept part got shorter".into()));
+        }
+        file.set_len(part.bytes).await?;
+        file.seek(SeekFrom::Start(part.bytes)).await?;
+        let mut this = Self::with(target, part.path, file, true, decryptor);
+        this.bytes_written = part.bytes;
+        this.checksum = Some(part.checksum);
+        this.resumed = true;
+        Ok(this)
+    }
+
+    /// Whether `check` has to read the whole file again.
+    pub fn resumed(&self) -> bool {
+        self.resumed
+    }
+
     fn with(
         target: &Path,
         partial: PathBuf,
@@ -86,6 +142,7 @@ impl FileReassembler {
             target: target.to_owned(),
             partial,
             kept,
+            resumed: false,
             decryptor,
             checksum: Some(StreamingChecksum::new()),
             bytes_written: 0,
@@ -152,6 +209,16 @@ impl FileReassembler {
                 hex(&expected[..8]),
                 hex(&actual[..8])
             )));
+        }
+        // Another program could have changed the beginning since it was read. So
+        // what counts is what is on the disk now.
+        if self.resumed {
+            file.seek(SeekFrom::Start(0)).await?;
+            let (read, now) = read_all(&mut file, u64::MAX).await?;
+            if read != expected_size || now.finalize() != *expected {
+                let why = "what is on the disk is not what arrived";
+                return Err(AppError::ChecksumMismatch(why.into()));
+            }
         }
         // It stays open: what gets the real name must be this very file.
         let checked = file.into_std().await;

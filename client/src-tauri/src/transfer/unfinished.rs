@@ -132,9 +132,19 @@ pub struct Unfinished {
     /// The record could not be written, so it does not tell everything.
     incomplete: bool,
     keep: bool,
+    /// The transfer was accepted: from here on Cancel or an error ends it.
+    pub begun: bool,
 }
 
 impl Unfinished {
+    /// Go on with what an earlier try left, or start.
+    pub fn take_up(root: &Path, manifest: &[u8; 32]) -> AppResult<Option<Self>> {
+        match read_record(&folder_for(root, manifest), &hex(manifest))? {
+            Found::Ours(earlier) => Ok(Some(earlier)),
+            _ => Self::start(root, manifest),
+        }
+    }
+
     /// Start keeping this transfer in `root`, the folder the person chose. What
     /// an earlier try left is deleted. `None` when another transfer of the same
     /// files is running in this folder.
@@ -176,6 +186,7 @@ impl Unfinished {
             last: 0,
             incomplete: false,
             keep: false,
+            begun: false,
         };
         if !new.is_still_ours() {
             return Ok(None);
@@ -227,6 +238,49 @@ impl Unfinished {
         self.parts.remove(&index);
         self.incomplete = true;
         None
+    }
+
+    /// Files that got their real name in an earlier try, with their SHA-256.
+    pub fn saved_files(&self) -> &BTreeMap<u16, String> {
+        &self.saved
+    }
+
+    /// Whether there is anything to look at.
+    pub fn has_something(&self) -> bool {
+        !self.parts.is_empty() || !self.saved.is_empty()
+    }
+
+    /// Open the part of file `index` from an earlier try, if it can be gone on
+    /// with. A part with a second name is the finished file as well, which
+    /// belongs to the person: nobody writes into that. A link is not followed.
+    pub fn open_part(&mut self, index: u16) -> Option<(PathBuf, File)> {
+        let path = self.folder.join(part_name(index));
+        let named = self.parts.contains_key(&index) && !self.saved.contains_key(&index);
+        if !named || !self.is_still_ours() || !is_real_file(&path) {
+            return None;
+        }
+        let file = OpenOptions::new().read(true).write(true).open(&path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !is_the_same(&path, &file) || !has_one_name(&meta) {
+            return None;
+        }
+        self.parts.insert(index, Some(file.try_clone().ok()?));
+        Some((path, file))
+    }
+
+    /// Let go of the part of file `index`. The file starts again.
+    pub fn forget_part(&mut self, index: u16) -> AppResult<()> {
+        if !self.parts.contains_key(&index) {
+            return Ok(());
+        }
+        if self.was_part_replaced(index) {
+            self.give_up::<()>(index, "a part was replaced");
+            return Ok(());
+        }
+        if !self.is_still_ours() || !remove(&self.folder.join(part_name(index))) {
+            return Err(AppError::Transfer("an old part is in the way".into()));
+        }
+        Ok(())
     }
 
     /// Note that file `index` is verified, before it gets its real name.
@@ -438,6 +492,7 @@ fn read_record(folder: &Path, manifest: &str) -> AppResult<Found> {
         incomplete: false,
         // Until it is clear that this is the file that was locked.
         keep: true,
+        begun: false,
     };
     for line in lines {
         found.last = line.at;
@@ -517,6 +572,17 @@ fn identity(meta: &Metadata) -> Option<(u64, u64)> {
 #[cfg(not(unix))]
 fn identity(_: &Metadata) -> Option<(u64, u64)> {
     None
+}
+
+#[cfg(unix)]
+fn has_one_name(meta: &Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.nlink() == 1
+}
+
+#[cfg(not(unix))]
+fn has_one_name(_: &Metadata) -> bool {
+    false
 }
 
 fn is_real_file(path: &Path) -> bool {

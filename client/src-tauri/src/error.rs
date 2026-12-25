@@ -35,6 +35,13 @@ pub enum AppError {
     #[error("'{name}' was not saved: {why}")]
     FileNotSaved { name: String, why: String },
 
+    #[error(
+        "'{0}' is here already from the first try, and the other side would send it again: it \
+         changed there, or that side does not go on with broken transfers. Nothing was \
+         replaced. Move or rename the one that is here, then try again with a new code."
+    )]
+    FileAgain(String),
+
     #[error("Code already in use")]
     CodeInUse,
 

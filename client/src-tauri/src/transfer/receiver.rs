@@ -1,6 +1,6 @@
 // Receiver pipeline — orchestrates the full receive flow.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use tokio::sync::{mpsc, oneshot};
@@ -11,12 +11,14 @@ use crate::crypto::session_keys::{Role, SessionKeys};
 use crate::error::{AppError, AppResult};
 use crate::network::secure::{source_wait, SecureChannel};
 use crate::network::transport::Transport;
+use crate::protocol::chunker::chunks_in;
 use crate::protocol::messages::{short_reason, AcceptBody, PeerMessage};
 use crate::protocol::reassembler::FileReassembler;
 use crate::protocol::version::{
     is_peer_protocol_compatible, knows_additions, COMPATIBILITY_POLICY, CURRENT_PROTOCOL_VERSION,
 };
 use crate::transfer::progress::{FileOfferInfo, ProgressEvent, ProgressTracker};
+use crate::transfer::resume::{self, Have};
 use crate::transfer::unfinished::{self, Unfinished};
 
 /// Run the receiver pipeline over an established transport (QUIC or relay).
@@ -87,9 +89,11 @@ pub async fn run_receive_keeping(
         }
         channel.linger(PARTING_WAIT).await;
         // Last, so that Cancel still deletes while this side says goodbye.
-        let wanted = broke(e) && !cancelled.is_cancelled();
-        if let (true, Some(kept)) = (wanted, kept.take()) {
-            kept.keep();
+        if let Some(kept) = kept.take() {
+            // Before the accept nothing of an earlier try was touched.
+            if (broke(e) || !kept.begun) && !cancelled.is_cancelled() {
+                kept.keep();
+            }
         }
     }
     result
@@ -99,7 +103,10 @@ pub async fn run_receive_keeping(
 fn broke(err: &AppError) -> bool {
     matches!(
         err,
-        AppError::ConnectionLost | AppError::IdleTimeout(_) | AppError::Crypto(_)
+        AppError::ConnectionLost
+            | AppError::IdleTimeout(_)
+            | AppError::Crypto(_)
+            | AppError::FileAgain(_)
     )
 }
 
@@ -122,6 +129,7 @@ fn reason_for_sender(err: &AppError) -> Option<String> {
         AppError::Io(e) if e.kind() == std::io::ErrorKind::StorageFull => {
             Some("the receiver's disk is full".into())
         }
+        AppError::FileAgain(name) => Some(format!("'{name}' is there already")),
         // The sender chose this name and has the file.
         AppError::FileNotSaved { name, .. } => Some(format!(
             "'{name}' arrived damaged or could not be saved, so the receiver stopped"
@@ -203,17 +211,7 @@ async fn receive_files(
         return Err(AppError::Cancelled);
     }
 
-    // The offer is sealed, so nobody on the way can make a new sender look old.
-    let accept = if sender_knows_additions {
-        let body = AcceptBody {
-            protocol_version: CURRENT_PROTOCOL_VERSION.to_string(),
-            ..AcceptBody::default()
-        };
-        body.to_message()?
-    } else {
-        PeerMessage::FileAccept
-    };
-    channel.send(&accept).await?;
+    // The person has answered: the screen must not ask any more.
     progress_tx
         .send(ProgressEvent::StateChanged {
             session_id: session_id.clone(),
@@ -221,19 +219,70 @@ async fn receive_files(
         })
         .ok();
 
-    let total_bytes: u64 = files.iter().map(|f| f.size).sum();
-    let mut tracker = ProgressTracker::new(total_bytes);
-
-    let destinations = validate_destinations(&save_dir, &files).await?;
+    // Everything that can refuse the transfer comes before the accept.
     let mut nowhere = None;
     let kept = match keep_in {
-        // A 3.0.0 sender cannot go on with it.
+        // A 3.0.0 sender cannot go on with it. What is there waits for another.
         Some(kept) if sender_knows_additions => {
-            *kept = start_keeping(&save_dir, &files, &destinations);
+            *kept = start_keeping(&save_dir, &files);
             kept
         }
         _ => &mut nowhere,
     };
+    let earlier = kept.as_ref().map(|kept| kept.saved_files());
+    let destinations = validate_destinations(&save_dir, &files, |i| {
+        earlier.is_some_and(|e| e.contains_key(&i))
+    })
+    .await?;
+    let folders = destinations.iter().filter_map(|target| target.parent());
+    if kept.is_some() && !unfinished::on_one_disk(&save_dir, folders) {
+        warn!("receiver: this folder spans two disks; not keeping this transfer");
+        *kept = None;
+    }
+    let mut have = match kept.as_mut() {
+        Some(kept) => {
+            if kept.has_something() {
+                let session_id = session_id.clone();
+                progress_tx
+                    .send(ProgressEvent::Checking { session_id })
+                    .ok();
+            }
+            let look = resume::look_again(kept, &files, &destinations);
+            resume::busy(channel, &cancel, look).await?
+        }
+        None => HashMap::new(),
+    };
+    for (index, target) in (0u16..).zip(&destinations) {
+        // A file from an earlier try that is not as it was saved: it is the
+        // person's now, like any other file that is in the way.
+        let whole = matches!(have.get(&index), Some(Have::Whole { .. }));
+        if !whole && tokio::fs::symlink_metadata(target).await.is_ok() {
+            return Err(already_there(target));
+        }
+        if let (Some(kept), false) = (kept.as_mut(), have.contains_key(&index)) {
+            kept.forget_part(index)?;
+        }
+    }
+
+    // The offer is sealed, so nobody on the way can make a new sender look old.
+    let accept = if sender_knows_additions {
+        let body = AcceptBody {
+            protocol_version: CURRENT_PROTOCOL_VERSION.to_string(),
+            resume: resume::points(&have, &files),
+        };
+        body.to_message()?
+    } else {
+        PeerMessage::FileAccept
+    };
+    if let Some(kept) = kept.as_mut() {
+        kept.begun = true;
+    }
+    channel.send(&accept).await?;
+
+    let total_bytes: u64 = files.iter().map(|f| f.size).sum();
+    let mut tracker = ProgressTracker::new(total_bytes);
+    // Complete files from an earlier try that the sender agreed to.
+    let mut whole: HashMap<u16, [u8; 32]> = HashMap::new();
     let mut reassemblers: Vec<Option<FileReassembler>> = (0..files.len()).map(|_| None).collect();
     let mut next_chunk = vec![0u32; files.len()];
     let mut verified = vec![false; files.len()];
@@ -252,7 +301,59 @@ async fn receive_files(
             },
         };
 
+        // The sender says first what it makes of a resume point.
+        if let PeerMessage::FileChunk { file_index, .. }
+        | PeerMessage::FileComplete { file_index, .. } = &msg
+        {
+            let complete = matches!(msg, PeerMessage::FileComplete { .. });
+            if have.contains_key(file_index) || (whole.contains_key(file_index) && !complete) {
+                return Err(AppError::Transfer("a resume point was passed over".into()));
+            }
+        }
+
         match msg {
+            PeerMessage::Working => {
+                let session_id = session_id.clone();
+                progress_tx
+                    .send(ProgressEvent::Checking { session_id })
+                    .ok();
+            }
+            PeerMessage::FileResume { file_index, taken } => {
+                let idx = usize::from(file_index);
+                let Some(had) = have.remove(&file_index) else {
+                    return Err(AppError::Transfer("no such resume point".into()));
+                };
+                let name = &files[idx].name;
+                match (had, taken) {
+                    (Have::Whole { sha256 }, true) => {
+                        tracker.skip(files[idx].size);
+                        whole.insert(file_index, sha256);
+                    }
+                    (Have::Whole { .. }, false) => {
+                        return Err(AppError::FileAgain(name.clone()));
+                    }
+                    (Have::Beginning(part), true) => {
+                        tracker.skip(part.bytes);
+                        next_chunk[idx] = chunks_in(part.bytes)?;
+                        let decryptor = ChunkDecryptor::new(&keys.chunk)?;
+                        let going_on = FileReassembler::go_on(&destinations[idx], *part, decryptor);
+                        // It got shorter since it was read.
+                        reassemblers[idx] = Some(going_on.await.map_err(|e| not_saved(name, e))?);
+                    }
+                    (Have::Beginning(_), false) => {
+                        if let Some(kept) = kept.as_mut() {
+                            kept.forget_part(file_index)?;
+                        }
+                        progress_tx
+                            .send(ProgressEvent::FileRestarted {
+                                session_id: session_id.clone(),
+                                name: name.clone(),
+                            })
+                            .ok();
+                    }
+                }
+                progress_tx.send(tracker.event(&session_id, name)).ok();
+            }
             PeerMessage::FileChunk {
                 file_index,
                 chunk_index,
@@ -297,17 +398,8 @@ async fn receive_files(
                     .checked_add(1)
                     .ok_or_else(|| AppError::Transfer("chunk index overflow".into()))?;
                 tracker.update(plaintext_size as u64);
-                progress_tx
-                    .send(ProgressEvent::TransferProgress {
-                        session_id: session_id.clone(),
-                        bytes_transferred: tracker.bytes_transferred(),
-                        bytes_total: tracker.bytes_total(),
-                        speed_bps: tracker.speed_bps(),
-                        eta_seconds: tracker.eta_seconds(),
-                        current_file: files[idx].name.clone(),
-                        percent: tracker.percent(),
-                    })
-                    .ok();
+                let progress = tracker.event(&session_id, &files[idx].name);
+                progress_tx.send(progress).ok();
             }
             PeerMessage::FileComplete { file_index, sha256 } => {
                 let idx = usize::from(file_index);
@@ -315,15 +407,22 @@ async fn receive_files(
                 if verified[idx] {
                     return Err(AppError::Transfer("file already completed".into()));
                 }
-                if slot.is_none() {
+                let here = whole.remove(&file_index);
+                if here.is_some_and(|here| here != sha256) {
+                    return Err(AppError::Transfer("the sender changed its mind".into()));
+                }
+                if here.is_none() && slot.is_none() {
                     let decryptor = ChunkDecryptor::new(&keys.chunk)?;
                     let target = &destinations[idx];
                     *slot = Some(new_file(kept.as_mut(), file_index, target, decryptor).await?);
                 }
-                let reassembler = slot
-                    .take()
-                    .ok_or_else(|| AppError::Transfer("file already completed".into()))?;
+                let reassembler = slot.take();
+                let read_again = reassembler.as_ref().is_some_and(|r| r.resumed());
                 let save = async {
+                    // Verified and saved in an earlier try, and read again today.
+                    let Some(reassembler) = reassembler else {
+                        return Ok(());
+                    };
                     let verified = reassembler.check(&sha256, files[idx].size).await?;
                     if let Some(kept) = kept.as_mut() {
                         kept.saved(file_index, &sha256);
@@ -334,14 +433,13 @@ async fn receive_files(
                     }
                     Ok::<(), AppError>(())
                 };
-                save.await.map_err(|e| match e {
-                    // Said as it is: it is not about this file.
-                    AppError::Io(e) if e.kind() == std::io::ErrorKind::StorageFull => e.into(),
-                    e => AppError::FileNotSaved {
-                        name: files[idx].name.clone(),
-                        why: e.to_string(),
-                    },
-                })?;
+                // A long file takes a while to read again.
+                let saved = if read_again {
+                    resume::busy(channel, &cancel, save).await
+                } else {
+                    save.await
+                };
+                saved.map_err(|e| not_saved(&files[idx].name, e))?;
                 verified[idx] = true;
                 missing -= 1;
                 info!("receiver: file '{}' verified", files[idx].name);
@@ -397,21 +495,26 @@ async fn receive_files(
     Ok(())
 }
 
+fn not_saved(name: &str, err: AppError) -> AppError {
+    match err {
+        // Said as it is: these are not about this file.
+        AppError::Io(e) if e.kind() == std::io::ErrorKind::StorageFull => e.into(),
+        AppError::Cancelled | AppError::ConnectionLost | AppError::IdleTimeout(_) => err,
+        e => AppError::FileNotSaved {
+            name: name.into(),
+            why: e.to_string(),
+        },
+    }
+}
+
 /// Keep this transfer, unless that is not possible: then it goes on without.
 fn start_keeping(
     save_dir: &Path,
     files: &[crate::protocol::messages::FileInfo],
-    targets: &[PathBuf],
 ) -> Option<Unfinished> {
     let started = std::fs::canonicalize(save_dir)
         .map_err(AppError::from)
-        .and_then(|root| {
-            if unfinished::on_one_disk(&root, targets.iter().filter_map(|t| t.parent())) {
-                Unfinished::start(&root, &unfinished::manifest_hash(files))
-            } else {
-                Err(AppError::Transfer("the folder spans two disks".into()))
-            }
-        });
+        .and_then(|root| Unfinished::take_up(&root, &unfinished::manifest_hash(files)));
     match started {
         Ok(None) => {
             warn!("receiver: the same files are being received here already; not keeping this one");
@@ -533,15 +636,21 @@ fn reserved() -> AppError {
     AppError::Transfer("a name was offered that Relay keeps for itself".into())
 }
 
+fn already_there(target: &Path) -> AppError {
+    AppError::Transfer(format!("destination already exists: {}", target.display()))
+}
+
+/// `may_exist` names the files that an earlier try has saved here.
 async fn validate_destinations(
     save_dir: &Path,
     files: &[crate::protocol::messages::FileInfo],
+    may_exist: impl Fn(u16) -> bool,
 ) -> AppResult<Vec<PathBuf>> {
     tokio::fs::create_dir_all(save_dir).await?;
     let root = tokio::fs::canonicalize(save_dir).await?;
     let mut seen = HashSet::new();
     let mut destinations = Vec::with_capacity(files.len());
-    for file in files {
+    for (index, file) in (0u16..).zip(files) {
         let rel = match &file.relative_path {
             Some(path) => sanitize_path(path)?,
             None => PathBuf::from(sanitize_filename(&file.name)),
@@ -569,11 +678,8 @@ async fn validate_destinations(
         if unfinished::leads_into_reserved(&root, &canonical_parent) {
             return Err(reserved());
         }
-        if tokio::fs::symlink_metadata(&target).await.is_ok() {
-            return Err(AppError::Transfer(format!(
-                "destination already exists: {}",
-                target.display()
-            )));
+        if !may_exist(index) && tokio::fs::symlink_metadata(&target).await.is_ok() {
+            return Err(already_there(&target));
         }
         destinations.push(target);
     }
@@ -676,12 +782,16 @@ mod tests {
     async fn rejects_duplicate_destinations_and_existing_targets() {
         let dir = tempfile::tempdir().unwrap();
         let duplicate = [info("same.txt", None), info("same.txt", None)];
-        assert!(validate_destinations(dir.path(), &duplicate).await.is_err());
+        assert!(validate_destinations(dir.path(), &duplicate, |_| false)
+            .await
+            .is_err());
         let existing = [info("present.txt", None)];
         tokio::fs::write(dir.path().join("present.txt"), b"preserve")
             .await
             .unwrap();
-        assert!(validate_destinations(dir.path(), &existing).await.is_err());
+        assert!(validate_destinations(dir.path(), &existing, |_| false)
+            .await
+            .is_err());
         assert_eq!(
             tokio::fs::read(dir.path().join("present.txt"))
                 .await
@@ -697,11 +807,13 @@ mod tests {
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(outside.path(), base.path().join("escape")).unwrap();
-            assert!(
-                validate_destinations(base.path(), &[info("file", Some("escape/file"))])
-                    .await
-                    .is_err()
-            );
+            assert!(validate_destinations(
+                base.path(),
+                &[info("file", Some("escape/file"))],
+                |_| false
+            )
+            .await
+            .is_err());
         }
         let huge = vec![info(&"x".repeat(1_048_577), None)];
         assert!(validate_offer(&huge).is_err());
