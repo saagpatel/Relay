@@ -13,6 +13,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- A sender can no longer offer a file or folder named `.relay-unfinished`. Relay needs that name for itself later.
+- Protocol 3.0.1: a receiver tells a 3.0.1 sender which version it has, in an answer that can grow. Copies of 3.0.0 and 3.0.1 work with each other as before.
 - Folders of small files no longer wait a round trip per file: up to 32 files are sent before the first is confirmed. After a file of 64 MiB or more the sender waits, because the other side may need long to save it. Works with 3.0.0 on the other side.
 - Through the relay, small messages leave at once. TCP held the second one of every small file back for about 40 ms.
 
@@ -26,6 +28,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- A received file gets its real name only if the partial file is still the very one that was checked. Another program that replaced it in that moment could have had its contents published as verified.
 - QUIC key exchange is now hybrid post-quantum: the TLS 1.3 provider moved from ring to aws-lc-rs, which offers X25519MLKEM768 first and falls back to X25519 for older peers. Relay mode and SPAKE2 are unchanged and still classical.
 - QUIC certificate pinning: each peer pins the other's self-signed certificate to the fingerprint confirmed under the SPAKE2 key (mutual TLS with real signature checks). The sender no longer hands the transfer to whichever QUIC client connects first, and the receiver refuses impostor servers.
 - Nameplate/password split: the server allocates a short room number (the nameplate) and the code's words are generated on the sender and never sent to the server. A malicious signaling server can no longer impersonate peers. Codes now look like `4-guitar-tiger` with a 1-5 digit number. Senders must use the new `/ws` allocation route, so update the server and clients together.

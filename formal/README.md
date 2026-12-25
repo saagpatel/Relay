@@ -152,7 +152,10 @@ All three regression tests failed on `f43d036` and pass after the fix.
   properties are safety properties and say nothing about liveness. The relay
   and the QUIC path now carry only ciphertext, so file names and checksums are
   no longer visible to the relay.
-- `protocol/version.rs`: version 3.0.0; clients refuse 2.x peers and 2.x
+- `protocol/version.rs`: since 3.0.1 the version in the sealed offer selects
+  how the receiver answers (`FileAccept` or `Accepted`). The model has one
+  accept message and does not cover this choice.
+- `protocol/version.rs`: version 3.0.1; clients refuse 2.x peers and 2.x
   servers (the refusal is client-side; `server/handler.go` only stamps 3.0.0
   and does not check client versions). The version is not bound into the key
   schedule; 3.0.0 does not depend on it, since a 2.x peer cannot produce

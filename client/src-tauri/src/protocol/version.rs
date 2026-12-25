@@ -15,7 +15,10 @@ struct ParsedVersion {
 /// Current wire protocol version used by Relay peers/signaling metadata.
 /// 3.0.0: every peer frame is sealed under direction-split HKDF keys and key
 /// confirmation is role-bound. 2.x peers are refused (major mismatch).
-pub const CURRENT_PROTOCOL_VERSION: &str = "3.0.0";
+/// 3.0.1: adds messages that only a 3.0.1 peer is ever sent. Nothing else
+/// changes, and a 3.0.0 peer takes any patch number, so both keep working
+/// together.
+pub const CURRENT_PROTOCOL_VERSION: &str = "3.0.1";
 
 /// Human-readable policy marker for docs/telemetry.
 pub const COMPATIBILITY_POLICY: &str = "N-1 minor (same major)";
@@ -61,6 +64,14 @@ pub fn is_peer_protocol_compatible(peer_version: &str) -> bool {
     peer.minor >= min_minor && peer.minor <= local.minor
 }
 
+/// Whether a peer knows the messages added in 3.0.1. Only trust a version that
+/// came through the sealed channel (`FileOffer`, `Accepted`): the ones in
+/// signaling messages can be changed on the way.
+pub fn knows_additions(peer_version: &str) -> bool {
+    is_peer_protocol_compatible(peer_version)
+        && parse_version(peer_version).is_some_and(|v| (v.minor, v.patch) >= (0, 1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,6 +99,16 @@ mod tests {
     fn rejects_newer_minor_or_major() {
         assert!(!is_peer_protocol_compatible("3.1.0"));
         assert!(!is_peer_protocol_compatible("4.0.0"));
+    }
+
+    #[test]
+    fn additions_need_a_peer_that_knows_them() {
+        assert!(!knows_additions("3.0.0"));
+        assert!(knows_additions("3.0.1"));
+        assert!(knows_additions("3.0.12"));
+        for refused in ["2.9.9", "3.1.0", "4.0.1", "3.0", "3.0.x", ""] {
+            assert!(!knows_additions(refused), "{refused}");
+        }
     }
 
     #[test]

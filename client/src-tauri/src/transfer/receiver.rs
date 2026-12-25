@@ -11,12 +11,13 @@ use crate::crypto::session_keys::{Role, SessionKeys};
 use crate::error::{AppError, AppResult};
 use crate::network::secure::{source_wait, SecureChannel};
 use crate::network::transport::Transport;
-use crate::protocol::messages::{short_reason, PeerMessage};
+use crate::protocol::messages::{short_reason, AcceptBody, PeerMessage};
 use crate::protocol::reassembler::FileReassembler;
 use crate::protocol::version::{
-    is_peer_protocol_compatible, COMPATIBILITY_POLICY, CURRENT_PROTOCOL_VERSION,
+    is_peer_protocol_compatible, knows_additions, COMPATIBILITY_POLICY, CURRENT_PROTOCOL_VERSION,
 };
 use crate::transfer::progress::{FileOfferInfo, ProgressEvent, ProgressTracker};
+use crate::transfer::unfinished;
 
 /// Run the receiver pipeline over an established transport (QUIC or relay).
 /// `encryption_key` is the raw SPAKE2 output; directional keys are derived here.
@@ -103,7 +104,7 @@ async fn receive_files(
 
     // Receive file offer
     let offer = channel.recv_within(source_wait()).await?;
-    let files = match offer {
+    let (files, sender_knows_additions) = match offer {
         PeerMessage::FileOffer {
             protocol_version,
             files,
@@ -116,7 +117,7 @@ async fn receive_files(
                     "incompatible peer protocol version '{peer_version}' (local {CURRENT_PROTOCOL_VERSION}, policy {COMPATIBILITY_POLICY})"
                 )));
             }
-            files
+            (files, knows_additions(peer_version))
         }
         PeerMessage::Cancel { reason } => {
             let reason = short_reason(&reason);
@@ -167,7 +168,17 @@ async fn receive_files(
         channel.send(&PeerMessage::FileDecline).await?;
         return Err(AppError::Cancelled);
     };
-    channel.send(&PeerMessage::FileAccept).await?;
+
+    // The offer is sealed, so nobody on the way can make a new sender look old.
+    let accept = if sender_knows_additions {
+        let body = AcceptBody {
+            protocol_version: CURRENT_PROTOCOL_VERSION.to_string(),
+        };
+        body.to_message()?
+    } else {
+        PeerMessage::FileAccept
+    };
+    channel.send(&accept).await?;
 
     let total_bytes: u64 = files.iter().map(|f| f.size).sum();
     let mut tracker = ProgressTracker::new(total_bytes);
@@ -425,6 +436,10 @@ fn validate_offer(files: &[crate::protocol::messages::FileInfo]) -> AppResult<()
     Ok(())
 }
 
+fn reserved() -> AppError {
+    AppError::Transfer("a name was offered that Relay keeps for itself".into())
+}
+
 async fn validate_destinations(
     save_dir: &Path,
     files: &[crate::protocol::messages::FileInfo],
@@ -438,6 +453,9 @@ async fn validate_destinations(
             Some(path) => sanitize_path(path)?,
             None => PathBuf::from(sanitize_filename(&file.name)),
         };
+        if unfinished::is_reserved(&rel) {
+            return Err(reserved());
+        }
         let target = root.join(rel);
         if !seen.insert(target.clone()) {
             return Err(AppError::Transfer(format!(
@@ -454,6 +472,9 @@ async fn validate_destinations(
             return Err(AppError::Transfer(
                 "destination escapes save directory through a symlink".into(),
             ));
+        }
+        if unfinished::leads_into_reserved(&root, &canonical_parent) {
+            return Err(reserved());
         }
         if tokio::fs::symlink_metadata(&target).await.is_ok() {
             return Err(AppError::Transfer(format!(
