@@ -11,7 +11,7 @@ use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use relay_lib::commands::lock_rule::set_require_post_quantum;
+use relay_lib::commands::lock_rule::{set_require_post_quantum, RuleFolder};
 use relay_lib::commands::receive::{run_receive_with_signaling, start_receive};
 use relay_lib::commands::send::{run_send_with_signaling, start_send};
 use relay_lib::commands::transfer::create_stores;
@@ -26,7 +26,6 @@ use relay_lib::transfer::progress::ProgressEvent;
 use relay_lib::transfer::receiver::run_receive;
 use sha2::{Digest, Sha256};
 use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime};
-use tauri::utils::config::AppDirectoriesOverride;
 use tauri::Listener;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -546,7 +545,7 @@ async fn receiver_leaves_signaling_before_it_connects() {
     );
 }
 
-/// Relay without its window: the real commands, with their folders in a temporary one.
+/// Relay without its window: the real commands, with a temporary folder in place of the home folder.
 struct Relay {
     app: tauri::App<MockRuntime>,
     events: mpsc::UnboundedReceiver<serde_json::Value>,
@@ -555,19 +554,19 @@ struct Relay {
 
 impl Relay {
     /// The rule is stored as the settings do it. The commands get no word of it.
-    fn with_stored_rule(required: bool) -> Self {
+    async fn with_stored_rule(required: bool) -> Self {
         let folder = tempfile::tempdir().unwrap();
-        let mut context = mock_context(noop_assets());
-        context.config_mut().app.app_directories_override =
-            Some(AppDirectoriesOverride::Root(folder.path().into()));
         let (sessions, accepts) = create_stores();
         let app = mock_builder()
             .manage(sessions)
             .manage(accepts)
-            .build(context)
+            .manage(RuleFolder(folder.path().into()))
+            .build(mock_context(noop_assets()))
             .unwrap();
-        set_require_post_quantum(app.handle().clone(), required).unwrap();
-        let stored = folder.path().join("require-post-quantum");
+        set_require_post_quantum(app.handle().clone(), required)
+            .await
+            .unwrap();
+        let stored = folder.path().join(".relay-require-post-quantum");
         assert_eq!(stored.exists(), required);
         let (tx, events) = mpsc::unbounded_channel();
         app.listen_any("transfer:progress", move |event| {
@@ -611,7 +610,7 @@ fn stored_rule_cases() -> [(bool, String); 2] {
 async fn start_send_follows_the_stored_rule() {
     for (required, expected) in stored_rule_cases() {
         let server = TestServer::start();
-        let mut relay = Relay::with_stored_rule(required);
+        let mut relay = Relay::with_stored_rule(required).await;
         let photo = relay.folder.path().join("photo.jpg");
         std::fs::write(&photo, photo_bytes(1024)).unwrap();
         let started = start_send(
@@ -655,7 +654,7 @@ async fn start_send_follows_the_stored_rule() {
 async fn start_receive_follows_the_stored_rule() {
     for (required, expected) in stored_rule_cases() {
         let server = TestServer::start();
-        let mut relay = Relay::with_stored_rule(required);
+        let mut relay = Relay::with_stored_rule(required).await;
         let photo = relay.folder.path().join("photo.jpg");
         std::fs::write(&photo, photo_bytes(1024)).unwrap();
 
