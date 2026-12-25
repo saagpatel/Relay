@@ -3,7 +3,7 @@ export declare function createLockRule(backend: {
   set: (required: boolean) => Promise<void>;
 }): {
   required: () => boolean | undefined;
-  failed: () => boolean;
+  error: () => string | undefined;
   unconfirmed: () => boolean;
   refresh: () => Promise<void>;
   change: (on: boolean) => Promise<void>;

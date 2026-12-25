@@ -81,10 +81,11 @@ export default function Settings(props: Props) {
               window comes to the front.
             </p>
           </Show>
-          <Show when={lockRule.failed()}>
-            <p role="alert" class="text-xs text-red-400">
+          <Show when={lockRule.error() !== undefined}>
+            <p role="alert" class="text-xs text-red-400 wrap-anywhere">
               The last change was answered with an error. Check this setting
-              before you start a transfer, or change it again.
+              before you start a transfer, or change it again. The error:{" "}
+              {lockRule.error()}
             </p>
           </Show>
           <p id="lock-rule-help" class="text-xs text-[#a0a0a0]">
