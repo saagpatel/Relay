@@ -73,6 +73,10 @@ fn reason_for_sender(err: &AppError) -> Option<String> {
         AppError::Io(e) if e.kind() == std::io::ErrorKind::StorageFull => {
             Some("the receiver's disk is full".into())
         }
+        // The sender chose this name and has the file.
+        AppError::FileNotSaved { name, .. } => Some(format!(
+            "'{name}' arrived damaged or could not be saved, so the receiver stopped"
+        )),
         _ => Some("the receiver stopped because of an error, shown on its screen".into()),
     }
 }
@@ -210,9 +214,10 @@ async fn receive_files(
                     .write_chunk(&data, &nonce, u32::from(file_index), chunk_index)
                     .await?;
                 if reassembler.bytes_written() > files[idx].size {
-                    return Err(AppError::Transfer(
-                        "received more bytes than offered".into(),
-                    ));
+                    return Err(AppError::FileNotSaved {
+                        name: files[idx].name.clone(),
+                        why: "more arrived than was offered".into(),
+                    });
                 }
                 next_chunk[idx] = expected_chunk
                     .checked_add(1)
@@ -245,7 +250,17 @@ async fn receive_files(
                 let reassembler = slot
                     .take()
                     .ok_or_else(|| AppError::Transfer("file already completed".into()))?;
-                reassembler.verify(&sha256, files[idx].size).await?;
+                reassembler
+                    .verify(&sha256, files[idx].size)
+                    .await
+                    .map_err(|e| match e {
+                        // Said as it is: it is not about this file.
+                        AppError::Io(e) if e.kind() == std::io::ErrorKind::StorageFull => e.into(),
+                        e => AppError::FileNotSaved {
+                            name: files[idx].name.clone(),
+                            why: e.to_string(),
+                        },
+                    })?;
                 verified[idx] = true;
                 missing -= 1;
                 info!("receiver: file '{}' verified", files[idx].name);

@@ -32,6 +32,9 @@ pub enum AppError {
     #[error("Checksum mismatch for file: {0}")]
     ChecksumMismatch(String),
 
+    #[error("'{name}' was not saved: {why}")]
+    FileNotSaved { name: String, why: String },
+
     #[error("Code already in use")]
     CodeInUse,
 

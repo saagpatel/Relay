@@ -226,6 +226,29 @@ async fn a_busy_sender_learns_why_the_receiver_stopped() {
     );
 }
 
+/// The second of three files is not the one that was offered any more, shorter
+/// or longer. Both sides name it. The file before it stays, nothing else does.
+#[tokio::test]
+async fn a_damaged_file_is_named_on_both_sides() {
+    short_limit();
+    for size in [9, 5000] {
+        let work = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let files = make_files(work.path(), 3, 3000);
+        std::fs::write(&files[1].0, vec![1; size]).unwrap();
+        let pair = Pair::new().await;
+        let (sent, received) = within(20, async {
+            tokio::join!(pair.send(&files), pair.receive(out.path(), AT_ONCE))
+        })
+        .await;
+        for side in [sent, received] {
+            let told = side.unwrap_err().to_string();
+            assert!(told.contains("file-0001.bin"), "{size}: {told}");
+        }
+        assert_eq!(names(out.path()), ["file-0000.bin"]);
+    }
+}
+
 /// The connection stops taking data first, and the reason comes after.
 #[tokio::test]
 async fn a_reason_that_comes_after_the_loss_is_still_found() {
