@@ -38,8 +38,8 @@ export async function acceptOffer(sessionId, backend) {
     return null;
   } catch (error) {
     const ended = await endSession(sessionId, backend);
-    // It is still on screen, and Accept with it.
-    if (!ended) accepted = "";
+    // It is still on screen, and Accept with it. By now it may be the turn of another.
+    if (!ended && accepted === sessionId) accepted = "";
     return { error, ended };
   }
 }

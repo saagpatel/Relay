@@ -28,15 +28,3 @@ export function saveRequirePostQuantum(storage, value) {
     return false;
   }
 }
-
-const NOTHING_RUNNING = ["idle", "selecting", "entering-code", "completed", "error"];
-
-/**
- * A transfer reads the setting once, when it starts. While one runs or a code
- * waits, a change on screen would claim a rule that transfer does not follow,
- * so the checkbox is locked then, and in any phase not known to be quiet.
- * @param {string} phase
- */
-export function settingLocked(phase) {
-  return !NOTHING_RUNNING.includes(phase);
-}
