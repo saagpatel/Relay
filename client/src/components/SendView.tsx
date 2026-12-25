@@ -1,6 +1,6 @@
 import { Show, onCleanup } from "solid-js";
 import { open } from "@tauri-apps/plugin-dialog";
-import { transfer, setTransfer } from "../stores/transfer";
+import { addFiles, transfer, setTransfer } from "../stores/transfer";
 import { lockRule } from "../stores/lock-rule";
 import { settings } from "../stores/settings";
 import { startSend } from "../lib/tauri-bridge";
@@ -16,19 +16,20 @@ export default function SendView() {
   // Invalidated on unmount too, so Escape or Settings mid-start is safe.
   const guard = useStartGuard();
   // While a start is on its way, its files are fixed: no new choice and no drop.
-  const starting = () => transfer.starting;
-  const setStarting = (on: boolean) => setTransfer("starting", on);
-  onCleanup(() => setStarting(false));
+  const starting = () => transfer.starting !== false;
+  const setStarting = (on: boolean) => setTransfer("starting", on && "waiting");
+  let left = false;
+  onCleanup(() => {
+    left = true;
+    setStarting(false);
+  });
 
   async function selectFiles() {
     const selected = await open({
       multiple: true,
       directory: false,
     });
-    if (selected && !starting()) {
-      const paths = Array.isArray(selected) ? selected : [selected];
-      setTransfer("selectedFiles", [...transfer.selectedFiles, ...paths]);
-    }
+    if (selected && !left) addFiles(Array.isArray(selected) ? selected : [selected]);
   }
 
   async function selectFolder() {
@@ -36,10 +37,7 @@ export default function SendView() {
       multiple: false,
       directory: true,
     });
-    if (selected && !starting()) {
-      const path = Array.isArray(selected) ? selected[0] : selected;
-      setTransfer("selectedFiles", [...transfer.selectedFiles, path]);
-    }
+    if (selected && !left) addFiles([Array.isArray(selected) ? selected[0] : selected]);
   }
 
   async function handleSend() {
@@ -117,15 +115,22 @@ export default function SendView() {
                 name: path.split("/").pop() || path,
               }))}
             />
-            <button
-              class="w-full py-3 bg-accent hover:bg-accent-strong text-on-accent aria-disabled:opacity-40 aria-disabled:cursor-not-allowed rounded-lg font-semibold transition-colors"
-              onClick={handleSend}
-              // Not `disabled`, which would take the keyboard focus away.
-              aria-disabled={starting()}
-            >
-              {starting() ? "Starting..." : "Start Sending"}
-            </button>
-            <p role="status" class="sr-only">{starting() ? "Starting..." : ""}</p>
+            <div>
+              <button
+                class="w-full py-3 bg-accent hover:bg-accent-strong text-on-accent aria-disabled:opacity-40 aria-disabled:cursor-not-allowed rounded-lg font-semibold transition-colors"
+                onClick={handleSend}
+                // Not `disabled`, which would take the keyboard focus away.
+                aria-disabled={starting()}
+              >
+                {starting() ? "Starting..." : "Start Sending"}
+              </button>
+              <p role="status" class="text-sm text-muted">
+                <span class="sr-only">{starting() ? "Starting..." : ""}</span>
+                <Show when={transfer.starting === "refused"}>
+                  <span class="block pt-2">The files of this transfer are fixed.</span>
+                </Show>
+              </p>
+            </div>
           </Show>
 
           <button

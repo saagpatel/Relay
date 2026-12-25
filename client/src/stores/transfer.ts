@@ -42,8 +42,11 @@ export interface TransferStore {
   sessionId: string;
   senderPort: number;
   selectedFiles: string[];
-  /** A start of sending is on its way, with the files that were selected then. */
-  starting: boolean;
+  /**
+   * A start of sending is on its way, with the files that were selected then.
+   * "refused": other files came since, and the screen says why it did not take them.
+   */
+  starting: false | "waiting" | "refused";
   offerFiles: FileOfferInfo[];
   progress: TransferProgress;
   summary: TransferSummary;
@@ -103,6 +106,18 @@ export function resetTransfer() {
     connectionType: "negotiating",
     connectionLock: "unknown",
   });
+}
+
+/** For files that come now: whether a start on its way refuses them. */
+export function refuseFiles(): boolean {
+  if (transfer.starting) setTransfer("starting", "refused");
+  return transfer.starting !== false;
+}
+
+/** For a choice on the send screen. A file picker can stay open until long after that. */
+export function addFiles(paths: string[]) {
+  if (refuseFiles() || transfer.phase !== "selecting") return;
+  setTransfer("selectedFiles", [...transfer.selectedFiles, ...paths]);
 }
 
 export function addSpeedDataPoint(speedBps: number) {
