@@ -237,6 +237,8 @@ impl SignalingClient {
                     return Err(refused("server", msg));
                 }
                 "spake2" => self.early_spake2 = Some(msg),
+                // Whoever comes next begins anew.
+                "peer_disconnected" => self.early_spake2 = None,
                 _ => {
                     debug!("signaling: ignoring another message while waiting for peer");
                 }
@@ -637,33 +639,39 @@ mod tests {
         (sender, receiver)
     }
 
-    /// The server has told the other side, but not yet this one, that both are there.
+    /// The server has told the other side, but not yet this one, that both are there. The first
+    /// message of one that left again is not kept.
     #[tokio::test]
     async fn a_first_message_before_the_word_that_the_peer_joined_is_kept() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("ws://{}", listener.local_addr().unwrap());
-        let server = async {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-            for text in [
-                json!({"type": "spake2", "message": BASE64_STANDARD.encode("first")}),
-                json!({"type": "peer_joined", "peer_info": {"public_ip": ""}}),
-            ] {
-                ws.send(Message::Text(text.to_string().into()))
-                    .await
-                    .unwrap();
-            }
-            ws
-        };
-        let client = async {
-            let mut client = SignalingClient::open(&url, "/ws/7").await.unwrap();
-            client.wait_for_peer().await.unwrap();
-            client.exchange_spake2(b"ours").await.unwrap()
-        };
-        let both = async { tokio::join!(client, server) };
-        let done = tokio::time::timeout(std::time::Duration::from_secs(20), both).await;
-        let (theirs, _ws) = done.expect("the first message was thrown away");
-        assert_eq!(theirs, b"first");
+        let first = |text| json!({"type": "spake2", "message": BASE64_STANDARD.encode(text)});
+        let joined = || json!({"type": "peer_joined", "peer_info": {"public_ip": ""}});
+        let left = || json!({"type": "peer_disconnected"});
+        for said in [
+            vec![first("right"), joined()],
+            vec![first("wrong"), left(), joined(), first("right")],
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let server = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                for text in said {
+                    ws.send(Message::Text(text.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+                ws
+            };
+            let client = async {
+                let mut client = SignalingClient::open(&url, "/ws/7").await.unwrap();
+                client.wait_for_peer().await.unwrap();
+                client.exchange_spake2(b"ours").await.unwrap()
+            };
+            let both = async { tokio::join!(client, server) };
+            let done = tokio::time::timeout(std::time::Duration::from_secs(20), both).await;
+            let (theirs, _ws) = done.expect("the first message was thrown away");
+            assert_eq!(theirs, b"right");
+        }
     }
 
     /// Whatever becomes of an address, the fingerprints are confirmed as always.
