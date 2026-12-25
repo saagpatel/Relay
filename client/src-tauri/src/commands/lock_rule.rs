@@ -297,6 +297,25 @@ mod tests {
         }
     }
 
+    /// What is left on a disk that cannot lock.
+    #[test]
+    fn without_a_lock_two_copies_that_both_hear_yes_agree() {
+        let dir = tempfile::tempdir().unwrap();
+        let folders = ["data", "settings"].map(|name| dir.path().join(name));
+        change(&folders, true).unwrap();
+        for _ in 0..80 {
+            let both = std::thread::scope(|scope| {
+                let folders = &folders;
+                [true, false]
+                    .map(|on| scope.spawn(move || change(folders, on).is_ok()))
+                    .map(|copy| copy.join().unwrap())
+            });
+            if both == [true, true] {
+                assert_eq!(is_on(&folders[0]), is_on(&folders[1]));
+            }
+        }
+    }
+
     #[test]
     fn a_name_in_other_letters_counts_only_where_the_disk_says_so() {
         let dir = tempfile::tempdir().unwrap();
