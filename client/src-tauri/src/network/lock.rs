@@ -105,15 +105,76 @@ impl KxRecorder {
     }
 }
 
+/// A recorder and the provider that reports to it, on loan to one endpoint
+/// direction. The lease is returned by dropping it.
+pub struct Leased {
+    pub recorder: KxRecorder,
+    pub provider: Arc<CryptoProvider>,
+    /// Held while the loan lasts; the pool sees it come back when this is the
+    /// only copy left.
+    pub lease: Arc<()>,
+}
+
+struct PoolEntry {
+    policy: KxPolicy,
+    lease: Arc<()>,
+    recorder: KxRecorder,
+    provider: Arc<CryptoProvider>,
+}
+
+static POOL: Mutex<Vec<PoolEntry>> = Mutex::new(Vec::new());
+
+/// Lend a recording provider for `policy`.
+///
+/// rustls wants `&'static` groups, so the wrappers behind a provider can never
+/// be freed. Instead of making new ones for every endpoint, finished ones are
+/// reused: an entry is lent again only when nobody holds its lease, so the
+/// total ever made is the most endpoints open at once, not the number of
+/// transfers. Entries are handed out under the pool's lock, so two endpoints
+/// never share one.
+pub fn lease_provider(policy: KxPolicy) -> Leased {
+    let mut pool = POOL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(entry) = pool
+        .iter()
+        .find(|e| e.policy == policy && Arc::strong_count(&e.lease) == 1)
+    {
+        // Forget what the previous borrower's last handshake recorded.
+        entry.recorder.clear();
+        return Leased {
+            recorder: entry.recorder.clone(),
+            provider: entry.provider.clone(),
+            lease: entry.lease.clone(),
+        };
+    }
+    let recorder = KxRecorder::new();
+    let provider = recording_provider(&recorder, policy);
+    let lease = Arc::new(());
+    pool.push(PoolEntry {
+        policy,
+        lease: lease.clone(),
+        recorder: recorder.clone(),
+        provider: provider.clone(),
+    });
+    Leased {
+        recorder,
+        provider,
+        lease,
+    }
+}
+
+/// How many provider sets exist (for tests).
+pub fn pool_size() -> usize {
+    POOL.lock().map(|p| p.len()).unwrap_or(0)
+}
+
 /// aws-lc-rs with every key-exchange group wrapped to report to `recorder`.
 ///
 /// With `KxPolicy::PostQuantumOnly` the provider offers and accepts the hybrid
 /// group only, so a peer without it fails the handshake instead of falling
 /// back to X25519.
 ///
-/// rustls wants `&'static` groups, so each wrapper is leaked: a few dozen
-/// bytes per provider, and one provider per direction per endpoint.
-pub fn recording_provider(recorder: &KxRecorder, policy: KxPolicy) -> Arc<CryptoProvider> {
+/// Prefer `lease_provider`: the wrappers are leaked (see there).
+fn recording_provider(recorder: &KxRecorder, policy: KxPolicy) -> Arc<CryptoProvider> {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     match policy {
         KxPolicy::Preferred => {}
@@ -222,5 +283,50 @@ impl ActiveKeyExchange for RecordingExchange {
 
     fn group(&self) -> NamedGroup {
         self.inner.group()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_loans_never_share_a_set_and_returned_ones_are_reused() {
+        let before = pool_size();
+        let first = lease_provider(KxPolicy::ClassicalOnly);
+        let second = lease_provider(KxPolicy::ClassicalOnly);
+        assert!(
+            !Arc::ptr_eq(&first.lease, &second.lease),
+            "two live loans share one provider set"
+        );
+        first.recorder.set(Some(NamedGroup::X25519));
+        second.recorder.set(Some(NamedGroup::X25519));
+        drop((first, second));
+
+        // Fifty more endpoints' worth of loans, one at a time: no new sets.
+        let after_two = pool_size();
+        assert!(after_two <= before + 2);
+        for _ in 0..50 {
+            let loan = lease_provider(KxPolicy::ClassicalOnly);
+            assert_eq!(
+                loan.recorder.group(),
+                None,
+                "a reused set kept an old record"
+            );
+            drop(loan);
+        }
+        assert_eq!(pool_size(), after_two, "the pool grew for sequential loans");
+    }
+
+    #[test]
+    fn different_policies_do_not_share_a_set() {
+        let a = lease_provider(KxPolicy::Preferred);
+        let b = lease_provider(KxPolicy::ClassicalOnly);
+        assert!(!Arc::ptr_eq(&a.lease, &b.lease));
+        assert_ne!(
+            a.provider.kx_groups.len(),
+            b.provider.kx_groups.len(),
+            "a classical-only set offers one group; the default offers more"
+        );
     }
 }
