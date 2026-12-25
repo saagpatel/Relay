@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Relay: bad nights</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --page: #f7f7f4; --card: #ffffff; --text: #1d2023; --quiet: #565d63; --line: #c9ced2;
+  --identical: #2f7d4f; --clear-error: #6f8797; --unsure: #b07a00; --red: #c4261d; --missing: transparent; --focus: #1756c0;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #14171a; --card: #1e2327; --text: #eceeef; --quiet: #a9b1b7; --line: #3c444a;
+    --identical: #4fae78; --clear-error: #7d97a8; --unsure: #e0a92e; --red: #ff6a5c; --focus: #8ab8ff;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0 auto; max-width: 64rem; padding: 1.5rem 1rem 0; background: var(--page); color: var(--text); font: 1rem/1.5 system-ui, sans-serif; }
+h1 { font-size: 1.5rem; margin: 0 0 .25rem; }
+p { margin: .25rem 0; }
+.quiet { color: var(--quiet); }
+ul { list-style: none; margin: 1rem 0; padding: 0; display: flex; flex-wrap: wrap; gap: .25rem 1.25rem; }
+li { display: flex; align-items: center; gap: .4rem; }
+#grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(18px, 1fr)); gap: 3px; margin: 1rem 0; }
+/* The panel at the bottom must not cover the window in focus. */
+.w { scroll-margin: 1rem 0 60vh; aspect-ratio: 1; border: 0; border-radius: 3px; padding: 0; background: var(--c); }
+button.w { cursor: pointer; }
+li .w { width: 1rem; }
+.identical { --c: var(--identical); }
+.clear-error { --c: var(--clear-error); }
+.delivered-sender-unsure { --c: var(--unsure); }
+/* Red nights also carry a cross, so they do not depend on color alone. */
+.red { background: linear-gradient(45deg, transparent 43%, var(--page) 43% 57%, transparent 57%), linear-gradient(-45deg, transparent 43%, var(--page) 43% 57%, transparent 57%), var(--red); }
+.missing { background: none; border: 1px dashed var(--quiet); }
+.w:focus-visible, .w[aria-pressed="true"] { outline: 3px solid var(--focus); outline-offset: 1px; }
+#reds button { font: inherit; color: var(--red); background: none; border: 1px solid currentColor; border-radius: 4px; padding: .1rem .5rem; cursor: pointer; }
+#detail { position: sticky; bottom: 0; max-height: 55vh; overflow: auto; background: var(--card); border: 1px solid var(--line); border-bottom: 0; border-radius: 8px 8px 0 0; padding: .75rem 1rem; }
+h2 { font-size: 1.1rem; margin: 0 0 .25rem; }
+dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .1rem 1rem; margin: 0; }
+dt { color: var(--quiet); }
+dd { margin: 0; overflow-wrap: anywhere; }
+code { display: block; overflow-x: auto; white-space: nowrap; font: .875rem/1.6 ui-monospace, Menlo, monospace; }
+</style>
+</head>
+<body>
+<h1>Relay: bad nights</h1>
+<p>__SUMMARY__</p>
+<p>Each window is one transfer through the relay. Its seed decides what the network does to it: nothing, a delay, or a fault. Choose one to see what happened. Arrow keys move between windows.</p>
+<p class="quiet">Not tried: direct connections, and faults before the transfer starts. A clear error only means that a real fault hit the night and nothing wrong was left behind; another failure in the same night can hide in it.<span id="idle"></span></p>
+<ul id="legend"></ul>
+<p id="reds"></p>
+<div id="grid" role="group" aria-label="Nights in seed order"></div>
+<section id="detail" aria-live="polite"><p>No night chosen yet.</p></section>
+<script id="data" type="application/json">__DATA__</script>
+<script>
+const { first, nights, rows } = JSON.parse(document.getElementById("data").textContent);
+const names = {
+  "identical": "every file identical", "clear-error": "a clear error, nothing wrong left behind",
+  "delivered-sender-unsure": "delivered, sender unsure", "hang": "a side hung", "corrupt": "a wrong file",
+  "half-file": "a half file left behind", "false-sent": "a side said done, wrongly",
+  "false-error": "a failure that nothing explains",
+  "never-ran": "could not start", "crashed": "crashed",
+};
+const bySeed = new Map(rows.map((r) => [r.seed, r]));
+const grid = document.getElementById("grid"), detail = document.getElementById("detail");
+const make = (tag, text, cls) => { const e = document.createElement(tag); if (text) e.textContent = text; if (cls) e.className = cls; return e; };
+// "s2r#12:delay200" in words. Message 0 is the first one in its direction.
+const words = (fault) => {
+  const [, way, message, kind, ms] = fault.match(/^(s2r|r2s)#(\d+):([a-z]+)(\d*)$/);
+  const what = { cut: "network cut at", drop: "lost:", dup: "sent twice:", delay: `${ms} ms late:`, silence: "silence from" }[kind];
+  return `${what} message ${message} from the ${way === "s2r" ? "sender" : "receiver"}`;
+};
+const list = (faults) => faults.map(words).join("; ") || "nothing";
+const look = (row) => "w " + (!row ? "missing" : row.red ? "red" : row.verdict);
+const windows = [];
+let chosen = null;
+
+function choose(seed) {
+  const row = bySeed.get(seed), button = windows.find((w) => w.dataset.seed === String(seed));
+  if (chosen) { chosen.setAttribute("aria-pressed", "false"); }
+  windows.forEach((w) => { w.tabIndex = -1; });
+  chosen = button; button.tabIndex = 0; button.setAttribute("aria-pressed", "true");
+  const facts = make("dl");
+  const fact = (name, value, tag) => { const dd = make("dd"); dd.append(make(tag || "span", value)); facts.append(make("dt", name), dd); };
+  fact("Files", `${row.files} of ${row.kib} KiB`);
+  fact("Planned", list(row.schedule.split(" ").filter((f) => f.includes("#"))));
+  fact("Happened", list(row.applied));
+  fact("Sender", row.sender);
+  fact("Receiver", row.receiver);
+  fact("Took", `${(row.ms / 1000).toFixed(1)} s`);
+  fact("Replay", `cd client/src-tauri && cargo run --example storm -- night --seed ${seed} --idle-secs ${row.idle} --deadline-secs ${row.deadline}`, "code");
+  detail.replaceChildren(make("h2", `Seed ${seed}: ${names[row.verdict]}${row.red ? " (red)" : ""}`), facts);
+}
+
+for (let seed = first; seed < first + nights; seed++) {
+  const row = bySeed.get(seed);
+  const w = make(row ? "button" : "span", "", look(row));
+  if (row) {
+    w.dataset.seed = seed; w.tabIndex = windows.length ? -1 : 0;
+    w.setAttribute("aria-label", `Seed ${seed}: ${names[row.verdict]}${row.red ? ", red" : ""}`);
+    w.setAttribute("aria-pressed", "false");
+    windows.push(w);
+  } else { w.title = `Seed ${seed} did not run`; }
+  grid.append(w);
+}
+grid.addEventListener("click", (e) => { const w = e.target.closest("button"); if (w) choose(Number(w.dataset.seed)); });
+grid.addEventListener("keydown", (e) => {
+  const at = windows.indexOf(document.activeElement);
+  const columns = getComputedStyle(grid).gridTemplateColumns.split(" ").length;
+  const step = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -columns, ArrowDown: columns, Home: -at, End: windows.length - 1 - at }[e.key];
+  if (at < 0 || step === undefined) return;
+  e.preventDefault();
+  const next = windows[at + step];
+  if (next) { windows[at].tabIndex = -1; next.tabIndex = 0; next.focus(); }
+});
+
+if (rows.length && rows[0].idle < 30) document.getElementById("idle").textContent = ` The limits for silence were shorter than in the app: ${rows[0].idle} seconds where it waits 30.`;
+
+const count = (label) => rows.filter((r) => r.verdict === label).length;
+const legend = document.getElementById("legend");
+const entry = (cls, text) => { const li = make("li"); li.append(make("span", "", cls), make("span", text)); legend.append(li); };
+for (const label of ["identical", "clear-error", "delivered-sender-unsure"]) entry("w " + label, `${count(label)} ${names[label]}`);
+const red = rows.filter((r) => r.red);
+entry("w red", `${red.length} red`);
+if (rows.length < nights) entry("w missing", `${nights - rows.length} did not run`);
+if (red.length) {
+  const reds = document.getElementById("reds");
+  reds.append("Red nights: ");
+  for (const r of red) { const b = make("button", `${r.seed} ${r.verdict}`); b.addEventListener("click", () => choose(r.seed)); reds.append(b, " "); }
+}
+</script>
+</body>
+</html>

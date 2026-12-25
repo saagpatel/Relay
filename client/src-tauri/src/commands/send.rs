@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
@@ -9,8 +9,9 @@ use crate::crypto::spake::KeyExchange;
 use crate::network::homes::{in_another_home, OwnEnd};
 use crate::network::lock::{KeyLock, KxPolicy};
 use crate::network::relay::RelayStream;
+use crate::network::secure::within_idle_limit;
 use crate::network::signaling::{RelaySignal, SignalingClient};
-use crate::network::transport::Transport;
+use crate::network::transport::{Route, Transport};
 use crate::protocol::messages::FileInfo;
 use crate::transfer::code::TransferCode;
 use crate::transfer::progress::ProgressEvent;
@@ -38,13 +39,13 @@ pub struct SendStarted {
 
 /// Start a send operation: generate code, connect to signaling, exchange keys, transfer.
 #[tauri::command]
-pub async fn start_send(
-    app: AppHandle,
+pub async fn start_send<R: Runtime>(
+    app: AppHandle<R>,
     file_paths: Vec<String>,
     signal_server_url: Option<String>,
 ) -> Result<SendStarted, String> {
     // Read once: this transfer keeps the rule it starts with.
-    let require_post_quantum = get_require_post_quantum(app.clone());
+    let require_post_quantum = get_require_post_quantum(app.clone()).await;
     let input_paths: Vec<PathBuf> = file_paths.into_iter().map(PathBuf::from).collect();
 
     // Validate paths exist
@@ -57,7 +58,7 @@ pub async fn start_send(
     // Set up our end (OS-assigned port)
     let server_url = signal_server_url.unwrap_or_else(|| DEFAULT_SIGNAL_URL.into());
     let policy = KxPolicy::require_post_quantum(require_post_quantum);
-    let own_end = OwnEnd::open(get_connect_homes(app.clone()), &server_url, policy)
+    let own_end = OwnEnd::open(get_connect_homes(app.clone()).await, &server_url, policy)
         .await
         .map_err(|e| e.to_string())?;
     let local_addr = own_end.local_addr().map_err(|e| e.to_string())?;
@@ -112,20 +113,22 @@ pub async fn start_send(
         let _cleanup_guard =
             crate::commands::transfer::SessionCleanupGuard::new(store, None, cleanup_id.clone());
         let cancel_wait = cancel_token.clone();
-        let result = tokio::select! {
-            _ = cancel_wait.cancelled() => Err(crate::error::AppError::Cancelled),
-            result = run_send_with_signaling(
-                input_paths, own_end, &code_clone,
-                signaling, (cleanup_id.clone(), progress_tx.clone()), cancel_token,
-            ) => result,
-        };
+        let transfer = run_send_with_signaling(
+            input_paths,
+            own_end,
+            &code_clone,
+            signaling,
+            (cleanup_id.clone(), progress_tx.clone()),
+            cancel_token,
+        );
+        let result = crate::commands::transfer::until_cancelled(cancel_wait, transfer).await;
 
         match result {
             Ok(()) => {
                 info!("send pipeline completed successfully");
             }
             Err(e) => {
-                error!("send pipeline failed: {e}");
+                error!("send pipeline failed: {}", e.kind());
                 app_handle2
                     .emit(
                         "transfer:progress",
@@ -164,9 +167,33 @@ pub async fn run_send_with_signaling(
     input_paths: Vec<PathBuf>,
     own_end: impl Into<OwnEnd>,
     code: &str,
+    signaling: SignalingClient,
+    progress: (String, mpsc::UnboundedSender<ProgressEvent>),
+    cancel: tokio_util::sync::CancellationToken,
+) -> Result<(), crate::error::AppError> {
+    run_send_with_route(
+        input_paths,
+        own_end,
+        code,
+        signaling,
+        progress,
+        cancel,
+        Route::Auto,
+    )
+    .await
+}
+
+/// `run_send_with_signaling` with an explicit route; `Route::RelayOnly`
+/// goes to the relay without waiting for a direct connection.
+#[doc(hidden)]
+pub async fn run_send_with_route(
+    input_paths: Vec<PathBuf>,
+    own_end: impl Into<OwnEnd>,
+    code: &str,
     mut signaling: SignalingClient,
     progress: (String, mpsc::UnboundedSender<ProgressEvent>),
     cancel: tokio_util::sync::CancellationToken,
+    route: Route,
 ) -> Result<(), crate::error::AppError> {
     let (session_id, progress_tx) = progress;
     progress_tx
@@ -179,14 +206,19 @@ pub async fn run_send_with_signaling(
     // 1-2. Already connected and registered by start_send (nameplate allocated).
 
     // 3. Wait for receiver to join
-    let _peer_info = signaling.wait_for_peer().await?;
+    let _peer_info = tokio::select! {
+        peer = signaling.wait_for_peer() => peer?,
+        // Nobody to tell. Leave at once, so that the code is free again.
+        _ = cancel.cancelled() => return Err(crate::error::AppError::Cancelled),
+    };
     info!("send: peer discovered via signaling server");
 
-    // 4. SPAKE2 key exchange
+    // 4. SPAKE2 key exchange. Both programs are there now, so from here on a
+    // silent network ends the attempt.
     let key_exchange = KeyExchange::new(code);
     let outbound = key_exchange.outbound_message().to_vec();
     let (peer_spake2, endpoint) = tokio::join!(
-        signaling.exchange_spake2(&outbound),
+        within_idle_limit(signaling.exchange_spake2(&outbound)),
         own_end.into().into_endpoint()
     );
     let (peer_spake2, (quic, our_address)) = (peer_spake2?, endpoint?);
@@ -195,9 +227,12 @@ pub async fn run_send_with_signaling(
 
     // 5. Exchange cert fingerprints (encrypted with SPAKE2 key), and the outside
     // addresses if this side has one to tell
-    let (peer_fingerprint, their_address) = signaling
-        .confirm(&quic.cert_fingerprint(), &encryption_key, our_address)
-        .await?;
+    let (peer_fingerprint, their_address) = within_idle_limit(signaling.confirm(
+        &quic.cert_fingerprint(),
+        &encryption_key,
+        our_address,
+    ))
+    .await?;
     // Only the receiver whose certificate we just confirmed may connect.
     quic.pin_peer(peer_fingerprint)?;
     info!("send: cert fingerprint exchange complete");
@@ -208,7 +243,11 @@ pub async fn run_send_with_signaling(
         SENDER_QUIC_TIMEOUT.as_secs()
     );
 
-    let accept = tokio::time::timeout(SENDER_QUIC_TIMEOUT, async {
+    let direct_wait = match route {
+        Route::Auto => SENDER_QUIC_TIMEOUT,
+        Route::RelayOnly => std::time::Duration::ZERO,
+    };
+    let accept = tokio::time::timeout(direct_wait, async {
         match in_another_home(their_address, our_address) {
             Some(peer) => {
                 info!("send: the receiver is in another home");
@@ -228,7 +267,7 @@ pub async fn run_send_with_signaling(
                 let direct = match result {
                     Ok(Ok(connected)) => Some(connected),
                     Ok(Err(e)) => {
-                        warn!("send: QUIC accept failed: {e}");
+                        warn!("send: QUIC accept failed: {}", e.kind());
                         None
                     }
                     Err(_) => {

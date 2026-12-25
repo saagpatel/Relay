@@ -4,12 +4,15 @@
 
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Manager, Runtime};
 
 const FILE: &str = "connect-homes";
 const ON: &[u8] = b"on";
+
+/// The folder of the setting, which the app is given once when it starts.
+pub struct SettingFolder(pub PathBuf);
 
 /// Only if the file has exactly this word in it.
 fn is_on(folder: &Path) -> bool {
@@ -25,17 +28,25 @@ fn switch(folder: &Path, on: bool) -> io::Result<()> {
     file.sync_all()
 }
 
-/// The setting for a transfer that starts now.
+/// The setting for a transfer that starts now. Like the lock rule it is read beside the window
+/// and the transfers that are running, which a slow disk must not hold up.
 #[tauri::command]
-pub fn get_connect_homes(app: AppHandle) -> bool {
-    let folder = app.path().app_data_dir();
-    folder.is_ok_and(|folder| is_on(&folder))
+pub async fn get_connect_homes<R: Runtime>(app: AppHandle<R>) -> bool {
+    let Some(folder) = app.try_state::<SettingFolder>().map(|f| f.0.clone()) else {
+        return false;
+    };
+    let look = tauri::async_runtime::spawn_blocking(move || is_on(&folder));
+    look.await.unwrap_or(false)
 }
 
 #[tauri::command]
-pub fn set_connect_homes(app: AppHandle, on: bool) -> Result<(), String> {
-    let folder = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    switch(&folder, on).map_err(|e| e.to_string())
+pub async fn set_connect_homes<R: Runtime>(app: AppHandle<R>, on: bool) -> Result<(), String> {
+    let folder = app.try_state::<SettingFolder>().map(|f| f.0.clone());
+    let folder = folder.ok_or("the folder for settings was not found")?;
+    tauri::async_runtime::spawn_blocking(move || switch(&folder, on))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

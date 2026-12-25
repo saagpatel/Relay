@@ -4,6 +4,8 @@
 //
 // An older peer is Relay's own endpoint restricted to X25519
 // (`KxPolicy::ClassicalOnly`). Needs the Go signaling server.
+//
+// The last tests cancel start_send and start_receive while the other side is silent.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -11,8 +13,15 @@ use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use relay_lib::commands::receive::run_receive_with_signaling;
-use relay_lib::commands::send::run_send_with_signaling;
+use futures_util::future::join_all;
+use futures_util::{Stream, StreamExt};
+use relay_lib::commands::connect_homes::{set_connect_homes, SettingFolder};
+use relay_lib::commands::lock_rule::{
+    get_require_post_quantum, set_require_post_quantum, RuleFolder,
+};
+use relay_lib::commands::receive::{run_receive_with_signaling, start_receive};
+use relay_lib::commands::send::{run_send_with_signaling, start_send};
+use relay_lib::commands::transfer::{cancel_transfer, create_stores, SessionStore};
 use relay_lib::crypto::spake::KeyExchange;
 use relay_lib::error::AppError;
 use relay_lib::network::lock::{KeyLock, KxPolicy};
@@ -23,7 +32,10 @@ use relay_lib::transfer::code::TransferCode;
 use relay_lib::transfer::progress::ProgressEvent;
 use relay_lib::transfer::receiver::run_receive;
 use sha2::{Digest, Sha256};
+use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime};
+use tauri::{Listener, Manager};
 use tokio::sync::{mpsc, oneshot};
+use tokio_tungstenite::tungstenite;
 use tokio_util::sync::CancellationToken;
 
 fn server_binary() -> PathBuf {
@@ -551,4 +563,316 @@ async fn receiver_leaves_signaling_before_it_connects() {
         sha256_hex(&photo),
         sha256_hex(&recv_dir.path().join("photo.jpg"))
     );
+}
+
+/// Relay without its window: the real commands, with a temporary folder in place of the home folder.
+struct Relay {
+    app: tauri::App<MockRuntime>,
+    events: mpsc::UnboundedReceiver<serde_json::Value>,
+    folder: tempfile::TempDir,
+}
+
+impl Relay {
+    /// The rule is stored as the settings do it. The commands get no word of it.
+    async fn with_stored_rule(required: bool) -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        let (sessions, accepts) = create_stores();
+        let app = mock_builder()
+            .manage(sessions)
+            .manage(accepts)
+            .manage(RuleFolder(folder.path().into()))
+            .manage(SettingFolder(folder.path().join("settings")))
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        set_require_post_quantum(app.handle().clone(), required)
+            .await
+            .unwrap();
+        let stored = folder.path().join(".relay-require-post-quantum");
+        assert_eq!(stored.exists(), required);
+        let (tx, events) = mpsc::unbounded_channel();
+        app.listen_any("transfer:progress", move |event| {
+            let _ = tx.send(serde_json::from_str(event.payload()).unwrap());
+        });
+        Self {
+            app,
+            events,
+            folder,
+        }
+    }
+
+    async fn between_homes(on: bool) -> Self {
+        let relay = Self::with_stored_rule(false).await;
+        let app = relay.app.handle().clone();
+        set_connect_homes(app, on).await.unwrap();
+        relay
+    }
+
+    /// What the window hears first: the connection, or the error.
+    async fn connection_or_error(&mut self) -> String {
+        let heard = async {
+            loop {
+                let event = self.events.recv().await.unwrap();
+                match event["type"].as_str().unwrap() {
+                    "connectionTypeChanged" => {
+                        return format!("{} {}", event["connection_type"], event["lock"])
+                    }
+                    "error" => return event["message"].as_str().unwrap().to_string(),
+                    _ => {}
+                }
+            }
+        };
+        let heard = tokio::time::timeout(Duration::from_secs(60), heard).await;
+        heard.expect("neither a connection nor an error")
+    }
+}
+
+#[tokio::test]
+async fn without_a_home_folder_the_lock_is_required() {
+    let app = mock_builder().build(mock_context(noop_assets())).unwrap();
+    assert!(get_require_post_quantum(app.handle().clone()).await);
+    let changed = set_require_post_quantum(app.handle().clone(), false).await;
+    assert!(changed.unwrap_err().contains(".relay-require-post-quantum"));
+}
+
+/// With a peer that knows only the older lock: whether the rule is stored, and what follows.
+fn stored_rule_cases() -> [(bool, String); 2] {
+    [
+        (false, r#""direct" "classical""#.to_string()),
+        (true, AppError::PostQuantumRequired.to_string()),
+    ]
+}
+
+#[tokio::test]
+async fn start_send_follows_the_stored_rule() {
+    for (required, expected) in stored_rule_cases() {
+        let server = TestServer::start();
+        let mut relay = Relay::with_stored_rule(required).await;
+        let photo = relay.folder.path().join("photo.jpg");
+        std::fs::write(&photo, photo_bytes(1024)).unwrap();
+        let started = start_send(
+            relay.app.handle().clone(),
+            vec![photo.display().to_string()],
+            Some(server.url.clone()),
+        )
+        .await
+        .unwrap();
+
+        // An older receiver, driven by hand: start_send registers the address of this
+        // computer in its network, and a direct connection must not depend on that one.
+        let mut signaling = SignalingClient::connect(&server.url, &started.code)
+            .await
+            .unwrap();
+        signaling.register("receiver", None).await.unwrap();
+        signaling.wait_for_peer().await.unwrap();
+        let kx = KeyExchange::new(&started.code);
+        let outbound = kx.outbound_message().to_vec();
+        let theirs = signaling.exchange_spake2(&outbound).await.unwrap();
+        let key = kx.finish(&theirs).unwrap();
+        let quic = QuicEndpoint::with_policy(0, KxPolicy::ClassicalOnly)
+            .await
+            .unwrap();
+        let sender = signaling
+            .exchange_cert_fingerprint(&quic.cert_fingerprint(), &key)
+            .await
+            .unwrap();
+        let address = SocketAddr::from(([127, 0, 0, 1], started.port));
+        let connection = quic.connect_with_lock(address, sender).await;
+        assert_eq!(connection.is_err(), required);
+        if required {
+            // As an older copy does when the direct connection fails. It gets no relay.
+            assert!(signaling.request_relay().await.is_err());
+        }
+        assert_eq!(relay.connection_or_error().await, expected);
+    }
+}
+
+#[tokio::test]
+async fn start_receive_follows_the_stored_rule() {
+    for (required, expected) in stored_rule_cases() {
+        let server = TestServer::start();
+        let mut relay = Relay::with_stored_rule(required).await;
+        let photo = relay.folder.path().join("photo.jpg");
+        std::fs::write(&photo, photo_bytes(1024)).unwrap();
+
+        let quic = QuicEndpoint::with_policy(0, KxPolicy::ClassicalOnly)
+            .await
+            .unwrap();
+        let address = format!("127.0.0.1:{}", quic.local_addr().unwrap().port());
+        let mut signaling = SignalingClient::allocate(&server.url).await.unwrap();
+        signaling
+            .register("sender", Some(address.parse().unwrap()))
+            .await
+            .unwrap();
+        let nameplate = signaling.wait_for_allocation().await.unwrap();
+        let code = TransferCode::generate(nameplate).to_code_string();
+        let (events, _events) = mpsc::unbounded_channel();
+        let older_code = code.clone();
+        let older = tokio::spawn(async move {
+            run_send_with_signaling(
+                vec![photo],
+                quic,
+                &older_code,
+                signaling,
+                ("older".into(), events),
+                CancellationToken::new(),
+            )
+            .await
+        });
+
+        start_receive(
+            relay.app.handle().clone(),
+            code,
+            relay.folder.path().join("received").display().to_string(),
+            Some(server.url.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(relay.connection_or_error().await, expected);
+        older.abort();
+    }
+}
+
+/// The other side, by hand: it takes part until a message of the kind `last` comes, and says
+/// nothing from then on. The command waits for its answer now, as long as this is kept.
+async fn silent_from(
+    last: &str,
+    mut signaling: SignalingClient,
+    code: &str,
+    quic: &QuicEndpoint,
+) -> impl Stream<Item = tungstenite::Result<tungstenite::Message>> {
+    if last != "spake2" {
+        let kx = KeyExchange::new(code);
+        let outbound = kx.outbound_message().to_vec();
+        let key = kx
+            .finish(&signaling.exchange_spake2(&outbound).await.unwrap())
+            .unwrap();
+        if last != "cert_fingerprint" {
+            let ours = quic.cert_fingerprint();
+            let theirs = signaling.exchange_cert_fingerprint(&ours, &key).await;
+            quic.pin_peer(theirs.unwrap()).unwrap();
+        }
+    }
+    let mut ws = signaling.into_ws();
+    // The other steps are not on this connection.
+    let mut waits = matches!(last, "spake2" | "cert_fingerprint" | "relay_request");
+    while waits {
+        let message = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        let message: serde_json::Value = serde_json::from_str(&message).unwrap();
+        waits = message["type"] != last;
+    }
+    ws
+}
+
+/// The person cancels. `None` if the command then ends, says so and forgets the transfer.
+/// Each wait that is tested here would go on for longer or end in another error.
+async fn stuck_after_cancel(stage: &str, relay: &mut Relay, id: String) -> Option<String> {
+    let app = relay.app.handle().clone();
+    cancel_transfer(app.clone(), id.clone()).await.unwrap();
+    let ended = async {
+        let told = relay.connection_or_error().await;
+        while app.state::<SessionStore>().lock().await.contains_key(&id) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        told
+    };
+    match tokio::time::timeout(Duration::from_secs(15), ended).await {
+        Ok(told) if told == AppError::Cancelled.to_string() => None,
+        ended => Some(format!("{stage}: {ended:?}")),
+    }
+}
+
+/// Each step without and with "Try direct connections between homes". Nobody answers the question
+/// for the outside address here, so with it the command first waits for that as well.
+fn with_and_without_homes<'a>(steps: &'a [&'a str]) -> impl Iterator<Item = (&'a str, bool)> {
+    let both = |&step| [(step, false), (step, true)];
+    steps.iter().flat_map(both)
+}
+
+/// The receiver has joined and then says nothing more, at each step before the transfer.
+#[tokio::test]
+async fn start_send_ends_when_a_person_cancels_and_the_other_side_is_silent() {
+    let server = TestServer::start();
+    let steps = ["spake2", "cert_fingerprint", "relay_request"];
+    let stages = with_and_without_homes(&steps).map(async |(stage, homes)| {
+        let mut relay = Relay::between_homes(homes).await;
+        let photo = relay.folder.path().join("photo.jpg");
+        std::fs::write(&photo, photo_bytes(1024)).unwrap();
+        let app = relay.app.handle().clone();
+        let paths = vec![photo.display().to_string()];
+        let url = Some(server.url.clone());
+        let started = start_send(app, paths, url).await.unwrap();
+
+        let mut signaling = SignalingClient::connect(&server.url, &started.code)
+            .await
+            .unwrap();
+        signaling.register("receiver", None).await.unwrap();
+        signaling.wait_for_peer().await.unwrap();
+        // It never connects, so the sender asks for the relay after ten seconds.
+        let quic = QuicEndpoint::new(0).await.unwrap();
+        let _silent = silent_from(stage, signaling, &started.code, &quic).await;
+        stuck_after_cancel(&format!("{stage} {homes}"), &mut relay, started.session_id).await
+    });
+    let stuck: Vec<String> = join_all(stages).await.into_iter().flatten().collect();
+    assert!(stuck.is_empty(), "{stuck:#?}");
+}
+
+/// The sender is there and then says nothing more, at each step before the transfer.
+#[tokio::test]
+async fn start_receive_ends_when_a_person_cancels_and_the_other_side_is_silent() {
+    let server = TestServer::start();
+    let steps = [
+        "spake2",
+        "cert_fingerprint",
+        "connection",
+        "relay_request",
+        "stream",
+    ];
+    let stages = with_and_without_homes(&steps).map(async |(stage, homes)| {
+        let mut relay = Relay::between_homes(homes).await;
+        let quic = QuicEndpoint::new(0).await.unwrap();
+        // An address that takes everything and never answers, but for the last step.
+        let nobody = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = match stage {
+            "stream" => quic.local_addr().unwrap().port(),
+            _ => nobody.local_addr().unwrap().port(),
+        };
+        let mut signaling = SignalingClient::allocate(&server.url).await.unwrap();
+        let address = SocketAddr::from(([127, 0, 0, 1], port));
+        signaling.register("sender", Some(address)).await.unwrap();
+        let nameplate = signaling.wait_for_allocation().await.unwrap();
+        let code = TransferCode::generate(nameplate).to_code_string();
+
+        let app = relay.app.handle().clone();
+        let into = relay.folder.path().join("received").display().to_string();
+        let url = Some(server.url.clone());
+        let id = start_receive(app, code.clone(), into, url).await.unwrap();
+        signaling.wait_for_peer().await.unwrap();
+        let _silent = silent_from(stage, signaling, &code, &quic).await;
+        let mut _connection = None;
+        if stage == "connection" {
+            nobody.recv_from(&mut [0; 2048]).await.unwrap();
+        } else if stage == "stream" {
+            _connection = Some(quic.accept_peer_with_lock().await.unwrap());
+            let connected = relay.connection_or_error().await;
+            assert!(connected.contains("direct"), "{connected}");
+        }
+        stuck_after_cancel(&format!("{stage} {homes}"), &mut relay, id).await
+    });
+    let stuck: Vec<String> = join_all(stages).await.into_iter().flatten().collect();
+    assert!(stuck.is_empty(), "{stuck:#?}");
+}
+
+/// Something takes the connection and never answers, before there is any other side.
+#[tokio::test]
+async fn start_receive_ends_when_a_person_cancels_and_the_server_is_silent() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let mut relay = Relay::with_stored_rule(false).await;
+    let app = relay.app.handle().clone();
+    let into = relay.folder.path().display().to_string();
+    let id = start_receive(app, "7-guitar-tiger".into(), into, Some(url))
+        .await
+        .unwrap();
+    let _silent = listener.accept().await.unwrap();
+    assert_eq!(stuck_after_cancel("server", &mut relay, id).await, None);
 }
