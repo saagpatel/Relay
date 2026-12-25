@@ -22,12 +22,19 @@ func main() {
 	sessionTTL := flag.Duration("session-ttl", cfg.SessionTTL, "session time-to-live")
 	relayRateLimit := flag.Int64("relay-rate-limit", cfg.RelayRateLimit, "relay rate limit in bytes/sec (default 10 MB/s)")
 	stunAddr := flag.String("stun-addr", cfg.StunAddr, "UDP address that tells clients their outside address, for example 192.0.2.7:3478, or several with commas (default off)")
+	trusted := flag.String("trusted-proxies", cfg.TrustedProxies, "reverse proxies whose X-Forwarded-For is believed, as addresses or networks with commas, for example 127.0.0.1,::1 (default none)")
 	flag.Parse()
 	if err := (serverConfig{Addr: *addr, MaxSessions: *maxSessions, SessionTTL: *sessionTTL, RelayRateLimit: *relayRateLimit}).validate(); err != nil {
 		log.Fatalf("server configuration error: %v", err)
 	}
 
+	proxies, err := parseTrustedProxies(*trusted)
+	if err != nil {
+		log.Fatalf("trusted proxies (RELAY_TRUSTED_PROXIES) failed: %v", err)
+	}
+
 	srv := NewServer(*maxSessions, *sessionTTL, *relayRateLimit)
+	srv.proxies = proxies
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

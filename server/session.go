@@ -34,6 +34,9 @@ type Peer struct {
 	writeMu   sync.Mutex
 	closeOnce sync.Once
 	doneOnce  sync.Once
+
+	// Forwarded is where a trusted proxy says this peer is, else nil.
+	Forwarded *PeerInfo
 }
 
 // WriteJSON sends a JSON message to the peer, safe for concurrent use.
