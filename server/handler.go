@@ -80,6 +80,8 @@ func (s *Server) WebSocketHandler(w http.ResponseWriter, r *http.Request) {
 		Role: reg.Role,
 		Info: reg.PeerInfo,
 		Done: make(chan struct{}),
+
+		Forwarded: s.forwardedInfo(r),
 	}
 
 	var sess *Session
@@ -208,6 +210,9 @@ func (s *Server) notifyPeersJoined(sess *Session) {
 // buildPeerInfo merges the peer's registered info (local_ip, local_port)
 // with the detected public IP from the WebSocket connection.
 func buildPeerInfo(p *Peer) *PeerInfo {
+	if p.Forwarded != nil {
+		return forwardedPeerInfo(p)
+	}
 	detected := peerInfoFromConn(p.Conn)
 
 	if p.Info == nil {

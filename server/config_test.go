@@ -12,6 +12,7 @@ func TestLoadConfigFromEnvDefaults(t *testing.T) {
 	t.Setenv("RELAY_SESSION_TTL", "")
 	t.Setenv("RELAY_RATE_LIMIT", "")
 	t.Setenv("RELAY_STUN_ADDR", "")
+	t.Setenv("RELAY_TRUSTED_PROXIES", "")
 
 	cfg, err := loadConfigFromEnv()
 	if err != nil {
@@ -30,6 +31,9 @@ func TestLoadConfigFromEnvDefaults(t *testing.T) {
 	if cfg.RelayRateLimit != 10*1024*1024 {
 		t.Fatalf("expected default relay limit, got %d", cfg.RelayRateLimit)
 	}
+	if cfg.TrustedProxies != "" {
+		t.Fatalf("expected no trusted proxies, got %q", cfg.TrustedProxies)
+	}
 	if cfg.StunAddr != "" {
 		t.Fatalf("expected the address responder to be off, got %q", cfg.StunAddr)
 	}
@@ -41,6 +45,7 @@ func TestLoadConfigFromEnvOverrides(t *testing.T) {
 	t.Setenv("RELAY_SESSION_TTL", "45m")
 	t.Setenv("RELAY_RATE_LIMIT", "2048")
 	t.Setenv("RELAY_STUN_ADDR", "192.0.2.7:3478")
+	t.Setenv("RELAY_TRUSTED_PROXIES", "127.0.0.1")
 
 	cfg, err := loadConfigFromEnv()
 	if err != nil {
@@ -58,6 +63,9 @@ func TestLoadConfigFromEnvOverrides(t *testing.T) {
 	}
 	if cfg.RelayRateLimit != 2048 {
 		t.Fatalf("expected env relay limit, got %d", cfg.RelayRateLimit)
+	}
+	if cfg.TrustedProxies != "127.0.0.1" {
+		t.Fatalf("expected env trusted proxies, got %q", cfg.TrustedProxies)
 	}
 	if cfg.StunAddr != "192.0.2.7:3478" {
 		t.Fatalf("expected env address responder, got %q", cfg.StunAddr)
