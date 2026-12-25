@@ -3,7 +3,8 @@ import { transfer, setTransfer, resetTransfer, addSpeedDataPoint } from "./store
 import { settings, applyTheme } from "./stores/settings";
 import { acceptTransfer, onTransferProgress, cancelTransfer, type ProgressEvent } from "./lib/tauri-bridge";
 import { open } from "@tauri-apps/plugin-dialog";
-import { phaseForState } from "./lib/phase-transition.mjs";
+import { eventFate, phaseForState } from "./lib/phase-transition.mjs";
+import { declineOffer } from "./lib/decline-offer.mjs";
 import { escapeAction } from "./lib/escape-action.mjs";
 import { earlyEvents } from "./lib/start-session.mjs";
 import SendView from "./components/SendView";
@@ -139,15 +140,14 @@ export default function App() {
       // Escape: cancel the transfer, decline the offer, or go back
       if (escape !== "none" && !e.repeat) {
         e.preventDefault();
-        if (transfer.sessionId) {
-          try {
-            if (escape === "cancel") await cancelTransfer(transfer.sessionId);
-            if (escape === "decline") await acceptTransfer(transfer.sessionId, false);
-          } catch (err) {
-            console.warn("Telling the other side failed:", err);
-          }
+        const sessionId = transfer.sessionId;
+        if (sessionId && escape === "decline") {
+          await declineOffer(sessionId, { answer: acceptTransfer, cancel: cancelTransfer });
+        } else if (sessionId && escape === "cancel") {
+          // Refused only when the session has ended.
+          await cancelTransfer(sessionId).catch(() => undefined);
         }
-        resetTransfer();
+        if (transfer.sessionId === sessionId) resetTransfer();
       }
 
       // Cmd+, / Ctrl+,: Open settings
@@ -172,10 +172,9 @@ export default function App() {
   });
 
   function handleProgressEvent(event: ProgressEvent) {
-    if (!transfer.sessionId || event.session_id !== transfer.sessionId) {
-      earlyEvents.keep(event);
-      return;
-    }
+    const fate = eventFate(transfer.phase, transfer.sessionId, event);
+    if (fate === "keep") earlyEvents.keep(event);
+    if (fate !== "apply") return;
     switch (event.type) {
       case "transferProgress":
         setTransfer("phase", "transferring");

@@ -6,6 +6,7 @@ import { cancelTransfer } from "../lib/tauri-bridge";
 import { formatBytes } from "../lib/format";
 import { useStartGuard } from "../lib/start-guard.mjs";
 import { startSession } from "../lib/start-session.mjs";
+import { declineOffer } from "../lib/decline-offer.mjs";
 import CodeInput from "./CodeInput";
 import FileList from "./FileList";
 
@@ -46,11 +47,22 @@ export default function ReceiveView() {
     );
   }
 
-  async function handleAccept(accept: boolean) {
+  async function handleDecline() {
+    const sessionId = transfer.sessionId;
+    await declineOffer(sessionId, { answer: acceptTransfer, cancel: cancelTransfer });
+    if (transfer.sessionId === sessionId) resetTransfer();
+  }
+
+  // An offer takes one answer. A second click is not an error.
+  let accepted = "";
+  async function handleAccept() {
+    const sessionId = transfer.sessionId;
+    if (accepted === sessionId) return;
+    accepted = sessionId;
     try {
-      await acceptTransfer(transfer.sessionId, accept);
-      if (!accept) resetTransfer();
+      await acceptTransfer(sessionId, true);
     } catch (e) {
+      if (transfer.sessionId !== sessionId) return;
       setTransfer("phase", "error");
       setTransfer("error", String(e));
     }
@@ -121,13 +133,13 @@ export default function ReceiveView() {
           <div class="flex gap-3 justify-center">
             <button
               class="px-6 py-3 bg-[#3b82f6] hover:bg-[#2563eb] rounded-lg font-semibold transition-colors"
-              onClick={() => handleAccept(true)}
+              onClick={handleAccept}
             >
               Accept
             </button>
             <button
               class="px-6 py-3 bg-[#1e1e1e] hover:bg-[#2a2a2a] border border-[#333] rounded-lg transition-colors"
-              onClick={() => handleAccept(false)}
+              onClick={handleDecline}
             >
               Decline
             </button>
