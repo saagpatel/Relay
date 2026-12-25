@@ -20,9 +20,13 @@ async fn the_server_tells_a_socket_its_own_address() {
         .args(["build", "-o", "relay-server", "."])
         .current_dir(&dir)
         .status();
-    assert!(built.unwrap().success());
+    let binary = match built {
+        Ok(status) if status.success() => dir.join("relay-server"),
+        // As the other tests with the server do.
+        _ => std::env::var_os("RELAY_SERVER_BIN").unwrap().into(),
+    };
     let place = format!("127.0.0.1:{}", free_port());
-    let mut server = Command::new(dir.join("relay-server"))
+    let mut server = Command::new(binary)
         .args(["-addr", "127.0.0.1:0", "-stun-addr", &place])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
