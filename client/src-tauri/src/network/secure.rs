@@ -26,9 +26,6 @@ const FRAME_AAD: &[u8] = b"relay/3.0.0 frame";
 /// other side. 30 seconds in the app; tests shorten it.
 const DEFAULT_IDLE_LIMIT: Duration = Duration::from_secs(30);
 
-/// How long a sender waits for a person to press Accept.
-pub const ACCEPT_WAIT: Duration = Duration::from_secs(10 * 60);
-
 static IDLE_LIMIT_MS: AtomicU64 = AtomicU64::new(DEFAULT_IDLE_LIMIT.as_millis() as u64);
 
 /// Change the idle limit for every transfer in this process (tests only).
@@ -58,6 +55,11 @@ pub fn verify_wait(bytes: u64) -> Duration {
 /// has to come from cloud storage first, and it has no way to say so.
 pub fn source_wait() -> Duration {
     idle_limit() * 10
+}
+
+/// How long a sender waits for a person to press Accept: 10 minutes in the app.
+pub fn accept_wait() -> Duration {
+    idle_limit() * 20
 }
 
 /// Run one step with the other side, giving up after the idle limit.
@@ -135,7 +137,8 @@ impl<'a> SecureChannel<'a> {
     }
 
     /// Send one message, giving up after the idle limit: on a dead network a
-    /// full buffer never drains. An error ends the transfer, so a half-written
+    /// full buffer never drains. Neither does it while the receiver's disk takes
+    /// nothing, which looks the same from here. An error ends the transfer, so a half-written
     /// frame is never continued.
     pub async fn send(&mut self, msg: &PeerMessage) -> AppResult<()> {
         let frame = self.sealing.seal(msg)?;

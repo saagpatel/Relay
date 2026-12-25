@@ -12,7 +12,7 @@ use crate::crypto::aes_gcm::ChunkEncryptor;
 use crate::crypto::session_keys::{Role, SessionKeys};
 use crate::error::{AppError, AppResult};
 use crate::network::secure::{
-    idle_limit, verify_wait, SecureChannel, SecureRecv, SecureSend, ACCEPT_WAIT,
+    accept_wait, idle_limit, verify_wait, SecureChannel, SecureRecv, SecureSend,
 };
 use crate::network::transport::Transport;
 use crate::protocol::chunker::FileChunker;
@@ -115,7 +115,11 @@ async fn send_session(
         .await?;
 
     // Wait for accept/decline: a person decides, so this wait is long.
-    let response = channel.recv_within(ACCEPT_WAIT).await?;
+    let response = channel.recv_within(accept_wait()).await;
+    let response = response.map_err(|e| match e {
+        AppError::IdleTimeout(_) => AppError::NoAnswer,
+        e => e,
+    })?;
     match response {
         PeerMessage::FileAccept => {
             info!("sender: peer accepted transfer");
