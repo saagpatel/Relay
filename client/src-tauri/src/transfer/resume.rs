@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
@@ -22,6 +23,23 @@ use crate::protocol::chunker::{FileChunker, CHUNK_SIZE};
 use crate::protocol::messages::{FileInfo, PeerMessage, ResumePoint};
 use crate::protocol::reassembler::{hex, read_all, KeptPart};
 use crate::transfer::unfinished::Unfinished;
+
+/// Milliseconds that the second reading of a file takes longer (tests only).
+static SLOWER: AtomicU64 = AtomicU64::new(0);
+
+/// Make this computer's disk slow for the second reading of a file that went on
+/// from an earlier try.
+#[doc(hidden)]
+pub fn set_slow_second_reading(by: Duration) {
+    SLOWER.store(by.as_millis() as u64, Ordering::SeqCst);
+}
+
+pub(crate) async fn slow_disk() {
+    let by = SLOWER.load(Ordering::SeqCst);
+    if by > 0 {
+        tokio::time::sleep(Duration::from_millis(by)).await;
+    }
+}
 
 /// How often a side that reads its own disk says that it is still there.
 fn still_here_every() -> Duration {

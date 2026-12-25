@@ -213,6 +213,7 @@ impl FileReassembler {
         // Another program could have changed the beginning since it was read. So
         // what counts is what is on the disk now.
         if self.resumed {
+            crate::transfer::resume::slow_disk().await;
             file.seek(SeekFrom::Start(0)).await?;
             let (read, now) = read_all(&mut file, u64::MAX).await?;
             if read != expected_size || now.finalize() != *expected {

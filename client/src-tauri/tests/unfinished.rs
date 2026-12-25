@@ -10,7 +10,7 @@ use relay_lib::error::AppError;
 use relay_lib::network::transport::Transport;
 use relay_lib::protocol::messages::{write_frame, PeerMessage};
 use relay_lib::protocol::version::CURRENT_PROTOCOL_VERSION;
-use relay_lib::transfer::unfinished::manifest_hash;
+use relay_lib::transfer::unfinished::{manifest_hash, Unfinished};
 use tokio_util::sync::CancellationToken;
 
 const KEPT: &str = ".relay-unfinished";
@@ -191,4 +191,16 @@ async fn an_offer_into_the_kept_folder_is_refused() {
         assert!(received.is_err(), "{path}");
         assert!(names(out.path()).is_empty(), "{path}");
     }
+}
+
+/// A disk without second names for a file, like exFAT and FAT. Run by hand with
+/// such a disk: RELAY_TEST_DISK=/Volumes/STICK cargo test -- --ignored
+#[test]
+#[ignore = "needs a disk without hard links"]
+fn nothing_is_kept_on_a_disk_without_second_names() {
+    let disk = std::env::var("RELAY_TEST_DISK").unwrap();
+    let folder = tempfile::tempdir_in(disk).unwrap();
+    let started = Unfinished::start(folder.path(), &[7; 32]);
+    assert!(started.is_err(), "{started:?}");
+    assert!(names(folder.path()).is_empty());
 }

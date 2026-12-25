@@ -300,7 +300,8 @@ async fn send_session(
 /// for each one costs a round trip per file.
 const WINDOW: u32 = 32;
 
-/// Flushing a file of this size can take a while on a slow disk.
+/// Flushing a file of this size, or reading it again, can take a while on a slow
+/// disk.
 const BIG_FILE: u64 = 64 * 1024 * 1024;
 
 /// What the two halves of a transfer tell each other.
@@ -379,6 +380,13 @@ impl Flow {
     }
 }
 
+/// Whether the next file waits until this one is confirmed. `went_on` is the
+/// resume point that this file went on from. A small file that is there as a
+/// whole is a finished one, or read in no time.
+fn waits_behind(went_on: Option<&ResumePoint>, size: u64) -> bool {
+    size >= BIG_FILE || went_on.is_some_and(|point| point.bytes < size)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_files(
     session_id: &str,
@@ -438,6 +446,8 @@ async fn send_files(
                     .ok();
             }
         }
+        let went_on = points.get(&wire_index).filter(|_| taken_up.is_some());
+        let wait_here = waits_behind(went_on, size);
         // A file that starts here has an encryptor of its own: nothing was
         // encrypted before.
         let mut chunker = match taken_up {
@@ -480,10 +490,11 @@ async fn send_files(
             sha256: chunker.finalize(),
         };
         flow.send(channel, &complete).await?;
-        // The receiver flushes the file to its disk now and takes nothing from
-        // the network meanwhile. What went out behind a big one would fill every
-        // buffer on the way, and a relay gives up after ten seconds of that.
-        if file_infos[file_index].size >= BIG_FILE {
+        // The receiver takes nothing from the network while it flushes this file
+        // to its disk, or reads it again after a break. What went out behind it
+        // would fill every buffer on the way, and a relay gives up after ten
+        // seconds of that.
+        if wait_here {
             tokio::select! {
                 confirmed = flow.all_confirmed() => confirmed?,
                 _ = cancel.cancelled() => return Err(AppError::Cancelled),
@@ -551,4 +562,31 @@ async fn read_confirmations(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_next_file_waits_behind_a_big_one_and_behind_a_part() {
+        const SMALL: u64 = 1000;
+        for (went_on_from, size, waits) in [
+            (None, SMALL, false),
+            (Some(SMALL / 2), SMALL, true),
+            (Some(SMALL), SMALL, false),
+            (Some(BIG_FILE), BIG_FILE, true),
+            (Some(BIG_FILE / 2), BIG_FILE, true),
+            (None, BIG_FILE, true),
+            (None, BIG_FILE - 1, false),
+        ] {
+            let point = went_on_from.map(|bytes| ResumePoint {
+                file_index: 0,
+                bytes,
+                sha256: [0; 32],
+            });
+            let answer = waits_behind(point.as_ref(), size);
+            assert_eq!(answer, waits, "{went_on_from:?} of {size}");
+        }
+    }
 }

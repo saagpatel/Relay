@@ -349,3 +349,25 @@ async fn a_sender_without_the_setting_goes_on_with_nothing() {
     setting.assert_complete();
     assert_eq!(restarted(&events), [BIG]);
 }
+
+/// A sender that sends a chunk of a file without a word about the resume point.
+#[tokio::test]
+async fn a_chunk_past_an_unanswered_point_ends_the_transfer() {
+    let setting = Setting::broken().await;
+    let pair = Pair::new().await;
+    let by_hand = async {
+        let mut transport = pair.sender_transport().await;
+        let infos = setting.files.iter().map(|(_, i)| i.clone()).collect();
+        let (mut channel, keys) = offer(&mut transport, infos).await;
+        let body = std::fs::read(&setting.files[1].0).unwrap();
+        send_rest(&mut channel, &keys, 1, &body, 2).await;
+        channel.linger(Duration::from_secs(3)).await;
+    };
+    let ((), received) = within(30, async {
+        tokio::join!(by_hand, pair.receive_keeping(setting.into.path(), true))
+    })
+    .await;
+    let told = received.unwrap_err().to_string();
+    assert!(told.contains("resume point was passed over"), "{told}");
+    assert_eq!(names(setting.into.path()), [SMALL]);
+}
