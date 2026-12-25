@@ -283,10 +283,21 @@ async fn stall(client: &quinn::Endpoint, addr: SocketAddr) -> tokio::net::UdpSoc
     socket
 }
 
+/// A few stalled handshakes, with nothing behind them to push them out.
+#[tokio::test]
+async fn a_few_stalled_handshakes_do_not_hold_up_the_pinned_peer() {
+    the_pinned_peer_gets_in_past(8, false).await;
+}
+
 /// Every place is taken by a stalled handshake, and a hundred more arrive each
-/// second. The pinned peer still connects directly, without waiting for them.
+/// second.
 #[tokio::test]
 async fn a_stream_of_stalled_handshakes_does_not_shut_out_the_pinned_peer() {
+    the_pinned_peer_gets_in_past(MAX_HANDSHAKES, true).await;
+}
+
+/// The pinned peer connects directly, without waiting for the stalled ones.
+async fn the_pinned_peer_gets_in_past(stalled: usize, more_arrive: bool) {
     let sender = QuicEndpoint::new(0).await.unwrap();
     let peer = self_signed();
     sender.pin_peer(fingerprint(&peer.0)).unwrap();
@@ -295,7 +306,7 @@ async fn a_stream_of_stalled_handshakes_does_not_shut_out_the_pinned_peer() {
 
     let stranger = client_with(X25519, &peer);
     let mut sockets = Vec::new();
-    for _ in 0..MAX_HANDSHAKES {
+    for _ in 0..stalled {
         let socket = stall(&stranger, addr).await;
         // The server has answered, so this handshake is running.
         let answer = tokio::time::timeout(Duration::from_secs(5), async {
@@ -308,7 +319,9 @@ async fn a_stream_of_stalled_handshakes_does_not_shut_out_the_pinned_peer() {
     }
     let stream = tokio::spawn(async move {
         loop {
-            sockets.push(stall(&stranger, addr).await);
+            if more_arrive {
+                sockets.push(stall(&stranger, addr).await);
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     });
