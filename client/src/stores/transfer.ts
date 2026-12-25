@@ -1,4 +1,6 @@
+import { createSignal } from "solid-js";
 import { createStore } from "solid-js/store";
+import { createVisits } from "../lib/visit.mjs";
 import type { FileOfferInfo } from "../lib/tauri-bridge";
 
 export interface SpeedDataPoint {
@@ -114,11 +116,12 @@ export function refuseFiles(): boolean {
   return transfer.starting !== false;
 }
 
-/** For a choice on the send screen. A file picker can stay open until long after that. */
-export function addFiles(paths: string[]) {
-  if (refuseFiles() || transfer.phase !== "selecting") return;
-  setTransfer("selectedFiles", [...transfer.selectedFiles, ...paths]);
-}
+export const [showSettings, setShowSettings] = createSignal(false);
+
+/** Whatever waits for an answer takes this first, and the answer counts in the same visit only. */
+export const thisVisit = createVisits(() =>
+  [showSettings(), transfer.phase, transfer.role, transfer.sessionId, !!transfer.starting].join()
+);
 
 export function addSpeedDataPoint(speedBps: number) {
   const now = Date.now();
