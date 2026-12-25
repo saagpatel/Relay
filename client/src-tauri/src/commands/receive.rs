@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::sync::{mpsc, oneshot};
@@ -25,7 +26,7 @@ use super::transfer::{announce_connection, AcceptChannelStore, SessionStore};
 const DEFAULT_SIGNAL_URL: &str = "ws://localhost:8080";
 
 /// Timeout for the receiver trying to connect to sender via QUIC.
-const RECEIVER_QUIC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const RECEIVER_QUIC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Start receiving: parse code, connect to signaling server, discover sender, transfer.
 #[tauri::command]
@@ -218,6 +219,10 @@ pub async fn run_receive_with_route(
     // 5. Exchange cert fingerprints, and the outside addresses if this side has
     // one to tell. The sender's certificate fingerprint, authenticated by key confirmation;
     // the QUIC connection below accepts only that certificate.
+    if cancel.is_cancelled() {
+        // The other side is told no address any more.
+        return Err(crate::error::AppError::Cancelled);
+    }
     let (peer_fingerprint, their_address) = within_idle_limit(signaling.confirm(
         &quic.cert_fingerprint(),
         &encryption_key,
@@ -227,24 +232,24 @@ pub async fn run_receive_with_route(
     info!("receive: cert fingerprint exchange complete");
 
     // 6. Try QUIC connection to sender, fall back to relay on timeout/failure.
-    let peer_addr = match (route, in_another_home(their_address, our_address)) {
-        (Route::RelayOnly, _) => Err(crate::error::AppError::Network("relay-only route".into())),
-        (Route::Auto, Some(address)) => {
-            info!("receive: the sender is in another home");
-            Ok(address)
-        }
-        (Route::Auto, None) => resolve_peer_addr(&peer_info),
+    let (peer_addr, outside) = match route {
+        Route::Auto => (
+            resolve_peer_addr(&peer_info).ok(),
+            in_another_home(their_address, our_address),
+        ),
+        Route::RelayOnly => (None, None),
     };
 
-    let mut transport = match peer_addr {
-        Ok(addr) => {
+    let mut transport = match peer_addr.or(outside) {
+        Some(_) => {
             info!(
-                "receive: attempting QUIC connect (timeout {}s)",
-                RECEIVER_QUIC_TIMEOUT.as_secs()
+                "receive: attempting QUIC connect (timeout {}s, also to another home: {})",
+                RECEIVER_QUIC_TIMEOUT.as_secs(),
+                outside.is_some()
             );
             match tokio::time::timeout(
                 RECEIVER_QUIC_TIMEOUT,
-                quic.connect_with_lock(addr, peer_fingerprint),
+                connect_to_either(&quic, peer_addr, outside, peer_fingerprint),
             )
             .await
             {
@@ -284,7 +289,7 @@ pub async fn run_receive_with_route(
                 }
             }
         }
-        Err(_) => {
+        None => {
             if quic.requires_post_quantum() {
                 warn!("receive: no usable peer address; post-quantum lock required, no relay");
                 signaling.disconnect().await.ok();
@@ -306,6 +311,29 @@ pub async fn run_receive_with_route(
         cancel,
     )
     .await
+}
+
+/// The first connection with the sender that comes about. The address that the server passes on is
+/// tried as without an outside one, and a moment earlier: the outside one can be wrong, and nothing
+/// may end worse because of it. The sender takes one connection only.
+async fn connect_to_either(
+    quic: &QuicEndpoint,
+    passed_on: Option<SocketAddr>,
+    outside: Option<SocketAddr>,
+    pin: [u8; 32],
+) -> Result<(quinn::Connection, KeyLock), crate::error::AppError> {
+    let attempt = |address: Option<SocketAddr>, wait: Duration| async move {
+        tokio::time::sleep(wait).await;
+        match address {
+            Some(address) => quic.connect_with_lock(address, pin).await,
+            None => Err(crate::error::AppError::ConnectionTimeout),
+        }
+    };
+    tokio::select! {
+        Ok(connected) = attempt(passed_on, Duration::ZERO) => Ok(connected),
+        Ok(connected) = attempt(outside, Duration::from_millis(300)) => Ok(connected),
+        else => Err(crate::error::AppError::ConnectionTimeout),
+    }
 }
 
 /// Request relay mode from the signaling server, then convert the WebSocket

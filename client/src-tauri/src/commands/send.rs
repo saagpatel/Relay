@@ -227,6 +227,10 @@ pub async fn run_send_with_route(
 
     // 5. Exchange cert fingerprints (encrypted with SPAKE2 key), and the outside
     // addresses if this side has one to tell
+    if cancel.is_cancelled() {
+        // The other side is told no address any more.
+        return Err(crate::error::AppError::Cancelled);
+    }
     let (peer_fingerprint, their_address) = within_idle_limit(signaling.confirm(
         &quic.cert_fingerprint(),
         &encryption_key,
@@ -247,16 +251,15 @@ pub async fn run_send_with_route(
         Route::Auto => SENDER_QUIC_TIMEOUT,
         Route::RelayOnly => std::time::Duration::ZERO,
     };
-    let accept = tokio::time::timeout(direct_wait, async {
+    let mut accept = Box::pin(tokio::time::timeout(direct_wait, async {
         match in_another_home(their_address, our_address) {
             Some(peer) => {
-                info!("send: the receiver is in another home");
+                info!("send: the receiver may be in another home");
                 quic.accept_peer_behind_router(peer, peer_fingerprint).await
             }
             None => quic.accept_peer_with_lock().await,
         }
-    });
-    tokio::pin!(accept);
+    }));
     // Once the signaling connection ends (the receiver disconnects as soon as
     // its direct connection is up) only the QUIC accept can still decide the
     // race; a departure is not a request for the relay.
@@ -315,6 +318,9 @@ pub async fn run_send_with_route(
             }
         }
     };
+
+    // Nothing more goes to the receiver's outside address.
+    drop(accept);
 
     // "Require post-quantum lock" means no older lock and no relay: refuse
     // before anything is sent.

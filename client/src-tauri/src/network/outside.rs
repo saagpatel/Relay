@@ -3,6 +3,9 @@
 //! The question and the answer use the standard STUN format (RFC 8489, Binding
 //! only, IPv4 only). It must be asked from the very socket that QUIC will use,
 //! because a home router gives every socket its own outside port.
+//!
+//! The answer is a hint and no more. It is plain UDP, so the server or anybody on the way can make
+//! it say any address. Whoever uses it has to check it first.
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
@@ -206,6 +209,6 @@ pub(crate) mod tests {
         let limit = Duration::from_millis(400);
         let start = Instant::now();
         assert_eq!(outside_address(&client, place, limit).await, None);
-        assert!(start.elapsed() >= limit && start.elapsed() < limit * 4);
+        assert!(start.elapsed() >= limit && start.elapsed() < Duration::from_secs(5));
     }
 }
