@@ -1,5 +1,7 @@
-import { createSignal, For } from "solid-js";
+import { createSignal } from "solid-js";
 import { WORDLIST } from "../lib/wordlist";
+import { cleanNumber } from "../lib/code-entry.mjs";
+import WordField from "./WordField";
 
 interface Props {
   onSubmit: (code: string) => void;
@@ -11,24 +13,22 @@ export default function CodeInput(props: Props) {
   const [nameplate, setNameplate] = createSignal("");
   const [word1, setWord1] = createSignal("");
   const [word2, setWord2] = createSignal("");
-  const [suggestions1, setSuggestions1] = createSignal<string[]>([]);
-  const [suggestions2, setSuggestions2] = createSignal<string[]>([]);
 
   let word1Ref: HTMLInputElement | undefined;
   let word2Ref: HTMLInputElement | undefined;
 
-  function getSuggestions(input: string): string[] {
-    if (input.length < 1) return [];
-    const lower = input.toLowerCase();
-    return WORDLIST.filter((w) => w.startsWith(lower)).slice(0, 5);
-  }
-
-  function handleNameplateInput(value: string) {
-    // A dash typed after the number moves on to the first word.
-    if (value.endsWith("-")) {
-      word1Ref?.focus();
-    }
-    setNameplate(value.replace(/\D/g, "").replace(/^0+/, "").slice(0, 5));
+  function handleNameplateInput(field: HTMLInputElement) {
+    // An input method may write full-width digits and a full-width dash.
+    const typed = field.value.normalize("NFKC");
+    // A dash typed after the number moves on to the first word. A Japanese keyboard
+    // writes the long vowel mark or the minus sign with the same key.
+    const next = /[-\u30fc\u2212]$/.test(typed);
+    const number = cleanNumber(typed);
+    // Written back by hand: when only the dash was new, the number is the same
+    // as before, nothing is drawn again, and the dash would stay in the field.
+    if (field.value !== number) field.value = number;
+    setNameplate(number);
+    if (next) word1Ref?.focus();
   }
 
   function handleSubmit() {
@@ -55,86 +55,36 @@ export default function CodeInput(props: Props) {
           inputMode="numeric"
           maxLength={6}
           value={nameplate()}
-          onInput={(e) => handleNameplateInput(e.currentTarget.value)}
+          // Not while an input method is at work: writing back would disturb it.
+          onInput={(e) => {
+            if (!e.isComposing) handleNameplateInput(e.currentTarget);
+          }}
+          onCompositionEnd={(e) => handleNameplateInput(e.currentTarget)}
           aria-label="Transfer code number"
           class="w-20 h-14 text-center text-2xl font-mono bg-raised border border-line rounded-lg focus:border-focus focus:outline-none transition-colors"
           placeholder="1"
           disabled={props.disabled}
         />
         <span class="text-2xl text-muted">-</span>
-        <div class="relative">
-          <input
-            ref={word1Ref}
-            type="text"
-            value={word1()}
-            onInput={(e) => {
-              setWord1(e.currentTarget.value);
-              setSuggestions1(getSuggestions(e.currentTarget.value));
-            }}
-            onFocus={() => setSuggestions1(getSuggestions(word1()))}
-            onBlur={() => setTimeout(() => setSuggestions1([]), 200)}
-            class="w-36 h-14 px-3 text-lg font-mono bg-raised border border-line rounded-lg focus:border-focus focus:outline-none transition-colors"
-            aria-label="First word of the transfer code"
-            placeholder="word"
-            disabled={props.disabled}
-          />
-          {suggestions1().length > 0 && (
-            <div class="absolute top-full left-0 w-full mt-1 bg-raised border border-line rounded-lg overflow-hidden z-10">
-              <For each={suggestions1()}>
-                {(word) => (
-                  <button
-                    class="suggestion w-full px-3 py-2 text-left text-sm font-mono hover:bg-raised-hover transition-colors"
-                    onMouseDown={() => {
-                      setWord1(word);
-                      setSuggestions1([]);
-                      word2Ref?.focus();
-                    }}
-                  >
-                    {word}
-                  </button>
-                )}
-              </For>
-            </div>
-          )}
-        </div>
+        <WordField
+          ref={(el) => (word1Ref = el)}
+          label="First word of the transfer code"
+          value={word1()}
+          onValue={setWord1}
+          onTaken={() => word2Ref?.focus()}
+          disabled={props.disabled}
+        />
         <span class="text-2xl text-muted">-</span>
-        <div class="relative">
-          <input
-            ref={word2Ref}
-            type="text"
-            value={word2()}
-            onInput={(e) => {
-              setWord2(e.currentTarget.value);
-              setSuggestions2(getSuggestions(e.currentTarget.value));
-            }}
-            onFocus={() => setSuggestions2(getSuggestions(word2()))}
-            onBlur={() => setTimeout(() => setSuggestions2([]), 200)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && isValid()) handleSubmit();
-            }}
-            class="w-36 h-14 px-3 text-lg font-mono bg-raised border border-line rounded-lg focus:border-focus focus:outline-none transition-colors"
-            aria-label="Second word of the transfer code"
-            placeholder="word"
-            disabled={props.disabled}
-          />
-          {suggestions2().length > 0 && (
-            <div class="absolute top-full left-0 w-full mt-1 bg-raised border border-line rounded-lg overflow-hidden z-10">
-              <For each={suggestions2()}>
-                {(word) => (
-                  <button
-                    class="suggestion w-full px-3 py-2 text-left text-sm font-mono hover:bg-raised-hover transition-colors"
-                    onMouseDown={() => {
-                      setWord2(word);
-                      setSuggestions2([]);
-                    }}
-                  >
-                    {word}
-                  </button>
-                )}
-              </For>
-            </div>
-          )}
-        </div>
+        <WordField
+          ref={(el) => (word2Ref = el)}
+          label="Second word of the transfer code"
+          value={word2()}
+          onValue={setWord2}
+          onEnter={() => {
+            if (isValid()) handleSubmit();
+          }}
+          disabled={props.disabled}
+        />
       </div>
       <div class="text-center">
         <button

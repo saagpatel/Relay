@@ -7,8 +7,10 @@
 //
 // The last tests cancel start_send and start_receive while the other side is silent.
 
+mod common;
+
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -37,33 +39,6 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite;
 use tokio_util::sync::CancellationToken;
 
-fn server_binary() -> PathBuf {
-    let server_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("server");
-    let built = server_dir.join("relay-server");
-    let ok = Command::new("go")
-        .args(["build", "-o", "relay-server", "."])
-        .current_dir(&server_dir)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if ok && built.exists() {
-        return built;
-    }
-    if let Ok(path) = std::env::var("RELAY_SERVER_BIN") {
-        let p = PathBuf::from(path);
-        if p.exists() {
-            return p;
-        }
-    }
-    assert!(built.exists(), "Go signaling server could not be built");
-    built
-}
-
 struct TestServer {
     child: Child,
     url: String,
@@ -74,7 +49,7 @@ impl TestServer {
         let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = format!("127.0.0.1:{}", probe.local_addr().unwrap().port());
         drop(probe);
-        let child = Command::new(server_binary())
+        let child = Command::new(common::server_binary())
             .args(["-addr", &addr, "-session-ttl", "30s"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())

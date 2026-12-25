@@ -1,12 +1,13 @@
-import { createSignal, onMount, onCleanup, Switch, Match, Show } from "solid-js";
+import { createEffect, createSignal, on, onMount, onCleanup, Switch, Match, Show } from "solid-js";
 import { transfer, setTransfer, resetTransfer, refuseFiles, addSpeedDataPoint } from "./stores/transfer";
 import { showSettings, setShowSettings, thisVisit } from "./stores/transfer";
 import { settings, applyTheme } from "./stores/settings";
-import { onTransferProgress, type ProgressEvent } from "./lib/tauri-bridge";
+import { onFileDrag, onTransferProgress, type FileDrag, type ProgressEvent } from "./lib/tauri-bridge";
 import { open } from "@tauri-apps/plugin-dialog";
 import { eventFate, phaseForState } from "./lib/phase-transition.mjs";
 import { connectionForEvent } from "./lib/connection-line.mjs";
-import { hasEnded, leaveTransfer, stopAgain, unstopped } from "./lib/leave-transfer";
+import { failedAgain, hasEnded, leaveTransfer, stopAgain, trying, unstopped } from "./lib/leave-transfer";
+import { composing } from "./lib/code-entry.mjs";
 import { escapeAction } from "./lib/escape-action.mjs";
 import { earlyEvents } from "./lib/start-session.mjs";
 import SendView from "./components/SendView";
@@ -20,61 +21,54 @@ import "./styles/app.css";
 
 export default function App() {
   let unlisten: (() => void) | undefined;
-  const [isDragActive, setIsDragActive] = createSignal(false);
+  const [isDragging, setIsDragging] = createSignal(false);
+  const takesFiles = () =>
+    (transfer.phase === "idle" || transfer.phase === "selecting") &&
+    !transfer.starting &&
+    !showSettings();
+
+  /** Files over the window. The page itself hears nothing of them: Tauri keeps such drags. */
+  function handleFileDrag(event: FileDrag) {
+    // A dragged text comes as well, without a path, and on Linux a web link as if it were one.
+    const paths = "paths" in event ? event.paths.filter((path) => !/^https?:\/\//i.test(path)) : [];
+    if ("paths" in event) setIsDragging(paths.length > 0);
+    if (event.type === "leave") setIsDragging(false);
+    // A start on its way says why it takes none.
+    if (isDragging()) refuseFiles();
+    if (event.type !== "drop") return;
+    if (isDragging() && takesFiles()) {
+      setTransfer("phase", "selecting");
+      setTransfer("role", "sender");
+      setTransfer("selectedFiles", paths);
+    }
+    setIsDragging(false);
+  }
+
+  onMount(() => {
+    const listening = onFileDrag(handleFileDrag);
+    onCleanup(() => void listening.then((stop) => stop()));
+  });
+
+  // A new screen takes away the button that was pressed, and the focus with it.
+  // So the title of the new screen gets it: Tab goes on from there, and a screen
+  // reader says what came up, an offer included. The warning below the screens
+  // stays when they change, and so does the focus on its button. When the warning
+  // goes, its button goes too, and the title gets the focus again.
+  createEffect(
+    on(
+      () => [showSettings() ? "settings" : transfer.phase, unstopped()],
+      () => {
+        const focused = document.activeElement;
+        if (focused && focused !== document.body) return;
+        document.querySelector<HTMLElement>("[data-screen-title]")?.focus();
+      },
+      { defer: true }
+    )
+  );
 
   onMount(async () => {
     earlyEvents.listen(handleProgressEvent);
     unlisten = await onTransferProgress(handleProgressEvent);
-
-    // Add drag-and-drop handlers
-    const handleDragOver = (e: DragEvent) => {
-      e.preventDefault();
-      e.stopPropagation();
-      if (e.dataTransfer) {
-        e.dataTransfer.dropEffect = transfer.starting ? "none" : "copy";
-      }
-      if (transfer.starting) return;
-      setIsDragActive(true);
-    };
-
-    const handleDragLeave = (e: DragEvent) => {
-      e.preventDefault();
-      e.stopPropagation();
-      setIsDragActive(false);
-    };
-
-    const handleDrop = async (e: DragEvent) => {
-      e.preventDefault();
-      e.stopPropagation();
-      setIsDragActive(false);
-
-      // Only handle drops when in idle or selecting phase
-      if (transfer.phase !== "idle" && transfer.phase !== "selecting") {
-        return;
-      }
-
-      if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
-        const paths: string[] = [];
-        for (let i = 0; i < e.dataTransfer.files.length; i++) {
-          const file = e.dataTransfer.files[i];
-          // @ts-ignore - Tauri adds path property to File objects
-          if (file.path) {
-            // @ts-ignore
-            paths.push(file.path);
-          }
-        }
-
-        if (paths.length > 0 && !refuseFiles()) {
-          setTransfer("phase", "selecting");
-          setTransfer("role", "sender");
-          setTransfer("selectedFiles", paths);
-        }
-      }
-    };
-
-    document.addEventListener("dragover", handleDragOver);
-    document.addEventListener("dragleave", handleDragLeave);
-    document.addEventListener("drop", handleDrop);
 
     // Listen for system theme changes
     const mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
@@ -88,6 +82,7 @@ export default function App() {
     // Add keyboard shortcuts
     const isHome = () => transfer.phase === "idle" && !showSettings();
     const handleKeyDown = async (e: KeyboardEvent) => {
+      if (composing(e)) return;
       const isMac = navigator.platform.toUpperCase().indexOf("MAC") >= 0;
       const metaKey = isMac ? e.metaKey : e.ctrlKey;
 
@@ -159,9 +154,6 @@ export default function App() {
     document.addEventListener("keydown", handleKeyDown);
 
     return () => {
-      document.removeEventListener("dragover", handleDragOver);
-      document.removeEventListener("dragleave", handleDragLeave);
-      document.removeEventListener("drop", handleDrop);
       mediaQuery.removeEventListener("change", handleThemeChange);
       document.removeEventListener("keydown", handleKeyDown);
     };
@@ -208,16 +200,17 @@ export default function App() {
         });
         break;
       case "fileOffer":
-        setTransfer("phase", "offer");
+        // The phase comes last: it gives the title the focus, and the files describe it.
         // Keep an existing session id if an older backend omits it in FileOffer.
         if (event.session_id && event.session_id.trim().length > 0) {
           setTransfer("sessionId", event.session_id);
         }
         setTransfer("offerFiles", event.files);
+        setTransfer("phase", "offer");
         break;
       case "error":
-        setTransfer("phase", "error");
         setTransfer("error", event.message);
+        setTransfer("phase", "error");
         break;
       case "stateChanged":
         setTransfer("phase", phaseForState(transfer.phase, transfer.role, event.state));
@@ -281,16 +274,18 @@ export default function App() {
       </main>
       <Show when={unstopped().length > 0}>
         <p role="alert" class="px-6 py-3 text-sm text-center text-bad">
-          A transfer could not be stopped and may still be running.{" "}
+          {failedAgain().length > 0
+            ? "That did not work. A transfer may still be running."
+            : "A transfer could not be stopped and may still be running."}{" "}
           <button class="underline" onClick={() => stopAgain()}>
-            Try again
+            {trying() ? "Trying..." : "Try again"}
           </button>
         </p>
       </Show>
       <ConnectionStatus />
 
       {/* Drag-and-drop overlay */}
-      <Show when={isDragActive()}>
+      <Show when={isDragging() && takesFiles()}>
         <div class="drag-overlay">
           <div class="drag-overlay-content">
             <svg class="w-16 h-16 text-on-scrim mb-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -317,7 +312,7 @@ function HomeScreen(props: { onOpenSettings: () => void }) {
         </button>
       </div>
       <div class="space-y-2">
-        <h1 class="text-4xl font-bold tracking-tight">Relay</h1>
+        <h1 tabindex="-1" data-screen-title class="text-4xl font-bold tracking-tight">Relay</h1>
         <p class="text-muted text-lg">
           Share files. No cloud. No accounts.
         </p>
@@ -353,7 +348,7 @@ function ErrorScreen() {
         <span class="text-bad text-2xl">!</span>
       </div>
       <div class="space-y-2" role="alert">
-        <h2 class="text-xl font-semibold">Transfer Failed</h2>
+        <h2 tabindex="-1" data-screen-title class="text-xl font-semibold">Transfer Failed</h2>
         <p class="text-muted">{transfer.error}</p>
       </div>
       <button

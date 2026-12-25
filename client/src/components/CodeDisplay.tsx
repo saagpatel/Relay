@@ -15,9 +15,9 @@ export default function CodeDisplay(props: Props) {
 
   return (
     <div class="space-y-3 text-center">
-      <p class="text-sm text-muted uppercase tracking-wider">
+      <h2 tabindex="-1" data-screen-title class="text-sm text-muted uppercase tracking-wider">
         Transfer Code
-      </p>
+      </h2>
       <div
         class="inline-flex items-center gap-3 px-6 py-4 bg-raised border border-line rounded-xl cursor-pointer hover:border-focus transition-colors"
         onClick={copyCode}

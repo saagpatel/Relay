@@ -34,7 +34,7 @@ export default function Settings(props: Props) {
   return (
     <div class="w-full max-w-md space-y-6">
       <div class="flex items-center justify-between">
-        <h2 class="text-xl font-semibold">Settings</h2>
+        <h2 tabindex="-1" data-screen-title class="text-xl font-semibold">Settings</h2>
         <button
           class="text-muted hover:text-fg transition-colors"
           onClick={props.onClose}
