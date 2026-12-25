@@ -224,7 +224,7 @@ mod tests {
         let accept = async {
             if sender_knocks {
                 let peer = receiver_seen.into();
-                sender.accept_peer_behind_router(peer, None).await
+                sender.accept_peer_behind_router(peer).await
             } else {
                 sender.accept_peer_with_lock().await
             }
@@ -295,7 +295,7 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             });
-            let accept = sender.accept_peer_behind_router(wrong, None);
+            let accept = sender.accept_peer_behind_router(wrong);
             let connect = async {
                 tokio::time::sleep(Duration::from_millis(700)).await;
                 let there = "192.168.1.20:50000".parse().unwrap();
@@ -320,10 +320,10 @@ mod tests {
                 seen,
             )
         });
-        let unpinned = timeout(LIMIT, sender.0.accept_peer_behind_router(other.1, None)).await;
+        let unpinned = timeout(LIMIT, sender.0.accept_peer_behind_router(other.1)).await;
         assert!(unpinned.expect("it waited").is_err());
         sender.0.pin_peer([7; 32]).unwrap();
-        let accept = timeout(LIMIT, sender.0.accept_peer_behind_router(other.1, None));
+        let accept = timeout(LIMIT, sender.0.accept_peer_behind_router(other.1));
         let connect = other.0.connect(sender.1, sender.0.cert_fingerprint());
         let (accepted, _) = tokio::join!(accept, timeout(LIMIT, connect));
         assert!(accepted.is_err(), "it took another peer");
