@@ -144,9 +144,10 @@ body,
   outline-offset: 2px;
 }
 
-/* The suggestion list clips its children, so its focus ring draws inside. */
-.suggestion:focus-visible {
-  outline-offset: -2px;
+/* A screen's title takes the focus when the screen appears. Nothing can be done
+   with it, so it draws no ring. */
+[data-screen-title]:focus {
+  outline: none;
 }
 
 /* When the Mac asks for reduced motion, nothing moves: the connecting spinner

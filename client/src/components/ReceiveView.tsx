@@ -35,8 +35,8 @@ export default function ReceiveView() {
         apply: (session) => setTransfer(session),
         cancel: cancelAbandoned,
         fail: (e) => {
-          setTransfer("phase", "error");
           setTransfer("error", String(e));
+          setTransfer("phase", "error");
         },
       }
     );
@@ -48,15 +48,15 @@ export default function ReceiveView() {
     if (!failed) return;
     if (!failed.ended) return couldNotStop(sessionId);
     if (transfer.sessionId !== sessionId) return;
-    setTransfer("phase", "error");
     setTransfer("error", String(failed.error));
+    setTransfer("phase", "error");
   }
 
   return (
     <div class="w-full max-w-lg space-y-6">
       <Show when={transfer.phase === "entering-code"}>
         <div class="space-y-6">
-          <h2 class="text-2xl font-semibold text-center">Receive Files</h2>
+          <h2 tabindex="-1" data-screen-title class="text-2xl font-semibold text-center">Receive Files</h2>
           <CodeInput onSubmit={handleCodeSubmit} />
 
           <div class="space-y-3 pt-2">
@@ -84,7 +84,7 @@ export default function ReceiveView() {
       <Show when={transfer.phase === "connecting"}>
         <div class="text-center space-y-4">
           <div class="w-12 h-12 mx-auto border-2 border-focus border-t-transparent rounded-full animate-spin" />
-          <p class="text-muted">Connecting to sender...</p>
+          <p tabindex="-1" data-screen-title class="text-muted">Connecting to sender...</p>
           <button
             class="text-sm text-muted hover:text-fg transition-colors"
             onClick={() => void leaveTransfer()}
@@ -96,7 +96,14 @@ export default function ReceiveView() {
 
       <Show when={transfer.phase === "offer"}>
         <div class="space-y-6">
-          <h2 class="text-xl font-semibold text-center">Incoming Files</h2>
+          <h2
+            tabindex="-1"
+            data-screen-title
+            aria-describedby="offer-summary"
+            class="text-xl font-semibold text-center"
+          >
+            Incoming Files
+          </h2>
           <div class="bg-surface border border-line rounded-xl p-4">
             <FileList
               files={transfer.offerFiles.map((f) => ({
@@ -104,7 +111,7 @@ export default function ReceiveView() {
                 size: f.size,
               }))}
             />
-            <div class="mt-3 pt-3 border-t border-line text-sm text-muted text-right">
+            <div id="offer-summary" class="mt-3 pt-3 border-t border-line text-sm text-muted text-right">
               {transfer.offerFiles.length} file(s),{" "}
               {formatBytes(
                 transfer.offerFiles.reduce((sum, f) => sum + f.size, 0)

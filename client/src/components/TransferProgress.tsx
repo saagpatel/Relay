@@ -7,7 +7,7 @@ import SpeedGraph from "./SpeedGraph";
 export default function TransferProgress() {
   return (
     <div class="w-full max-w-md space-y-6">
-      <h2 class="text-xl font-semibold text-center">
+      <h2 tabindex="-1" data-screen-title class="text-xl font-semibold text-center">
         {transfer.role === "sender" ? "Sending" : "Receiving"}...
       </h2>
 
@@ -20,7 +20,14 @@ export default function TransferProgress() {
           </span>
           <span>{transfer.progress.percent.toFixed(1)}%</span>
         </div>
-        <div class="w-full h-3 bg-raised rounded-full overflow-hidden">
+        <div
+          role="progressbar"
+          aria-label="Transfer progress"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={Math.min(Math.round(transfer.progress.percent), 100)}
+          class="w-full h-3 bg-raised rounded-full overflow-hidden"
+        >
           <div
             class="h-full bg-focus rounded-full transition-all duration-300 ease-out"
             style={{ width: `${Math.min(transfer.progress.percent, 100)}%` }}

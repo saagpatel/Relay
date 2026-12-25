@@ -1,4 +1,4 @@
-import { createSignal, onMount, onCleanup, Switch, Match, Show } from "solid-js";
+import { createEffect, createSignal, on, onMount, onCleanup, Switch, Match, Show } from "solid-js";
 import { transfer, setTransfer, resetTransfer, refuseFiles, addSpeedDataPoint } from "./stores/transfer";
 import { showSettings, setShowSettings, thisVisit } from "./stores/transfer";
 import { settings, applyTheme } from "./stores/settings";
@@ -21,6 +21,22 @@ import "./styles/app.css";
 export default function App() {
   let unlisten: (() => void) | undefined;
   const [isDragActive, setIsDragActive] = createSignal(false);
+
+  // A new screen takes away the button that was pressed, and the focus with it.
+  // So the title of the new screen gets it: Tab goes on from there, and a screen
+  // reader says what came up, an offer included. The warning below the screens
+  // stays when they change, and so does the focus on its button.
+  createEffect(
+    on(
+      () => (showSettings() ? "settings" : transfer.phase),
+      () => {
+        const focused = document.activeElement;
+        if (focused && focused !== document.body) return;
+        document.querySelector<HTMLElement>("[data-screen-title]")?.focus();
+      },
+      { defer: true }
+    )
+  );
 
   onMount(async () => {
     earlyEvents.listen(handleProgressEvent);
@@ -208,16 +224,17 @@ export default function App() {
         });
         break;
       case "fileOffer":
-        setTransfer("phase", "offer");
+        // The phase comes last: it gives the title the focus, and the files describe it.
         // Keep an existing session id if an older backend omits it in FileOffer.
         if (event.session_id && event.session_id.trim().length > 0) {
           setTransfer("sessionId", event.session_id);
         }
         setTransfer("offerFiles", event.files);
+        setTransfer("phase", "offer");
         break;
       case "error":
-        setTransfer("phase", "error");
         setTransfer("error", event.message);
+        setTransfer("phase", "error");
         break;
       case "stateChanged":
         setTransfer("phase", phaseForState(transfer.phase, transfer.role, event.state));
@@ -317,7 +334,7 @@ function HomeScreen(props: { onOpenSettings: () => void }) {
         </button>
       </div>
       <div class="space-y-2">
-        <h1 class="text-4xl font-bold tracking-tight">Relay</h1>
+        <h1 tabindex="-1" data-screen-title class="text-4xl font-bold tracking-tight">Relay</h1>
         <p class="text-muted text-lg">
           Share files. No cloud. No accounts.
         </p>
@@ -353,8 +370,8 @@ function ErrorScreen() {
         <span class="text-bad text-2xl">!</span>
       </div>
       <div class="space-y-2" role="alert">
-        <h2 class="text-xl font-semibold">Transfer Failed</h2>
-        <p class="text-muted">{transfer.error}</p>
+        <h2 tabindex="-1" data-screen-title aria-describedby="error-reason" class="text-xl font-semibold">Transfer Failed</h2>
+        <p id="error-reason" class="text-muted">{transfer.error}</p>
       </div>
       <button
         class="px-6 py-3 bg-raised hover:bg-raised-hover border border-line rounded-lg transition-colors"
