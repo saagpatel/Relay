@@ -137,29 +137,34 @@ async fn receive_files(
         })
         .ok();
 
-    // Wait for user acceptance
-    let accepted = tokio::select! {
-        result = accept_rx => result.unwrap_or(false),
-        _ = cancel.cancelled() => false,
+    // Wait for the person, then look at every destination. That can take a while
+    // for many files on a network drive, so it comes before the accept: until
+    // then the sender waits as long as for a person, and no data is on its way.
+    let answer = async {
+        if !accept_rx.await.unwrap_or(false) {
+            return Ok(None);
+        }
+        progress_tx
+            .send(ProgressEvent::StateChanged {
+                session_id: session_id.clone(),
+                state: "transferring".into(),
+            })
+            .ok();
+        validate_destinations(&save_dir, &files).await.map(Some)
     };
-
-    if !accepted {
+    let destinations = tokio::select! {
+        answer = answer => answer?,
+        _ = cancel.cancelled() => None,
+    };
+    let Some(destinations) = destinations else {
         channel.send(&PeerMessage::FileDecline).await?;
         return Err(AppError::Cancelled);
-    }
-
+    };
     channel.send(&PeerMessage::FileAccept).await?;
-    progress_tx
-        .send(ProgressEvent::StateChanged {
-            session_id: session_id.clone(),
-            state: "transferring".into(),
-        })
-        .ok();
 
     let total_bytes: u64 = files.iter().map(|f| f.size).sum();
     let mut tracker = ProgressTracker::new(total_bytes);
 
-    let destinations = validate_destinations(&save_dir, &files).await?;
     let mut reassemblers: Vec<Option<FileReassembler>> = (0..files.len()).map(|_| None).collect();
     let mut next_chunk = vec![0u32; files.len()];
     let mut verified = vec![false; files.len()];
