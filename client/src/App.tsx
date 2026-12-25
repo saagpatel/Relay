@@ -6,7 +6,7 @@ import { onTransferProgress, type ProgressEvent } from "./lib/tauri-bridge";
 import { open } from "@tauri-apps/plugin-dialog";
 import { eventFate, phaseForState } from "./lib/phase-transition.mjs";
 import { connectionForEvent } from "./lib/connection-line.mjs";
-import { hasEnded, leaveTransfer, stopAgain, unstopped } from "./lib/leave-transfer";
+import { hasEnded, leaveTransfer, retry, stopAgain, unstopped } from "./lib/leave-transfer";
 import { escapeAction } from "./lib/escape-action.mjs";
 import { earlyEvents } from "./lib/start-session.mjs";
 import SendView from "./components/SendView";
@@ -25,10 +25,11 @@ export default function App() {
   // A new screen takes away the button that was pressed, and the focus with it.
   // So the title of the new screen gets it: Tab goes on from there, and a screen
   // reader says what came up, an offer included. The warning below the screens
-  // stays when they change, and so does the focus on its button.
+  // stays when they change, and so does the focus on its button. When the warning
+  // goes, its button goes too, and the title gets the focus again.
   createEffect(
     on(
-      () => (showSettings() ? "settings" : transfer.phase),
+      () => [showSettings() ? "settings" : transfer.phase, unstopped()],
       () => {
         const focused = document.activeElement;
         if (focused && focused !== document.body) return;
@@ -298,9 +299,11 @@ export default function App() {
       </main>
       <Show when={unstopped().length > 0}>
         <p role="alert" class="px-6 py-3 text-sm text-center text-bad">
-          A transfer could not be stopped and may still be running.{" "}
+          {retry() === "failed"
+            ? "That did not work. A transfer may still be running."
+            : "A transfer could not be stopped and may still be running."}{" "}
           <button class="underline" onClick={() => stopAgain()}>
-            Try again
+            {retry() === "trying" ? "Trying..." : "Try again"}
           </button>
         </p>
       </Show>

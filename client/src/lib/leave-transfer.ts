@@ -10,15 +10,23 @@ export const backend = { answer: acceptTransfer, cancel: cancelTransfer };
  * ids, because another transfer may be on screen by now.
  */
 const [unstopped, setUnstopped] = createSignal<string[]>([]);
-export { unstopped };
+/** What came of "Try again". */
+const [retry, setRetry] = createSignal<"" | "trying" | "failed">("");
+export { unstopped, retry };
+
+/** Over for certain. The end can be reported before a cancel fails. */
+const over = new Set<string>();
 
 export function couldNotStop(sessionId: string) {
+  if (over.has(sessionId)) return;
   setUnstopped((ids) => (ids.includes(sessionId) ? ids : [...ids, sessionId]));
 }
 
 /** The backend says that a session is over, or it has been stopped after all. */
 export function hasEnded(sessionId: string) {
+  over.add(sessionId);
   setUnstopped((ids) => ids.filter((id) => id !== sessionId));
+  if (unstopped().length === 0) setRetry("");
 }
 
 async function stop(sessionId: string, decline = false) {
@@ -52,7 +60,10 @@ export async function cancelAbandoned(sessionId: string) {
 
 /** Once more for each that could not be stopped. */
 export async function stopAgain() {
+  if (retry() === "trying") return;
+  setRetry("trying");
   for (const sessionId of unstopped()) {
     if (await stop(sessionId)) goHome(sessionId);
   }
+  setRetry(unstopped().length > 0 ? "failed" : "");
 }
