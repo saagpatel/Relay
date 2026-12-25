@@ -100,13 +100,14 @@ fn v4(address: SocketAddr) -> Option<SocketAddrV4> {
     }
 }
 
-/// Where to reach the other side if both told their outside address and are in
-/// two homes. Behind one router the address that the server passes on is the
-/// right one, as without this module.
+/// Where else to try the other side if both told their outside address and seem to
+/// be in two homes.
 ///
 /// The other side is a person with the code, and could name any address to have
 /// this computer send there. So it can only be one on the internet that is not
-/// this home's own, and no port of a well-known service.
+/// this home's own, and no port of a well-known service. What this home's own is,
+/// the server says, or whoever changes its answer on the way: that check holds
+/// only against the other side, and the two may well be in one home.
 pub fn in_another_home(
     theirs: Option<SocketAddrV4>,
     ours: Option<SocketAddrV4>,

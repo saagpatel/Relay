@@ -13,8 +13,9 @@ use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::prelude::*;
 use futures_util::future::join_all;
-use futures_util::{Stream, StreamExt};
+use futures_util::{SinkExt, StreamExt};
 use relay_lib::commands::lock_rule::{
     get_require_post_quantum, set_require_post_quantum, RuleFolder,
 };
@@ -33,8 +34,9 @@ use relay_lib::transfer::receiver::run_receive;
 use sha2::{Digest, Sha256};
 use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime};
 use tauri::{Listener, Manager};
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
-use tokio_tungstenite::tungstenite;
+use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
 use tokio_util::sync::CancellationToken;
 
 fn server_binary() -> PathBuf {
@@ -730,7 +732,8 @@ async fn silent_from(
     mut signaling: SignalingClient,
     code: &str,
     quic: &QuicEndpoint,
-) -> impl Stream<Item = tungstenite::Result<tungstenite::Message>> {
+) -> WebSocketStream<MaybeTlsStream<TcpStream>> {
+    let last = if last == ANSWERED { "spake2" } else { last };
     if last != "spake2" {
         let kx = KeyExchange::new(code);
         let outbound = kx.outbound_message().to_vec();
@@ -754,11 +757,34 @@ async fn silent_from(
     ws
 }
 
+/// A step at which the other side does answer, but only after the cancel.
+const ANSWERED: &str = "answered";
+
+/// Then the command must not go on to tell the other side who and where it is.
+async fn answer(code: &str, ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>) {
+    let first = BASE64_STANDARD.encode(KeyExchange::new(code).outbound_message());
+    let first = serde_json::json!({"type": "spake2", "message": first});
+    ws.send(Message::text(first.to_string())).await.unwrap();
+    let mut heard = String::new();
+    while !heard.contains("peer_disconnected") {
+        heard = ws.next().await.unwrap().unwrap().to_string();
+        assert!(!heard.contains("cert_fingerprint"), "{heard}");
+    }
+}
+
 /// The person cancels. `None` if the command then ends, says so and forgets the transfer.
 /// Each wait that is tested here would go on for longer or end in another error.
-async fn stuck_after_cancel(stage: &str, relay: &mut Relay, id: String) -> Option<String> {
+async fn stuck_after_cancel(
+    stage: &str,
+    relay: &mut Relay,
+    id: String,
+    late_answer: Option<(&str, &mut WebSocketStream<MaybeTlsStream<TcpStream>>)>,
+) -> Option<String> {
     let app = relay.app.handle().clone();
     cancel_transfer(app.clone(), id.clone()).await.unwrap();
+    if let Some((code, ws)) = late_answer {
+        answer(code, ws).await;
+    }
     let ended = async {
         let told = relay.connection_or_error().await;
         while app.state::<SessionStore>().lock().await.contains_key(&id) {
@@ -776,7 +802,7 @@ async fn stuck_after_cancel(stage: &str, relay: &mut Relay, id: String) -> Optio
 #[tokio::test]
 async fn start_send_ends_when_a_person_cancels_and_the_other_side_is_silent() {
     let server = TestServer::start();
-    let stages = ["spake2", "cert_fingerprint", "relay_request"].map(async |stage| {
+    let stages = ["spake2", ANSWERED, "cert_fingerprint", "relay_request"].map(async |stage| {
         let mut relay = Relay::with_stored_rule(false).await;
         let photo = relay.folder.path().join("photo.jpg");
         std::fs::write(&photo, photo_bytes(1024)).unwrap();
@@ -792,8 +818,9 @@ async fn start_send_ends_when_a_person_cancels_and_the_other_side_is_silent() {
         signaling.wait_for_peer().await.unwrap();
         // It never connects, so the sender asks for the relay after ten seconds.
         let quic = QuicEndpoint::new(0).await.unwrap();
-        let _silent = silent_from(stage, signaling, &started.code, &quic).await;
-        stuck_after_cancel(stage, &mut relay, started.session_id).await
+        let mut silent = silent_from(stage, signaling, &started.code, &quic).await;
+        let late = (stage == ANSWERED).then_some((started.code.as_str(), &mut silent));
+        stuck_after_cancel(stage, &mut relay, started.session_id, late).await
     });
     let stuck: Vec<String> = join_all(stages).await.into_iter().flatten().collect();
     assert!(stuck.is_empty(), "{stuck:#?}");
@@ -805,6 +832,7 @@ async fn start_receive_ends_when_a_person_cancels_and_the_other_side_is_silent()
     let server = TestServer::start();
     let steps = [
         "spake2",
+        ANSWERED,
         "cert_fingerprint",
         "connection",
         "relay_request",
@@ -830,7 +858,7 @@ async fn start_receive_ends_when_a_person_cancels_and_the_other_side_is_silent()
         let url = Some(server.url.clone());
         let id = start_receive(app, code.clone(), into, url).await.unwrap();
         signaling.wait_for_peer().await.unwrap();
-        let _silent = silent_from(stage, signaling, &code, &quic).await;
+        let mut silent = silent_from(stage, signaling, &code, &quic).await;
         let mut _connection = None;
         if stage == "connection" {
             nobody.recv_from(&mut [0; 2048]).await.unwrap();
@@ -839,7 +867,8 @@ async fn start_receive_ends_when_a_person_cancels_and_the_other_side_is_silent()
             let connected = relay.connection_or_error().await;
             assert!(connected.contains("direct"), "{connected}");
         }
-        stuck_after_cancel(stage, &mut relay, id).await
+        let late = (stage == ANSWERED).then_some((code.as_str(), &mut silent));
+        stuck_after_cancel(stage, &mut relay, id, late).await
     });
     let stuck: Vec<String> = join_all(stages).await.into_iter().flatten().collect();
     assert!(stuck.is_empty(), "{stuck:#?}");
@@ -857,5 +886,8 @@ async fn start_receive_ends_when_a_person_cancels_and_the_server_is_silent() {
         .await
         .unwrap();
     let _silent = listener.accept().await.unwrap();
-    assert_eq!(stuck_after_cancel("server", &mut relay, id).await, None);
+    assert_eq!(
+        stuck_after_cancel("server", &mut relay, id, None).await,
+        None
+    );
 }
