@@ -13,11 +13,12 @@
 //    derived the same SPAKE2 key in the opposite role.
 // 6. Send "disconnect" and close
 
-use std::net::SocketAddr;
+use std::net::{SocketAddr, SocketAddrV4};
 
 use base64::prelude::*;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
+use serde_json::value::{to_raw_value, RawValue};
 use tokio_tungstenite::{
     connect_async_with_config,
     tungstenite::{protocol::WebSocketConfig, Error as WsError, Message},
@@ -27,6 +28,7 @@ use tracing::{debug, info, warn};
 use crate::crypto::aes_gcm::{ChunkDecryptor, ChunkEncryptor};
 use crate::crypto::session_keys::{Role, SessionKeys};
 use crate::error::{AppError, AppResult};
+use crate::network::homes;
 use crate::network::relay::kind;
 use crate::protocol::version::{is_peer_protocol_compatible, CURRENT_PROTOCOL_VERSION};
 use crate::transfer::code::{parse_nameplate, TransferCode};
@@ -56,8 +58,9 @@ struct SignalMessage {
     code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     peer_info: Option<PeerInfo>,
+    /// Not read with the message: a broken one must not lose the rest.
     #[serde(skip_serializing_if = "Option::is_none")]
-    payload: Option<serde_json::Value>,
+    payload: Option<Box<RawValue>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     protocol_version: Option<String>,
 }
@@ -87,6 +90,13 @@ const RELAY_SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 
 /// How long to wait for the signaling handshake, and for a sender's nameplate.
 pub const ALLOCATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The payload of a key confirmation.
+#[derive(Serialize, Deserialize)]
+struct Extra {
+    /// Sealed, see `homes`.
+    outside_address: String,
+}
 
 /// Associated data for a key-confirmation message sent by `role`.
 fn confirmation_aad(role: Role) -> Vec<u8> {
@@ -285,6 +295,20 @@ impl SignalingClient {
         our_fingerprint: &[u8; 32],
         encryption_key: &[u8; 32],
     ) -> AppResult<[u8; 32]> {
+        let confirmed = self.confirm(our_fingerprint, encryption_key, None).await?;
+        Ok(confirmed.0)
+    }
+
+    /// `exchange_cert_fingerprint` that also sends `our_address`, if there is
+    /// one, and returns the other side's, if a readable one came. It travels in
+    /// `payload`, sealed on its own: older copies ignore that field, and the
+    /// server passes it on. Whatever becomes of it, the confirmation is the same.
+    pub async fn confirm(
+        &mut self,
+        our_fingerprint: &[u8; 32],
+        encryption_key: &[u8; 32],
+        our_address: Option<SocketAddrV4>,
+    ) -> AppResult<([u8; 32], Option<SocketAddrV4>)> {
         let role = self.role.ok_or_else(|| {
             AppError::Crypto("key confirmation requires a registered role".into())
         })?;
@@ -294,6 +318,13 @@ impl SignalingClient {
         let encryptor = ChunkEncryptor::new(&keys.send, 0)?;
         let (ciphertext, nonce) =
             encryptor.encrypt_one(our_fingerprint, &confirmation_aad(role))?;
+
+        let payload = our_address
+            .map(|address| homes::seal(address, encryption_key, role))
+            .transpose()?
+            .map(|outside_address| to_raw_value(&Extra { outside_address }))
+            .transpose()
+            .map_err(|e| AppError::Serialization(e.to_string()))?;
 
         // Pack nonce + ciphertext and base64-encode
         let mut packed = Vec::with_capacity(12 + ciphertext.len());
@@ -307,7 +338,7 @@ impl SignalingClient {
             role: None,
             code: None,
             peer_info: None,
-            payload: None,
+            payload,
             protocol_version: None,
         };
         self.send_json(&msg).await?;
@@ -353,7 +384,14 @@ impl SignalingClient {
                     let mut fingerprint = [0u8; 32];
                     fingerprint.copy_from_slice(&plaintext);
                     debug!("signaling: received peer cert fingerprint");
-                    return Ok(fingerprint);
+                    let their_address = msg
+                        .payload
+                        .as_ref()
+                        .and_then(|payload| serde_json::from_str::<Extra>(payload.get()).ok())
+                        .and_then(|extra| {
+                            homes::unseal(&extra.outside_address, encryption_key, role)
+                        });
+                    return Ok((fingerprint, their_address));
                 }
                 "error" => {
                     return Err(refused("server", msg));
@@ -555,4 +593,73 @@ fn get_local_ip() -> Option<String> {
     socket.connect("8.8.8.8:80").ok()?;
     let addr = socket.local_addr().ok()?;
     Some(addr.ip().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{json, Value};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    /// Two clients joined by a server that passes on what they say, except that
+    /// the sender's payload becomes `payload`, if one is given.
+    async fn joined(payload: Option<Value>) -> (SignalingClient, SignalingClient) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let accept = || async {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(stream).await.unwrap()
+        };
+        let (mut sender, mut to_sender) = tokio::join!(
+            async { SignalingClient::open(&url, "/ws").await.unwrap() },
+            accept()
+        );
+        let (mut receiver, mut to_receiver) = tokio::join!(
+            async { SignalingClient::open(&url, "/ws/7").await.unwrap() },
+            accept()
+        );
+        sender.role = Some(Role::Sender);
+        receiver.role = Some(Role::Receiver);
+        tokio::spawn(async move {
+            let said = to_sender.next().await.unwrap().unwrap();
+            let mut json: Value = serde_json::from_str(said.to_text().unwrap()).unwrap();
+            if let Some(payload) = payload {
+                json["payload"] = payload;
+            }
+            let changed = Message::Text(json.to_string().into());
+            to_receiver.send(changed).await.unwrap();
+            let answer = to_receiver.next().await.unwrap().unwrap();
+            to_sender.send(answer).await.unwrap();
+        });
+        (sender, receiver)
+    }
+
+    /// Whatever becomes of an address, the fingerprints are confirmed as always.
+    #[tokio::test]
+    async fn an_address_does_not_change_the_confirmation() {
+        let ours: Option<SocketAddrV4> = Some("203.0.113.9:40001".parse().unwrap());
+        let theirs = Some("198.51.100.7:50002".parse().unwrap());
+        let broken = [
+            json!(null),
+            json!("a text"),
+            json!({ "outside_address": 7 }),
+            json!({ "outside_address": "bm90IGFuIGFkZHJlc3M=" }),
+            json!({ "outside_address": "x".repeat(1_000_000) }),
+            // Deeper than the library reads.
+            (0..1_000).fold(json!(7), |inner, _| json!([inner])),
+        ];
+        let mut cases = vec![(ours, None, ours), (None, None, None)];
+        cases.extend(broken.map(|payload| (ours, Some(payload), None)));
+        for (sent, payload, arrives) in cases {
+            let (mut sender, mut receiver) = joined(payload).await;
+            let key = [5; 32];
+            let (at_sender, at_receiver) = tokio::join!(
+                sender.confirm(&[1; 32], &key, sent),
+                receiver.confirm(&[2; 32], &key, theirs),
+            );
+            assert_eq!(at_sender.unwrap(), ([2; 32], theirs));
+            assert_eq!(at_receiver.unwrap(), ([1; 32], arrives));
+        }
+    }
 }

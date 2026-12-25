@@ -195,6 +195,9 @@ All three regression tests failed on `f43d036` and pass after the fix.
   96-bit nonce under the same direction key as the frames, so a collision with
   a frame nonce is possible only with negligible probability (about
   frames / 2^96), not impossible.
+- The outside address that may go with a confirmation (sealed with the same
+  direction key, another random nonce and its own associated data) is not
+  modeled. It only says where to look for the pinned certificate.
 - One file of one chunk per session, with fixed `seq0..seq3` constants. The
   receiver's zero-length path is reachable only by the attacker in 3.0.0,
   since the honest sender in the model always sends a chunk. ProVerif does
