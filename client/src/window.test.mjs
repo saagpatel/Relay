@@ -327,7 +327,7 @@ const triedThrice = () => new Promise((resolve) => setTimeout(resolve, 800));
 function lockBox(relay) {
   const box = () => relay.find('input[type="checkbox"]');
   return {
-    state: () => (box().indeterminate ? "unknown" : box().checked ? "on" : "off") + (box().disabled ? ", locked" : ""),
+    state: () => (box().indeterminate ? "unknown" : box().checked ? "on" : "off") + (box().getAttribute("aria-disabled") === "true" ? ", locked" : ""),
     async click() {
       box().click();
       await settle();
@@ -360,8 +360,10 @@ test("without an answer the lock box is neither on nor off, and Relay asks again
   relay.refused.add("get_require_post_quantum");
   await relay.press("Settings");
   const box = lockBox(relay);
-  assert.equal(box.state(), "unknown, locked");
-  assert.ok(relay.has("It is not known whether this is on."));
+  await box.click();
+  assert.equal(box.state(), "unknown, locked", "a click changes nothing");
+  assert.ok(!relay.calls.some(([command]) => command === "set_require_post_quantum"));
+  assert.match(relay.find('[role="status"]').textContent, /It is not known whether this is on\./);
   relay.refused.clear();
   await box.front();
   assert.equal(box.state(), "off");
@@ -374,10 +376,12 @@ test("while a change of the lock has no answer for long, the box is neither on n
   const box = lockBox(relay);
   let answer;
   relay.late.set("set_require_post_quantum", new Promise((resolve) => (answer = resolve)));
+  relay.find('input[type="checkbox"]').focus();
   await box.click();
   await new Promise((resolve) => setTimeout(resolve, 2100));
+  assert.equal(relay.document.activeElement.type, "checkbox", "the box keeps the focus");
   assert.equal(box.state(), "unknown, locked");
-  assert.ok(relay.has("Relay asks again when the last change has its answer."));
+  assert.ok(relay.has("The last change is still being saved. Relay asks again when it has its answer."));
   answer();
   await settle();
   assert.equal(box.state(), "on");
