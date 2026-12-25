@@ -80,7 +80,7 @@ export default function SendView() {
 
           <div class="flex gap-3">
             <button
-              class="flex-1 py-12 border-2 border-dashed border-[#333] hover:border-[#3b82f6] rounded-xl text-[#a0a0a0] hover:text-white transition-colors"
+              class="flex-1 py-12 border-2 border-dashed border-line hover:border-focus rounded-xl text-muted hover:text-fg transition-colors"
               onClick={selectFiles}
             >
               <div class="space-y-2">
@@ -90,7 +90,7 @@ export default function SendView() {
             </button>
 
             <button
-              class="flex-1 py-12 border-2 border-dashed border-[#333] hover:border-[#3b82f6] rounded-xl text-[#a0a0a0] hover:text-white transition-colors"
+              class="flex-1 py-12 border-2 border-dashed border-line hover:border-focus rounded-xl text-muted hover:text-fg transition-colors"
               onClick={selectFolder}
             >
               <div class="space-y-2">
@@ -108,7 +108,7 @@ export default function SendView() {
               }))}
             />
             <button
-              class="w-full py-3 bg-[#3b82f6] hover:bg-[#2563eb] disabled:opacity-40 disabled:cursor-not-allowed rounded-lg font-semibold transition-colors"
+              class="w-full py-3 bg-accent hover:bg-accent-strong text-on-accent disabled:opacity-40 disabled:cursor-not-allowed rounded-lg font-semibold transition-colors"
               onClick={handleSend}
               disabled={starting()}
             >
@@ -117,7 +117,7 @@ export default function SendView() {
           </Show>
 
           <button
-            class="text-sm text-[#a0a0a0] hover:text-white transition-colors"
+            class="text-sm text-muted hover:text-fg transition-colors"
             onClick={async () => {
               abandonStart();
               if (transfer.sessionId) await cancelTransfer(transfer.sessionId).catch(() => undefined);
@@ -132,17 +132,17 @@ export default function SendView() {
       <Show when={transfer.phase === "waiting"}>
         <div class="text-center space-y-6">
           <CodeDisplay code={transfer.code} />
-          <div class="flex items-center justify-center gap-2 text-[#a0a0a0]">
-            <div class="w-2 h-2 bg-[#3b82f6] rounded-full animate-pulse" />
+          <div class="flex items-center justify-center gap-2 text-muted">
+            <div class="w-2 h-2 bg-focus rounded-full animate-pulse" />
             <p>Waiting for receiver...</p>
           </div>
           <Show when={transfer.senderPort > 0}>
-            <p class="text-xs text-[#555]">
+            <p class="text-xs text-muted">
               Listening on port {transfer.senderPort}
             </p>
           </Show>
           <button
-            class="text-sm text-[#a0a0a0] hover:text-white transition-colors"
+            class="text-sm text-muted hover:text-fg transition-colors"
             onClick={async () => {
               abandonStart();
               // Release the session (and its nameplate) on the backend too.
