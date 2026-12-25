@@ -75,7 +75,7 @@ fn reason_for_sender(err: &AppError) -> Option<String> {
         }
         // The sender chose this name and has the file.
         AppError::FileNotSaved { name, .. } => Some(format!(
-            "'{name}' arrived damaged or could not be saved, so the receiver stopped"
+            "a file arrived damaged or could not be saved, so the receiver stopped: '{name}'"
         )),
         _ => Some("the receiver stopped because of an error, shown on its screen".into()),
     }
@@ -220,7 +220,7 @@ async fn receive_files(
                     .await?;
                 if reassembler.bytes_written() > files[idx].size {
                     return Err(AppError::FileNotSaved {
-                        name: files[idx].name.clone(),
+                        name: shown_path(&files[idx]),
                         why: "more arrived than was offered".into(),
                     });
                 }
@@ -262,7 +262,7 @@ async fn receive_files(
                         // Said as it is: it is not about this file.
                         AppError::Io(e) if e.kind() == std::io::ErrorKind::StorageFull => e.into(),
                         e => AppError::FileNotSaved {
-                            name: files[idx].name.clone(),
+                            name: shown_path(&files[idx]),
                             why: e.to_string(),
                         },
                     })?;
@@ -319,6 +319,11 @@ async fn receive_files(
     // sender's goodbye is only awaited so that closing does not cut it off.
     channel.recv().await.ok();
     Ok(())
+}
+
+/// What tells a file from the others: twenty of them can be named index.html.
+fn shown_path(file: &crate::protocol::messages::FileInfo) -> String {
+    file.relative_path.as_ref().unwrap_or(&file.name).clone()
 }
 
 /// Sanitize a relative path for folder transfers.
@@ -585,5 +590,9 @@ mod tests {
         let io = AppError::Io(std::io::Error::other("/home/ada/x: disk full"));
         assert!(!reason_for_sender(&io).unwrap().contains("ada"));
         assert!(reason_for_sender(&AppError::ConnectionLost).is_none());
+        // The sender cuts a reason. A long path does not push out what happened.
+        let (name, why) = ("folder/".repeat(50), String::new());
+        let long = reason_for_sender(&AppError::FileNotSaved { name, why }).unwrap();
+        assert!(short_reason(&long).contains("arrived damaged"), "{long}");
     }
 }

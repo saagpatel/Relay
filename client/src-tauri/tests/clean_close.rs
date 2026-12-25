@@ -276,14 +276,19 @@ async fn a_busy_sender_learns_why_the_receiver_stopped() {
 }
 
 /// The second of three files is not the one that was offered any more, shorter
-/// or longer. Both sides name it. The file before it stays, nothing else does.
+/// or longer. All have the same name, so both sides name its folder too. The
+/// file before it stays, no other does.
 #[tokio::test]
 async fn a_damaged_file_is_named_on_both_sides() {
     short_limit();
     for size in [9, 5000] {
         let work = tempfile::tempdir().unwrap();
         let out = tempfile::tempdir().unwrap();
-        let files = make_files(work.path(), 3, 3000);
+        let mut files = make_files(work.path(), 3, 3000);
+        for (folder, (_, info)) in ["a", "b", "c"].into_iter().zip(&mut files) {
+            info.name = "index.html".into();
+            info.relative_path = Some(format!("{folder}/index.html"));
+        }
         std::fs::write(&files[1].0, vec![1; size]).unwrap();
         let pair = Pair::new().await;
         let (sent, received) = within(20, async {
@@ -292,9 +297,12 @@ async fn a_damaged_file_is_named_on_both_sides() {
         .await;
         for side in [sent, received] {
             let told = side.unwrap_err().to_string();
-            assert!(told.contains("file-0001.bin"), "{size}: {told}");
+            assert!(told.contains("b/index.html"), "{size}: {told}");
         }
-        assert_eq!(names(out.path()), ["file-0000.bin"]);
+        assert_eq!(names(&out.path().join("a")), ["index.html"]);
+        for later in ["b", "c"] {
+            assert!(names(&out.path().join(later)).is_empty());
+        }
     }
 }
 
