@@ -6,7 +6,7 @@ import { formatBytes } from "../lib/format";
 import { useStartGuard } from "../lib/start-guard.mjs";
 import { startSession } from "../lib/start-session.mjs";
 import { acceptOffer } from "../lib/end-session.mjs";
-import { backend, cancelAbandoned, couldNotStop, leaveTransfer } from "../lib/leave-transfer";
+import { backend, cancelAbandoned, couldNotStop, leaveTransfer, wanted } from "../lib/leave-transfer";
 import CodeInput from "./CodeInput";
 import FileList from "./FileList";
 
@@ -48,6 +48,8 @@ export default function ReceiveView() {
 
   async function handleAccept() {
     const sessionId = transfer.sessionId;
+    // A Decline may have failed before. "Try again" must not stop it now.
+    wanted(sessionId);
     const failed = await acceptOffer(sessionId, backend);
     if (!failed) return;
     if (!failed.ended) return couldNotStop(sessionId);

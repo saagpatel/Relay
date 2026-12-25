@@ -33,3 +33,12 @@ export function moveChoice(key, chosen, count) {
   if (key === "ArrowUp") return chosen <= 0 ? count - 1 : chosen - 1;
   return chosen;
 }
+
+/**
+ * Whether a key belongs to an input method that puts a word together. WebKit reports
+ * the key that ends it afterwards, and only the old key code 229 tells.
+ * @param {KeyboardEvent} e
+ */
+export function composing(e) {
+  return e.isComposing || e.keyCode === 229;
+}

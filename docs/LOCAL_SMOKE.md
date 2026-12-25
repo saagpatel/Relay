@@ -136,7 +136,7 @@ This must be validated before a public release claim.
 
 Pass:
 - A real transfer completes when direct QUIC is unavailable
-- UI shows `Relay`
+- The status line reads `Relayed, older lock`
 
 Fail:
 - Fallback never activates

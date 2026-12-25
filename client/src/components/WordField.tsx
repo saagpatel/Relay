@@ -1,6 +1,6 @@
 import { createSignal, createUniqueId, For, Show } from "solid-js";
 import { WORDLIST } from "../lib/wordlist";
-import { moveChoice, suggest } from "../lib/code-entry.mjs";
+import { composing, moveChoice, suggest } from "../lib/code-entry.mjs";
 
 interface Props {
   label: string;
@@ -38,8 +38,7 @@ export default function WordField(props: Props) {
   }
 
   function handleKeyDown(e: KeyboardEvent) {
-    // These keys belong to an input method while it puts a word together.
-    if (e.isComposing) return;
+    if (composing(e)) return;
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
       if (!open()) show();
