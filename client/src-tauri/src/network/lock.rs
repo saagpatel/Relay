@@ -75,21 +75,17 @@ impl KxPolicy {
     }
 }
 
-/// Holds the group the most recent handshake completed with.
+/// The key-exchange group one handshake completed with.
+///
+/// Each handshake has its own record (see `recording_provider`), so nothing
+/// another connection does can reach it. As a second guard a record only moves
+/// toward the older lock: once a group other than the hybrid one completed, a
+/// later hybrid completion does not replace it, and a record is never cleared.
 #[derive(Debug, Clone, Default)]
 pub struct KxRecorder(Arc<Mutex<Option<NamedGroup>>>);
 
 impl KxRecorder {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Forget the previous handshake before starting the next one.
-    pub fn clear(&self) {
-        self.set(None);
-    }
-
-    /// The group the last handshake completed with, if one completed.
+    /// The group the handshake completed with, if one completed.
     pub fn group(&self) -> Option<NamedGroup> {
         self.0.lock().map(|g| *g).unwrap_or(None)
     }
@@ -98,78 +94,29 @@ impl KxRecorder {
         KeyLock::from_group(self.group())
     }
 
-    fn set(&self, group: Option<NamedGroup>) {
+    fn note(&self, group: NamedGroup) {
         if let Ok(mut slot) = self.0.lock() {
-            *slot = group;
+            if matches!(*slot, None | Some(NamedGroup::X25519MLKEM768)) {
+                *slot = Some(group);
+            }
         }
     }
 }
 
-/// A recorder and the provider that reports to it, on loan to one endpoint
-/// direction. The lease is returned by dropping it.
-pub struct Leased {
-    pub recorder: KxRecorder,
-    pub provider: Arc<CryptoProvider>,
-    /// Held while the loan lasts; the pool sees it come back when this is the
-    /// only copy left.
-    pub lease: Arc<()>,
-}
-
-struct PoolEntry {
-    policy: KxPolicy,
-    lease: Arc<()>,
-    recorder: KxRecorder,
-    provider: Arc<CryptoProvider>,
-}
-
-static POOL: Mutex<Vec<PoolEntry>> = Mutex::new(Vec::new());
-
-/// Lend a recording provider for `policy`.
+/// aws-lc-rs with every key-exchange group wrapped to report to a new record.
 ///
-/// rustls wants `&'static` groups, so the wrappers behind a provider can never
-/// be freed. Instead of making new ones for every endpoint, finished ones are
-/// reused: an entry is lent again only when nobody holds its lease, so the
-/// total ever made is the most endpoints open at once, not the number of
-/// transfers. Entries are handed out under the pool's lock, so two endpoints
-/// never share one.
-pub fn lease_provider(policy: KxPolicy) -> Leased {
-    let mut pool = POOL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(entry) = pool
-        .iter()
-        .find(|e| e.policy == policy && Arc::strong_count(&e.lease) == 1)
-    {
-        // Forget what the previous borrower's last handshake recorded.
-        entry.recorder.clear();
-        return Leased {
-            recorder: entry.recorder.clone(),
-            provider: entry.provider.clone(),
-            lease: entry.lease.clone(),
-        };
-    }
-    let recorder = KxRecorder::new();
-    let provider = recording_provider(&recorder, policy);
-    let lease = Arc::new(());
-    pool.push(PoolEntry {
-        policy,
-        lease: lease.clone(),
-        recorder: recorder.clone(),
-        provider: provider.clone(),
-    });
-    Leased {
-        recorder,
-        provider,
-        lease,
-    }
-}
-
-/// aws-lc-rs with every key-exchange group wrapped to report to `recorder`.
+/// Use the provider for one handshake only: the record is that handshake's.
 ///
 /// With `KxPolicy::PostQuantumOnly` the provider offers and accepts the hybrid
 /// group only, so a peer without it fails the handshake instead of falling
 /// back to X25519.
 ///
-/// Prefer `lease_provider`: the wrappers are leaked (see there).
-fn recording_provider(recorder: &KxRecorder, policy: KxPolicy) -> Arc<CryptoProvider> {
+/// rustls wants `&'static` groups, so the wrappers and the record are never
+/// freed. That costs at most about 200 bytes for each handshake (24 for each of
+/// the four groups, and the record). Sharing them between handshakes would save
+/// that, but a late handshake could then write into another one's record.
+pub(crate) fn recording_provider(policy: KxPolicy) -> (Arc<CryptoProvider>, KxRecorder) {
+    let recorder = KxRecorder::default();
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     match policy {
         KxPolicy::Preferred => {}
@@ -187,7 +134,7 @@ fn recording_provider(recorder: &KxRecorder, policy: KxPolicy) -> Arc<CryptoProv
             wrapped
         })
         .collect();
-    Arc::new(provider)
+    (Arc::new(provider), recorder)
 }
 
 #[derive(Debug)]
@@ -206,7 +153,7 @@ impl SupportedKxGroup for RecordingGroup {
 
     fn start_and_complete(&self, peer_pub_key: &[u8]) -> Result<CompletedKeyExchange, Error> {
         let done = self.inner.start_and_complete(peer_pub_key)?;
-        self.recorder.set(Some(done.group));
+        self.recorder.note(done.group);
         Ok(done)
     }
 
@@ -236,7 +183,7 @@ impl ActiveKeyExchange for RecordingExchange {
     fn complete(self: Box<Self>, peer_pub_key: &[u8]) -> Result<SharedSecret, Error> {
         let group = self.inner.group();
         let secret = self.inner.complete(peer_pub_key)?;
-        self.recorder.set(Some(group));
+        self.recorder.note(group);
         Ok(secret)
     }
 
@@ -249,7 +196,7 @@ impl ActiveKeyExchange for RecordingExchange {
         let secret = self
             .inner
             .complete_for_tls_version(peer_pub_key, tls_version)?;
-        self.recorder.set(Some(group));
+        self.recorder.note(group);
         Ok(secret)
     }
 
@@ -264,7 +211,9 @@ impl ActiveKeyExchange for RecordingExchange {
         // The peer chose the classical half of our hybrid offer.
         let group = self.inner.hybrid_component().map(|(group, _)| group);
         let secret = self.inner.complete_hybrid_component(peer_pub_key)?;
-        self.recorder.set(group);
+        if let Some(group) = group {
+            self.recorder.note(group);
+        }
         Ok(secret)
     }
 
@@ -285,48 +234,42 @@ impl ActiveKeyExchange for RecordingExchange {
 mod tests {
     use super::*;
 
-    /// How many classical-only sets exist. No other unit test lends one, so
-    /// tests running at the same time cannot change the count.
-    fn sets_made() -> usize {
-        let pool = POOL.lock().unwrap();
-        pool.iter()
-            .filter(|e| e.policy == KxPolicy::ClassicalOnly)
-            .count()
+    /// Finish `exchange` against a peer that uses `group`.
+    fn finish(exchange: Box<dyn ActiveKeyExchange>, group: &dyn SupportedKxGroup) {
+        let peer = group.start_and_complete(exchange.pub_key()).unwrap();
+        exchange.complete(&peer.pub_key).unwrap();
     }
 
+    /// An old handshake that outlives its endpoint finishes its hybrid exchange
+    /// after a new handshake finished a classical one.
     #[test]
-    fn live_loans_never_share_a_set_and_returned_ones_are_reused() {
-        let first = lease_provider(KxPolicy::ClassicalOnly);
-        let second = lease_provider(KxPolicy::ClassicalOnly);
-        assert!(
-            !Arc::ptr_eq(&first.lease, &second.lease),
-            "two live loans share one provider set"
-        );
-        first.recorder.set(Some(NamedGroup::X25519));
-        second.recorder.set(Some(NamedGroup::X25519));
-        drop((first, second));
+    fn a_late_exchange_cannot_change_another_handshakes_record() {
+        let (old_provider, old_record) = recording_provider(KxPolicy::Preferred);
+        let old_exchange = old_provider.kx_groups[0].start().unwrap();
+        drop(old_provider);
 
-        // Fifty more endpoints' worth of loans, one at a time: no new sets.
-        assert_eq!(sets_made(), 2);
-        for _ in 0..50 {
-            let loan = lease_provider(KxPolicy::ClassicalOnly);
-            assert_eq!(
-                loan.recorder.group(),
-                None,
-                "a reused set kept an old record"
-            );
-            drop(loan);
-        }
-        assert_eq!(sets_made(), 2, "the pool grew for sequential loans");
+        let (new_provider, new_record) = recording_provider(KxPolicy::ClassicalOnly);
+        finish(new_provider.kx_groups[0].start().unwrap(), X25519);
+        assert_eq!(new_record.group(), Some(NamedGroup::X25519));
 
-        // Another policy never gets one of them.
-        let a = lease_provider(KxPolicy::Preferred);
-        let b = lease_provider(KxPolicy::ClassicalOnly);
-        assert!(!Arc::ptr_eq(&a.lease, &b.lease));
-        assert_ne!(
-            a.provider.kx_groups.len(),
-            b.provider.kx_groups.len(),
-            "a classical-only set offers one group; the default offers more"
-        );
+        finish(old_exchange, X25519MLKEM768);
+        assert_eq!(old_record.lock(), KeyLock::PostQuantum);
+        assert_eq!(new_record.group(), Some(NamedGroup::X25519));
+        assert_eq!(new_record.lock(), KeyLock::Classical);
+    }
+
+    /// Even two exchanges on one record cannot turn the older lock into the new one.
+    #[test]
+    fn a_record_never_goes_back_to_post_quantum() {
+        let (provider, record) = recording_provider(KxPolicy::Preferred);
+        let hybrid = provider.kx_groups[0].start().unwrap();
+        let classical = provider
+            .kx_groups
+            .iter()
+            .find(|g| g.name() == NamedGroup::X25519)
+            .unwrap();
+        finish(classical.start().unwrap(), X25519);
+        finish(hybrid, X25519MLKEM768);
+        assert_eq!(record.lock(), KeyLock::Classical);
     }
 }
