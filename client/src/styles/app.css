@@ -77,12 +77,6 @@
   --color-on-scrim-muted: var(--on-scrim-muted);
 }
 
-* {
-  margin: 0;
-  padding: 0;
-  box-sizing: border-box;
-}
-
 html,
 body,
 #root {
