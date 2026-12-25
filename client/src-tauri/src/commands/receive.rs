@@ -97,13 +97,17 @@ pub async fn start_receive(
             cleanup_id.clone(),
         );
         let cancel_wait = cancel_token.clone();
-        let result = tokio::select! {
-            _ = cancel_wait.cancelled() => Err(crate::error::AppError::Cancelled),
-            result = run_receive_with_signaling(
-                receive_session_id, save_path, &code_clone, &server_url,
-                progress_tx.clone(), accept_rx, cancel_token, policy,
-            ) => result,
-        };
+        let transfer = run_receive_with_signaling(
+            receive_session_id,
+            save_path,
+            &code_clone,
+            &server_url,
+            progress_tx.clone(),
+            accept_rx,
+            cancel_token,
+            policy,
+        );
+        let result = crate::commands::transfer::until_cancelled(cancel_wait, transfer).await;
 
         match result {
             Ok(()) => {

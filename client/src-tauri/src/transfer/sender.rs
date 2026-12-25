@@ -71,6 +71,16 @@ async fn last_word(channel: &mut SecureChannel<'_>) -> AppError {
         .unwrap_or(AppError::ConnectionLost)
 }
 
+/// Say that a person cancelled, and wait a moment for the receiver to close, so
+/// that closing here does not cut the message off.
+async fn tell_cancelled(channel: &mut SecureChannel<'_>) -> AppError {
+    let reason = "cancelled by sender".into();
+    if channel.send(&PeerMessage::Cancel { reason }).await.is_ok() {
+        channel.linger(Duration::from_millis(1500)).await;
+    }
+    AppError::Cancelled
+}
+
 fn peer_cancelled(reason: &str) -> AppError {
     AppError::Transfer(format!("peer cancelled: {}", short_reason(reason)))
 }
@@ -106,6 +116,11 @@ async fn send_session(
 
     let total_bytes: u64 = file_infos.iter().map(|f| f.size).sum();
 
+    // Cancelled while a big folder was listed: the names do not go out.
+    if cancel.is_cancelled() {
+        return Err(tell_cancelled(channel).await);
+    }
+
     // Send file offer
     channel
         .send(&PeerMessage::FileOffer {
@@ -115,7 +130,10 @@ async fn send_session(
         .await?;
 
     // Wait for accept/decline: a person decides, so this wait is long.
-    let response = channel.recv_within(ACCEPT_WAIT).await?;
+    let response = tokio::select! {
+        response = channel.recv_within(ACCEPT_WAIT) => response?,
+        _ = cancel.cancelled() => return Err(tell_cancelled(channel).await),
+    };
     match response {
         PeerMessage::FileAccept => {
             info!("sender: peer accepted transfer");
@@ -152,7 +170,7 @@ async fn send_session(
     // One half sends files, the other reads the confirmations. The transfer is
     // done when every file is confirmed, so only the reader can end it well.
     let flow = Flow::new();
-    {
+    let cancelled = {
         let (mut to_receiver, mut from_receiver) = channel.split();
         let send_files = send_files(
             &session_id,
@@ -174,23 +192,30 @@ async fn send_session(
         );
         tokio::pin!(send_files, confirmations);
         let mut sending = true;
+        // Says whether it was cancelled.
         loop {
             tokio::select! {
                 confirmed = &mut confirmations => {
                     confirmed?;
-                    break;
+                    break false;
                 }
+                // While it sends, the sending half stops between two frames.
+                _ = cancel.cancelled(), if !sending => break true,
                 sent = &mut send_files, if sending => {
                     sending = false;
                     match sent {
                         // The receiver may have said why it stopped before it
                         // closed. The reader finds that, or the same loss.
                         Err(AppError::ConnectionLost) => {}
+                        Err(AppError::Cancelled) => break true,
                         other => other?,
                     }
                 }
             }
         }
+    };
+    if cancelled {
+        return Err(tell_cancelled(channel).await);
     }
 
     // The receiver has confirmed that it verified and saved every file, so the
@@ -312,9 +337,11 @@ async fn send_files(
 ) -> AppResult<()> {
     for (file_index, path) in files.iter().enumerate() {
         // Every confirmation frees a place again.
-        flow.places
-            .acquire()
-            .await
+        let place = tokio::select! {
+            place = flow.places.acquire() => place,
+            _ = cancel.cancelled() => return Err(AppError::Cancelled),
+        };
+        place
             .map_err(|_| AppError::Transfer("the window is closed".into()))?
             .forget();
         let wire_index = u16::try_from(file_index)
@@ -326,17 +353,15 @@ async fn send_files(
         info!("sender: sending file '{file_name}'");
 
         // Send chunks
-        while let Some((data, nonce, chunk_index)) = chunker.next_chunk().await? {
-            if cancel.is_cancelled() {
-                channel
-                    .send(&PeerMessage::Cancel {
-                        reason: "cancelled by sender".into(),
-                    })
-                    .await
-                    .ok();
-                return Err(AppError::Cancelled);
-            }
-
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(AppError::Cancelled),
+                chunk = chunker.next_chunk() => chunk?,
+            };
+            let Some((data, nonce, chunk_index)) = chunk else {
+                break;
+            };
             let chunk_len = data.len().saturating_sub(16) as u64;
             let chunk = PeerMessage::FileChunk {
                 file_index: wire_index,
@@ -374,7 +399,10 @@ async fn send_files(
         // the network meanwhile. What went out behind a big one would fill every
         // buffer on the way, and a relay gives up after ten seconds of that.
         if file_infos[file_index].size >= BIG_FILE {
-            flow.all_confirmed().await?;
+            tokio::select! {
+                confirmed = flow.all_confirmed() => confirmed?,
+                _ = cancel.cancelled() => return Err(AppError::Cancelled),
+            }
         }
     }
     Ok(())

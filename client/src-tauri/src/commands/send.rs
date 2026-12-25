@@ -109,13 +109,15 @@ pub async fn start_send(
         let _cleanup_guard =
             crate::commands::transfer::SessionCleanupGuard::new(store, None, cleanup_id.clone());
         let cancel_wait = cancel_token.clone();
-        let result = tokio::select! {
-            _ = cancel_wait.cancelled() => Err(crate::error::AppError::Cancelled),
-            result = run_send_with_signaling(
-                input_paths, quic, &code_clone,
-                signaling, (cleanup_id.clone(), progress_tx.clone()), cancel_token,
-            ) => result,
-        };
+        let transfer = run_send_with_signaling(
+            input_paths,
+            quic,
+            &code_clone,
+            signaling,
+            (cleanup_id.clone(), progress_tx.clone()),
+            cancel_token,
+        );
+        let result = crate::commands::transfer::until_cancelled(cancel_wait, transfer).await;
 
         match result {
             Ok(()) => {

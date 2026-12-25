@@ -115,6 +115,10 @@ async fn receive_files(
             }
             files
         }
+        PeerMessage::Cancel { reason } => {
+            let reason = short_reason(&reason);
+            return Err(AppError::Transfer(format!("sender cancelled: {reason}")));
+        }
         _ => return Err(AppError::Transfer("expected FileOffer message".into())),
     };
 
