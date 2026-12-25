@@ -20,12 +20,14 @@ pub fn is_reserved(relative: &Path) -> bool {
 }
 
 /// The same question for a folder that exists, by its real path: a link can lead
-/// there. The disk is asked as well: many take other spellings (a long s, a
-/// ligature) for the same name.
+/// there. The name decides on every disk. The disk is asked as well, in case it
+/// takes a spelling for the same name that `is_reserved` does not know.
 pub fn leads_into_reserved(root: &Path, folder: &Path) -> bool {
-    if folder.strip_prefix(root).is_ok_and(is_reserved) {
-        return true;
-    }
+    folder.strip_prefix(root).is_ok_and(is_reserved) || is_reserved_on_disk(root, folder)
+}
+
+/// Whether the disk says that `folder`, or one above it, is the reserved one.
+fn is_reserved_on_disk(root: &Path, folder: &Path) -> bool {
     folder
         .ancestors()
         .take_while(|above| *above != root)
@@ -84,24 +86,46 @@ mod tests {
         assert!(was_replaced(&theirs.join("x"), &open).is_err());
     }
 
-    /// The disk decides whether another spelling is the same folder. On a Mac it
-    /// is for these two; on most Linux disks it is not.
+    /// By the name alone, so on every disk and system: none of these exists.
     #[test]
-    fn other_spellings_of_the_reserved_name_are_found_by_the_disk() {
-        for (spelling, inside) in [
-            (".relay-unfini\u{17f}hed", ""),
-            ("holiday/.relay-un\u{fb01}nished", "x/y"),
+    fn a_real_path_into_the_reserved_folder_is_known_by_its_name() {
+        let root = Path::new("/r");
+        for inside in [
+            "/r/.relay-unfinished",
+            "/r/.relay-unfinished/x",
+            "/r/holiday/.Relay-Unfinished/x/y",
+            "/r/.relay-unfini\u{17f}hed",
+            "/r/holiday/.relay-un\u{fb01}nished/x",
         ] {
+            assert!(leads_into_reserved(root, Path::new(inside)), "{inside}");
+        }
+        for outside in ["/r", "/r/holiday", "/r/relay-unfinished/x"] {
+            assert!(!leads_into_reserved(root, Path::new(outside)), "{outside}");
+        }
+        // What lies above the chosen folder does not count.
+        let root = Path::new("/r/.relay-unfinished/x");
+        assert!(!leads_into_reserved(root, &root.join("holiday")));
+    }
+
+    /// The disk alone. Whether it takes another spelling for the same folder is
+    /// its own affair: most Macs do for these two, most Linux disks do not.
+    #[cfg(unix)]
+    #[test]
+    fn the_disk_knows_the_reserved_folder_by_any_name_it_takes_for_it() {
+        for spelling in [FOLDER, ".relay-unfini\u{17f}hed", ".relay-un\u{fb01}nished"] {
             let root = tempfile::tempdir().unwrap();
-            let folder = root.path().join(spelling);
-            std::fs::create_dir_all(folder.join(inside)).unwrap();
+            let folder = root.path().join("holiday").join(spelling);
+            std::fs::create_dir_all(folder.join("x")).unwrap();
             let same = folder.with_file_name(FOLDER).exists();
-            let found = leads_into_reserved(root.path(), &folder.join(inside));
-            assert_eq!(found, same, "{spelling}");
-            let real = root.path().join("a").join(FOLDER);
-            std::fs::create_dir_all(real.join("b")).unwrap();
-            assert!(leads_into_reserved(root.path(), &real.join("b")));
-            assert!(!leads_into_reserved(root.path(), &root.path().join("a")));
+            assert!(same || spelling != FOLDER);
+            for inside in [&folder, &folder.join("x")] {
+                assert_eq!(is_reserved_on_disk(root.path(), inside), same, "{spelling}");
+            }
+            // The reserved folder is there, and this one is beside it.
+            std::fs::create_dir_all(folder.with_file_name(FOLDER)).unwrap();
+            let beside = folder.with_file_name("beside");
+            std::fs::create_dir(&beside).unwrap();
+            assert!(!is_reserved_on_disk(root.path(), &beside));
         }
     }
 }
