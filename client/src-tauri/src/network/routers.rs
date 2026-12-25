@@ -218,7 +218,7 @@ mod tests {
         let accept = async {
             if sender_knocks {
                 let peer = receiver_seen.into();
-                sender.accept_peer_behind_router(peer, receiver_pin).await
+                sender.accept_peer_behind_router(peer).await
             } else {
                 sender.accept_peer_with_lock().await
             }
@@ -262,5 +262,23 @@ mod tests {
             they_meet(blocking, blocking, true),
         );
         assert_eq!([one, two, both], [false; 3]);
+    }
+
+    /// Only the pinned peer, though the other one is where it is said to be.
+    #[tokio::test]
+    async fn the_pin_decides_who_is_accepted_and_has_to_be_there() {
+        let world = Arc::new(World::default());
+        let [sender, other] = [0, 1].map(|_| {
+            let socket = world.computer(world.home(Habit::Friendly), "192.168.1.20:50000");
+            let seen = SocketAddr::from(socket.seen_from_outside());
+            (QuicEndpoint::on_pretend_socket(socket).unwrap(), seen)
+        });
+        let unpinned = timeout(LIMIT, sender.0.accept_peer_behind_router(other.1)).await;
+        assert!(unpinned.expect("it waited").is_err());
+        sender.0.pin_peer([7; 32]).unwrap();
+        let accept = timeout(LIMIT, sender.0.accept_peer_behind_router(other.1));
+        let connect = other.0.connect(sender.1, sender.0.cert_fingerprint());
+        let (accepted, _) = tokio::join!(accept, timeout(LIMIT, connect));
+        assert!(accepted.is_err(), "it took another peer");
     }
 }
