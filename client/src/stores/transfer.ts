@@ -46,7 +46,7 @@ export interface TransferStore {
   progress: TransferProgress;
   summary: TransferSummary;
   error: string;
-  connectionType: "direct" | "relay" | "negotiating";
+  connectionType: "direct" | "relay" | "other" | "negotiating";
   /** Key exchange of the connection; anything but "post_quantum" is shown as the older lock. */
   connectionLock: "post_quantum" | "classical" | "unknown";
 }

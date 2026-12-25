@@ -4,7 +4,7 @@ import { settings, applyTheme } from "./stores/settings";
 import { onTransferProgress, cancelTransfer, type ProgressEvent } from "./lib/tauri-bridge";
 import { open } from "@tauri-apps/plugin-dialog";
 import { phaseForState } from "./lib/phase-transition.mjs";
-import { lockForEvent } from "./lib/connection-line.mjs";
+import { connectionForEvent } from "./lib/connection-line.mjs";
 import SendView from "./components/SendView";
 import ReceiveView from "./components/ReceiveView";
 import TransferProgress from "./components/TransferProgress";
@@ -217,14 +217,7 @@ export default function App() {
         }
         break;
       case "connectionTypeChanged":
-        setTransfer(
-          "connectionType",
-          event.connection_type === "relay" ? "relay" : "direct"
-        );
-        setTransfer(
-          "connectionLock",
-          lockForEvent(event.connection_type, event.lock)
-        );
+        setTransfer(connectionForEvent(event.connection_type, event.lock));
         break;
     }
   }
@@ -335,7 +328,7 @@ function ErrorScreen() {
       <div class="w-16 h-16 mx-auto rounded-full bg-bad/20 flex items-center justify-center">
         <span class="text-bad text-2xl">!</span>
       </div>
-      <div class="space-y-2">
+      <div class="space-y-2" role="alert">
         <h2 class="text-xl font-semibold">Transfer Failed</h2>
         <p class="text-muted">{transfer.error}</p>
       </div>

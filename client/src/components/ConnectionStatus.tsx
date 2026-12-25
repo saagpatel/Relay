@@ -3,7 +3,7 @@ import { transfer } from "../stores/transfer";
 import { connectionLine, connectionTone } from "../lib/connection-line.mjs";
 
 /**
- * Status bar for a transfer in progress: how the peers are connected and which
+ * Status bar for a transfer, during and after it: how the peers are connected and which
  * lock secured it. The text comes from connectionLine so the wording lives in
  * one tested place.
  */
@@ -13,7 +13,10 @@ export default function ConnectionStatus() {
     transfer.phase === "connecting" ||
     transfer.phase === "waiting" ||
     // The receiver sees the lock before pressing Accept.
-    transfer.phase === "offer";
+    transfer.phase === "offer" ||
+    // It stays when the transfer is done: a small file is over before anyone
+    // can read it.
+    (transfer.phase === "completed" && transfer.connectionType !== "negotiating");
 
   const tone = () => connectionTone(transfer.connectionType, transfer.connectionLock);
 
