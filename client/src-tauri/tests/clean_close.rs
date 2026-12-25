@@ -275,6 +275,37 @@ async fn a_busy_sender_learns_why_the_receiver_stopped() {
     }
 }
 
+/// The second of three files is not the one that was offered any more, shorter
+/// or longer. All have the same name, so both sides name its folder too. The
+/// file before it stays, no other does.
+#[tokio::test]
+async fn a_damaged_file_is_named_on_both_sides() {
+    short_limit();
+    for size in [9, 5000] {
+        let work = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let mut files = make_files(work.path(), 3, 3000);
+        for (folder, (_, info)) in ["a", "b", "c"].into_iter().zip(&mut files) {
+            info.name = "index.html".into();
+            info.relative_path = Some(format!("{folder}/index.html"));
+        }
+        std::fs::write(&files[1].0, vec![1; size]).unwrap();
+        let pair = Pair::new().await;
+        let (sent, received) = within(20, async {
+            tokio::join!(pair.send(&files), pair.receive(out.path(), AT_ONCE))
+        })
+        .await;
+        for side in [sent, received] {
+            let told = side.unwrap_err().to_string();
+            assert!(told.contains("b/index.html"), "{size}: {told}");
+        }
+        assert_eq!(names(&out.path().join("a")), ["index.html"]);
+        for later in ["b", "c"] {
+            assert!(names(&out.path().join(later)).is_empty());
+        }
+    }
+}
+
 /// The connection stops taking data first, and the reason comes after.
 #[tokio::test]
 async fn a_reason_that_comes_after_the_loss_is_still_found() {
