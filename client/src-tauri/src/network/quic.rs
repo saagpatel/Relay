@@ -1,17 +1,31 @@
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
-use quinn::{Connection, Endpoint, ServerConfig};
+use quinn::{Connection, Endpoint, Incoming, ServerConfig};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, NamedGroup, SignatureScheme};
 use sha2::{Digest, Sha256};
+use tokio::sync::{mpsc, Mutex, OwnedSemaphorePermit, Semaphore};
 use tracing::{info, warn};
 
 use crate::error::{AppError, AppResult};
 use crate::network::lock::{self, negotiated_group, recording_provider, KeyLock, KxPolicy};
+
+/// How many incoming handshakes one endpoint runs at once. Each gives its place
+/// back when it ends, however it ends.
+pub const MAX_HANDSHAKES: usize = 32;
+
+/// How long one incoming handshake may take. A peer that starts one and falls
+/// silent would otherwise keep its place for quinn's idle limit, 30 seconds.
+/// From here on a handshake needs one round trip (two after a hello retry) and
+/// about 8 KB, post-quantum keys and padding included. QUIC repeats a lost
+/// flight after one second, so a slow line that also loses one still fits.
+pub const HANDSHAKE_LIMIT: Duration = Duration::from_secs(3);
 
 /// SHA-256 of a DER certificate: what peers exchange during key confirmation.
 pub fn fingerprint(cert: &CertificateDer<'_>) -> [u8; 32] {
@@ -36,6 +50,67 @@ pub struct QuicEndpoint {
     expected_client: Arc<RwLock<Option<[u8; 32]>>>,
     /// Which key-exchange groups this endpoint offers and accepts.
     policy: KxPolicy,
+    incoming: IncomingHandshakes,
+}
+
+/// The incoming handshakes of one endpoint, shared by all callers that wait in
+/// `accept_peer`, so that none of them drops a connection meant for another.
+struct IncomingHandshakes {
+    places: Arc<Semaphore>,
+    callers: Arc<AtomicUsize>,
+    done: mpsc::UnboundedSender<Connection>,
+    /// Connections whose handshake and pin check succeeded.
+    accepted: Mutex<mpsc::UnboundedReceiver<Connection>>,
+}
+
+impl IncomingHandshakes {
+    fn new() -> Self {
+        let (done, accepted) = mpsc::unbounded_channel();
+        Self {
+            places: Arc::new(Semaphore::new(MAX_HANDSHAKES)),
+            callers: Arc::default(),
+            done,
+            accepted: Mutex::new(accepted),
+        }
+    }
+
+    /// Finish this handshake beside the others, in the place it was given.
+    fn run(&self, incoming: Incoming, place: OwnedSemaphorePermit) {
+        let (callers, done) = (self.callers.clone(), self.done.clone());
+        tokio::spawn(async move {
+            let _place = place;
+            let remote = incoming.remote_address();
+            match tokio::time::timeout(HANDSHAKE_LIMIT, incoming).await {
+                // Dropping a connection nobody waits for closes it.
+                Ok(Ok(conn)) if callers.load(Ordering::SeqCst) > 0 => drop(done.send(conn)),
+                Ok(Ok(_)) => info!("closed QUIC connection from {remote}: nobody waits for it"),
+                Ok(Err(e)) => warn!("rejected QUIC connection from {remote}: {e}"),
+                Err(_) => warn!("gave up on a QUIC handshake from {remote}: too slow"),
+            }
+        });
+    }
+}
+
+/// Counts one caller for as long as it waits.
+struct Caller<'a>(&'a IncomingHandshakes);
+
+impl<'a> Caller<'a> {
+    fn new(handshakes: &'a IncomingHandshakes) -> Self {
+        handshakes.callers.fetch_add(1, Ordering::SeqCst);
+        Self(handshakes)
+    }
+}
+
+impl Drop for Caller<'_> {
+    /// The last one to leave closes what is left, so that no peer holds a
+    /// connection that nobody here will use.
+    fn drop(&mut self) {
+        if self.0.callers.fetch_sub(1, Ordering::SeqCst) == 1 {
+            if let Ok(mut accepted) = self.0.accepted.try_lock() {
+                while accepted.try_recv().is_ok() {}
+            }
+        }
+    }
 }
 
 impl QuicEndpoint {
@@ -98,6 +173,7 @@ impl QuicEndpoint {
             cert_fingerprint,
             expected_client,
             policy,
+            incoming: IncomingHandshakes::new(),
         })
     }
 
@@ -113,8 +189,9 @@ impl QuicEndpoint {
     }
 
     /// Accept the next connection from the pinned peer. Handshakes that fail
-    /// pinning (an impostor or a stray client) are logged and skipped; callers
-    /// bound the wait with a timeout.
+    /// pinning (an impostor or a stray client) or take too long are logged and
+    /// skipped, and do not hold up the others; callers bound the wait with a
+    /// timeout. Several callers may wait at once: each gets its own connection.
     pub async fn accept_peer(&self) -> AppResult<Connection> {
         self.accept_peer_with_lock().await.map(|(conn, _)| conn)
     }
@@ -129,15 +206,19 @@ impl QuicEndpoint {
     /// connection. The record is part of the connection, so a rejected or
     /// overlapping handshake cannot be mistaken for this one.
     pub async fn accept_peer_with_group(&self) -> AppResult<(Connection, Option<NamedGroup>)> {
+        let _caller = Caller::new(&self.incoming);
+        let next = || async {
+            let place = self.incoming.places.clone().acquire_owned().await;
+            (place, self.endpoint.accept().await)
+        };
+        let accepted = || async { self.incoming.accepted.lock().await.recv().await };
         loop {
-            let incoming = self
-                .endpoint
-                .accept()
-                .await
-                .ok_or_else(|| AppError::Network("endpoint closed".into()))?;
-            let remote = incoming.remote_address();
-            match incoming.await {
-                Ok(conn) => {
+            tokio::select! {
+                (place, incoming) = next() => match (place, incoming) {
+                    (Ok(place), Some(incoming)) => self.incoming.run(incoming, place),
+                    _ => return Err(AppError::Network("endpoint closed".into())),
+                },
+                Some(conn) = accepted() => {
                     let group = negotiated_group(&conn);
                     info!(
                         "accepted pinned QUIC connection from {} ({group:?})",
@@ -145,7 +226,6 @@ impl QuicEndpoint {
                     );
                     return Ok((conn, group));
                 }
-                Err(e) => warn!("rejected QUIC connection from {remote}: {e}"),
             }
         }
     }
@@ -362,5 +442,46 @@ impl ServerCertVerifier for PinnedServerVerifier {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.algorithms.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A handshake that ends when its caller has gone, and one that ended but
+    /// was not taken before the caller left: both connections are closed, so
+    /// the peer does not go on believing in one that nobody here uses.
+    #[tokio::test]
+    async fn a_connection_nobody_waits_for_is_closed() {
+        for leaves_first in [true, false] {
+            let sender = QuicEndpoint::new(0).await.unwrap();
+            let receiver = QuicEndpoint::new(0).await.unwrap();
+            sender.pin_peer(receiver.cert_fingerprint()).unwrap();
+            let port = sender.local_addr().unwrap().port();
+            let addr = format!("127.0.0.1:{port}").parse().unwrap();
+
+            let caller = (!leaves_first).then(|| Caller::new(&sender.incoming));
+            let accepting = async {
+                let place = sender.incoming.places.clone().acquire_owned().await;
+                let incoming = sender.endpoint.accept().await.unwrap();
+                sender.incoming.run(incoming, place.unwrap());
+                while caller.is_some() && sender.incoming.accepted.lock().await.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                drop(caller);
+            };
+            let connecting = async {
+                if let Ok(conn) = receiver.connect(addr, sender.cert_fingerprint()).await {
+                    conn.closed().await;
+                }
+            };
+            let both = async { tokio::join!(accepting, connecting) };
+            let ended = tokio::time::timeout(Duration::from_secs(5), both).await;
+            assert!(
+                ended.is_ok(),
+                "left open (caller left first: {leaves_first})"
+            );
+        }
     }
 }

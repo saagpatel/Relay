@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use relay_lib::network::lock::{KeyLock, KxPolicy};
-use relay_lib::network::quic::{crypto_provider, fingerprint, QuicEndpoint};
+use relay_lib::network::quic::{
+    crypto_provider, fingerprint, QuicEndpoint, HANDSHAKE_LIMIT, MAX_HANDSHAKES,
+};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::aws_lc_rs::kx_group::{SECP384R1, X25519, X25519MLKEM768};
 use rustls::crypto::{CryptoProvider, SupportedKxGroup};
@@ -263,6 +265,50 @@ async fn many_failed_attempts_do_not_shut_out_the_pinned_peer() {
     let right = client_with(X25519MLKEM768, &peer);
     let group = accepted_group(&right, addr, accept).await;
     assert_eq!(group, NamedGroup::X25519MLKEM768);
+}
+
+/// Start a handshake with `addr` and never answer: a real first packet, caught
+/// on its way to a dead end and sent on from the returned socket.
+async fn stall(client: &quinn::Endpoint, addr: SocketAddr) -> tokio::net::UdpSocket {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let _dead_end = client.connect(socket.local_addr().unwrap(), "relay.local");
+    let mut first = [0; 2048];
+    let (len, _) = socket.recv_from(&mut first).await.unwrap();
+    socket.send_to(&first[..len], addr).await.unwrap();
+    socket
+}
+
+/// Handshakes that stall do not hold up the pinned peer. It gets in beside a
+/// few at once, and when every place is taken, as soon as their limit is over.
+#[tokio::test]
+async fn stalled_handshakes_do_not_shut_out_the_pinned_peer() {
+    let at_once = HANDSHAKE_LIMIT / 2;
+    for (stalled, limit) in [(16, at_once), (MAX_HANDSHAKES, HANDSHAKE_LIMIT + at_once)] {
+        let sender = QuicEndpoint::new(0).await.unwrap();
+        let peer = self_signed();
+        sender.pin_peer(fingerprint(&peer.0)).unwrap();
+        let addr = loopback(sender.local_addr().unwrap());
+        let accept = tokio::spawn(async move { sender.accept_peer_with_group().await.unwrap() });
+
+        let stranger = client_with(X25519, &peer);
+        let mut sockets = Vec::new();
+        for _ in 0..stalled {
+            let socket = stall(&stranger, addr).await;
+            // The server has answered, so this handshake has its place.
+            let answer = tokio::time::timeout(Duration::from_secs(5), async {
+                while socket.recv_from(&mut [0; 2048]).await.unwrap().1 != addr {}
+            });
+            answer
+                .await
+                .expect("the server did not start the handshake");
+            sockets.push(socket);
+        }
+        let started = std::time::Instant::now();
+        let right = client_with(X25519MLKEM768, &peer);
+        let group = accepted_group(&right, addr, accept).await;
+        assert_eq!(group, NamedGroup::X25519MLKEM768);
+        assert!(started.elapsed() < limit, "took {:?}", started.elapsed());
+    }
 }
 
 /// On the connecting side: a server that fails the pin leaves nothing behind
