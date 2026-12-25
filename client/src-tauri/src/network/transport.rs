@@ -9,6 +9,17 @@ use crate::protocol::messages::{read_frame, write_frame};
 
 use quinn::{RecvStream, SendStream};
 
+/// Which routes a transfer may use. `RelayOnly` skips the direct attempt on
+/// both sides so tests can exercise the relayed path alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Route {
+    /// Try the direct QUIC connection first, fall back to the relay.
+    #[default]
+    Auto,
+    /// Go straight to the relay.
+    RelayOnly,
+}
+
 /// A bidirectional transport for exchanging PeerMessages.
 pub enum Transport {
     /// Direct QUIC connection (LAN or public IP).

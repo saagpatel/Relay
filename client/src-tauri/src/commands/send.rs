@@ -11,7 +11,7 @@ use crate::network::quic::QuicEndpoint;
 use crate::network::relay::RelayStream;
 use crate::network::secure::within_idle_limit;
 use crate::network::signaling::{RelaySignal, SignalingClient};
-use crate::network::transport::Transport;
+use crate::network::transport::{Route, Transport};
 use crate::protocol::messages::FileInfo;
 use crate::transfer::code::TransferCode;
 use crate::transfer::progress::ProgressEvent;
@@ -163,9 +163,33 @@ pub async fn run_send_with_signaling(
     input_paths: Vec<PathBuf>,
     quic: QuicEndpoint,
     code: &str,
+    signaling: SignalingClient,
+    progress: (String, mpsc::UnboundedSender<ProgressEvent>),
+    cancel: tokio_util::sync::CancellationToken,
+) -> Result<(), crate::error::AppError> {
+    run_send_with_route(
+        input_paths,
+        quic,
+        code,
+        signaling,
+        progress,
+        cancel,
+        Route::Auto,
+    )
+    .await
+}
+
+/// `run_send_with_signaling` with an explicit route; `Route::RelayOnly`
+/// goes to the relay without waiting for a direct connection.
+#[doc(hidden)]
+pub async fn run_send_with_route(
+    input_paths: Vec<PathBuf>,
+    quic: QuicEndpoint,
+    code: &str,
     mut signaling: SignalingClient,
     progress: (String, mpsc::UnboundedSender<ProgressEvent>),
     cancel: tokio_util::sync::CancellationToken,
+    route: Route,
 ) -> Result<(), crate::error::AppError> {
     let (session_id, progress_tx) = progress;
     progress_tx
@@ -204,7 +228,11 @@ pub async fn run_send_with_signaling(
         SENDER_QUIC_TIMEOUT.as_secs()
     );
 
-    let accept = tokio::time::timeout(SENDER_QUIC_TIMEOUT, quic.accept_peer_with_lock());
+    let direct_wait = match route {
+        Route::Auto => SENDER_QUIC_TIMEOUT,
+        Route::RelayOnly => std::time::Duration::ZERO,
+    };
+    let accept = tokio::time::timeout(direct_wait, quic.accept_peer_with_lock());
     tokio::pin!(accept);
     // Once the signaling connection ends (the receiver disconnects as soon as
     // its direct connection is up) only the QUIC accept can still decide the
