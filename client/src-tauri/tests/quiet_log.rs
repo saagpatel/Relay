@@ -1,15 +1,24 @@
 //! Whoever gets a log to look at a problem must not learn an address from it. Here the server
-//! puts one into its error, and the start commands themselves run against it. The log is
-//! captured for the whole process, so this file holds one test only.
+//! puts one into its error, and the start commands themselves run against it. Then the other
+//! side puts one into all that it can say during a transfer. The log is captured for the whole
+//! process, so this file holds one test only.
+
+mod direct_pair;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use direct_pair::{make_files, offer, offered, small_file, within, Pair, KEY};
 use futures_util::{SinkExt, StreamExt};
 use relay_lib::commands::lock_rule::RuleFolder;
 use relay_lib::commands::receive::start_receive;
 use relay_lib::commands::send::start_send;
 use relay_lib::commands::transfer::create_stores;
+use relay_lib::crypto::session_keys::Role;
+use relay_lib::error::AppError;
+use relay_lib::network::relay::RelayStream;
+use relay_lib::network::secure::SecureChannel;
+use relay_lib::protocol::messages::PeerMessage;
 use relay_lib::transfer::code::TransferCode;
 use tauri::test::{mock_builder, mock_context, noop_assets};
 use tauri::Listener;
@@ -54,8 +63,81 @@ async fn serve(listener: tokio::net::TcpListener) {
     }
 }
 
+/// How a sender by hand ends a transfer, after one file that arrives well.
+#[derive(Clone, Copy, Debug)]
+enum End {
+    Cancel,
+    DamagedFile,
+    HangUp,
+}
+
+/// The app's receiver with a sender by hand: names, a reason and a goodbye with an address in it.
+async fn receive_from(end: End) -> String {
+    let out = tempfile::tempdir().unwrap();
+    let pair = Pair::new().await;
+    let by_hand = async {
+        let mut transport = pair.sender_transport().await;
+        let files = ["one", "two"].map(|name| offered(&format!("{name} {ADDRESS}.txt"), 5));
+        let (mut channel, keys) = offer(&mut transport, files.into()).await;
+        for message in small_file(&keys, 0, b"hello", true) {
+            channel.send(&message).await.unwrap();
+        }
+        channel.recv().await.unwrap();
+        let reason = format!("no room for {ADDRESS}");
+        match end {
+            End::Cancel => channel.send(&PeerMessage::Cancel { reason }).await.unwrap(),
+            End::DamagedFile => {
+                for message in small_file(&keys, 1, b"hello", false) {
+                    channel.send(&message).await.unwrap();
+                }
+            }
+            End::HangUp => pair.hang_up(&reason),
+        }
+        channel.linger(Duration::from_secs(5)).await;
+    };
+    let receive = pair.receive(out.path(), Duration::ZERO);
+    let (received, ()) = within(20, async { tokio::join!(receive, by_hand) }).await;
+    received.unwrap_err().to_string()
+}
+
+/// The app's sender with a receiver by hand that refuses and says why.
+async fn send_to_one_that_refuses() -> String {
+    let work = tempfile::tempdir().unwrap();
+    let files = make_files(work.path(), 1, 10);
+    let pair = Pair::new().await;
+    let by_hand = async {
+        let mut transport = pair.receiver_transport().await;
+        let (mut channel, _) =
+            SecureChannel::from_shared(&mut transport, &KEY, Role::Receiver).unwrap();
+        channel.recv().await.unwrap();
+        let reason = format!("no room for {ADDRESS}");
+        channel.send(&PeerMessage::Cancel { reason }).await.unwrap();
+        channel.linger(Duration::from_secs(5)).await;
+    };
+    let (sent, ()) = within(20, async { tokio::join!(pair.send(&files), by_hand) }).await;
+    sent.unwrap_err().to_string()
+}
+
+/// The server says something in the middle of a relayed transfer, and leaves.
+async fn relay_that_talks() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let server = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let text = format!("no room for {ADDRESS}");
+        ws.send(Message::text(text)).await.unwrap();
+    };
+    let app = async {
+        let (ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        RelayStream::new(ws).recv_frame().await
+    };
+    let (heard, ()) = within(20, async { tokio::join!(app, server) }).await;
+    assert!(matches!(heard, Err(AppError::ConnectionLost)), "{heard:?}");
+}
+
 #[tokio::test]
-async fn what_the_server_says_is_shown_but_not_logged() {
+async fn what_others_say_is_shown_but_not_logged() {
     let log = Log::default();
     let writer = log.clone();
     tracing_subscriber::fmt()
@@ -105,11 +187,28 @@ async fn what_the_server_says_is_shown_but_not_logged() {
         let error = error.await.expect("no error was shown");
         assert!(error.contains(ADDRESS), "{error}");
     }
+    for end in [End::Cancel, End::DamagedFile] {
+        let error = receive_from(end).await;
+        assert!(error.contains(ADDRESS), "{end:?}: {error}");
+    }
+    receive_from(End::HangUp).await;
+    let error = send_to_one_that_refuses().await;
+    assert!(error.contains(ADDRESS), "{error}");
+    relay_that_talks().await;
+
     let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
     for pipeline in ["send", "receive"] {
         let line = format!("{pipeline} pipeline failed: signaling or relay error");
         assert!(log.contains(&line), "{log}");
     }
-    assert!(log.contains("ignoring another message"), "{log}");
+    for line in [
+        "ignoring another message",
+        "receiver: file 1 verified",
+        "receiver: sender stopped",
+        "closed by the app with code 7",
+        "relay: ignoring text message",
+    ] {
+        assert!(log.contains(line), "{line}: {log}");
+    }
     assert!(!log.contains(ADDRESS), "{log}");
 }

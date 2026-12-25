@@ -69,6 +69,11 @@ impl Pair {
         (Transport::Direct { send, recv }, filled)
     }
 
+    /// The sender's side closes the whole connection and says why.
+    pub fn hang_up(&self, reason: &str) {
+        self.sender_conn.close(7u32.into(), reason.as_bytes());
+    }
+
     /// The app's own sender.
     pub async fn send(&self, files: &[(PathBuf, FileInfo)]) -> AppResult<()> {
         send_over(self.sender_transport().await, files).await

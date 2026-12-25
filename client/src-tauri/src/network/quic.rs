@@ -43,7 +43,7 @@ pub struct QuicEndpoint {
 }
 
 /// For the log: why a connection failed, without the words that the other side gave for it.
-fn kind(error: &quinn::ConnectionError) -> String {
+pub(crate) fn kind(error: &quinn::ConnectionError) -> String {
     use quinn::ConnectionError::*;
     match error {
         VersionMismatch => "no common QUIC version".into(),
