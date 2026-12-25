@@ -1,0 +1,276 @@
+// The whole window, built by Vite and run in jsdom with a stand-in for Tauri:
+// where the focus goes, and which roles, names and values a screen reader gets.
+// jsdom draws nothing, so colors and the speed graph are not checked here.
+import { after, before, test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { JSDOM } from "jsdom";
+import { build } from "vite";
+
+const root = fileURLToPath(new URL("..", import.meta.url));
+let code;
+const opened = [];
+
+before(async () => {
+  const outDir = await mkdtemp(join(tmpdir(), "relay-window-"));
+  try {
+    await build({
+      root,
+      logLevel: "error",
+      build: {
+        outDir,
+        minify: false,
+        lib: { entry: "src/index.tsx", formats: ["iife"], name: "relay", fileName: () => "window.js" },
+      },
+    });
+    code = await readFile(join(outDir, "window.js"), "utf8");
+  } finally {
+    await rm(outDir, { recursive: true, force: true });
+  }
+});
+
+after(() => opened.forEach((window) => window.close()));
+
+/** Lets the window finish what the last step started. */
+const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+
+/** A freshly started Relay, and what a person can do and find in it. */
+async function openRelay() {
+  const page = '<!doctype html><body><div id="root"></div></body>';
+  const { window } = new JSDOM(page, { runScripts: "outside-only", url: "http://localhost/" });
+  opened.push(window);
+  const { document } = window;
+  const callbacks = [];
+  const calls = [];
+  let progress;
+  const answers = {
+    start_send: { code: "7-cabin-crane", session_id: "s1", port: 5000 },
+    start_receive: "s1",
+    "plugin:dialog|open": ["/pretend/one.jpg", "/pretend/two.jpg"],
+  };
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
+  window.__TAURI_INTERNALS__ = {
+    transformCallback: (callback) => callbacks.push(callback) - 1,
+    async invoke(command, args) {
+      if (command === "plugin:event|listen") progress = callbacks[args.handler];
+      // Copied, because objects of another window never count as equal here.
+      else calls.push([command, { ...args }]);
+      return answers[command] ?? null;
+    },
+  };
+  window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+  window.HTMLCanvasElement.prototype.getContext = () => null;
+  window.eval(code);
+  await settle();
+
+  const button = (name) => {
+    const found = [...document.querySelectorAll("button")].find((b) => b.textContent.trim().startsWith(name));
+    assert.ok(found, `no button "${name}"`);
+    return found;
+  };
+  return {
+    document,
+    calls,
+    find: (selector) => document.querySelector(selector),
+    field: (name) => document.querySelector(`input[aria-label="${name}"]`),
+    options: () => [...document.querySelectorAll('[role="option"]')],
+    has: (text) => document.body.textContent.includes(text),
+    /** The text of the focused element, or null when nothing has the focus. */
+    focused: () => {
+      const element = document.activeElement;
+      return element === document.body ? null : element.getAttribute("aria-label") ?? element.textContent.trim();
+    },
+    async press(name) {
+      button(name).focus();
+      button(name).click();
+      await settle();
+    },
+    async key(key, more = {}) {
+      const event = new window.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...more });
+      document.activeElement.dispatchEvent(event);
+      await settle();
+    },
+    async type(field, text) {
+      field.focus();
+      field.value = text;
+      field.dispatchEvent(new window.InputEvent("input", { bubbles: true }));
+      await settle();
+    },
+    async emit(type, more) {
+      progress({ event: "transfer:progress", id: 1, payload: { type, session_id: "s1", ...more } });
+      await settle();
+    },
+  };
+}
+
+const NUMBER = "Transfer code number";
+const FIRST = "First word of the transfer code";
+const SECOND = "Second word of the transfer code";
+const FILES = { files: [{ name: "one.jpg", size: 1024 }, { name: "two.jpg", size: 1024 }] };
+
+async function enterCode(relay) {
+  await relay.press("Receive");
+  await relay.type(relay.field(NUMBER), "7");
+  await relay.type(relay.field(FIRST), "cabin");
+  await relay.type(relay.field(SECOND), "crane");
+  await relay.press("Connect");
+}
+
+function progressAt(percent) {
+  return {
+    bytes_transferred: percent, bytes_total: 100, speed_bps: 1000, eta_seconds: 1,
+    current_file: "one.jpg", percent,
+  };
+}
+
+test("sending: each new screen's title takes the focus", async () => {
+  const relay = await openRelay();
+  assert.equal(relay.focused(), null, "nothing takes it when Relay opens");
+  await relay.press("Send");
+  assert.equal(relay.focused(), "Send Files");
+  await relay.press("Select Files");
+  assert.match(relay.focused(), /^Select Files/, "focus that is still there stays");
+  await relay.press("Start Sending");
+  assert.equal(relay.focused(), "Transfer Code");
+  await relay.emit("stateChanged", { state: "transferring" });
+  assert.equal(relay.focused(), "Sending...");
+  await relay.emit("transferComplete", { file_count: 2, total_bytes: 100, duration_seconds: 1, average_speed: 100 });
+  assert.equal(relay.focused(), "Transfer Complete");
+  await relay.press("Done");
+  assert.equal(relay.focused(), "Relay");
+  await relay.press("Settings");
+  assert.equal(relay.focused(), "Settings");
+});
+
+test("receiving: the same, and the offer's title also says how much is offered", async () => {
+  const relay = await openRelay();
+  await relay.press("Receive");
+  assert.equal(relay.focused(), "Receive Files");
+  await relay.key("Escape");
+  await enterCode(relay);
+  assert.equal(relay.focused(), "Connecting to sender...");
+  await relay.emit("fileOffer", FILES);
+  assert.equal(relay.focused(), "Incoming Files");
+  const described = relay.document.activeElement.getAttribute("aria-describedby");
+  assert.equal(relay.document.getElementById(described).textContent, "2 file(s), 2.0 KB");
+  await relay.press("Accept");
+  await relay.emit("error", { message: "it broke" });
+  assert.equal(relay.focused(), "Transfer Failed");
+});
+
+test("the progress bar has a role, a name and a value", async () => {
+  const relay = await openRelay();
+  await enterCode(relay);
+  await relay.emit("transferProgress", progressAt(56.4));
+  const bar = relay.find('[role="progressbar"]');
+  const read = () => ["aria-label", "aria-valuemin", "aria-valuemax", "aria-valuenow"].map((a) => bar.getAttribute(a));
+  assert.deepEqual(read(), ["Transfer progress", "0", "100", "56"]);
+  await relay.emit("transferProgress", progressAt(100.4));
+  assert.equal(bar.getAttribute("aria-valuenow"), "100");
+});
+
+test("suggestions: arrows choose, Enter takes the word and goes on", async () => {
+  const relay = await openRelay();
+  await relay.press("Receive");
+  const first = relay.field(FIRST);
+  assert.equal(first.getAttribute("role"), "combobox");
+  assert.equal(first.getAttribute("aria-expanded"), "false");
+  await relay.type(first, "ca");
+  assert.equal(first.getAttribute("aria-expanded"), "true");
+  const list = relay.document.getElementById(first.getAttribute("aria-controls"));
+  assert.equal(list.getAttribute("role"), "listbox");
+  const words = relay.options().map((option) => option.textContent);
+  assert.equal(words.length, 5);
+
+  const chosen = () => relay.document.getElementById(first.getAttribute("aria-activedescendant"))?.textContent;
+  assert.equal(chosen(), undefined);
+  await relay.key("ArrowDown");
+  await relay.key("ArrowDown");
+  assert.equal(chosen(), words[1]);
+  assert.deepEqual(relay.options().map((o) => o.getAttribute("aria-selected")), ["false", "true", "false", "false", "false"]);
+  assert.equal(relay.focused(), FIRST, "the focus stays in the field");
+  await relay.key("Enter");
+  assert.equal(first.value, words[1]);
+  assert.equal(relay.focused(), SECOND);
+});
+
+test("suggestions: Escape closes the list and nothing else, a click still takes a word", async () => {
+  const relay = await openRelay();
+  await relay.press("Receive");
+  const first = relay.field(FIRST);
+  await relay.type(first, "ca");
+  await relay.key("Escape");
+  assert.equal(relay.options().length, 0);
+  assert.equal(first.value, "ca");
+  assert.equal(relay.focused(), FIRST);
+  await relay.key("ArrowUp");
+  const words = relay.options().map((option) => option.textContent);
+  assert.equal(relay.find('[aria-selected="true"]').textContent, words[4], "Up starts at the end");
+  relay.options()[0].click();
+  await settle();
+  assert.equal(first.value, words[0]);
+});
+
+test("a typed dash leaves the number field and goes on to the first word", async () => {
+  const relay = await openRelay();
+  await relay.press("Receive");
+  await relay.type(relay.field(NUMBER), "7");
+  await relay.type(relay.field(NUMBER), "7-");
+  assert.equal(relay.field(NUMBER).value, "7");
+  assert.equal(relay.focused(), FIRST);
+});
+
+test("chosen files claim no size", async () => {
+  const relay = await openRelay();
+  await relay.press("Send");
+  await relay.press("Select Files");
+  assert.ok(relay.has("one.jpg") && !relay.has("0 B"));
+});
+
+test("Escape on an offer declines it", async () => {
+  const relay = await openRelay();
+  await enterCode(relay);
+  await relay.emit("fileOffer", FILES);
+  await relay.key("Escape");
+  assert.deepEqual(relay.calls.at(-1), ["accept_transfer", { sessionId: "s1", accept: false }]);
+  assert.equal(relay.focused(), "Relay");
+});
+
+test("Escape closes Settings and leaves an offer that arrived behind it alone", async () => {
+  const relay = await openRelay();
+  await enterCode(relay);
+  await relay.key(",", { metaKey: true, ctrlKey: true });
+  assert.equal(relay.focused(), "Settings");
+  await relay.emit("fileOffer", FILES);
+  assert.equal(relay.focused(), "Settings", "the offer waits behind Settings");
+  const before = relay.calls.length;
+
+  // Also from one of its fields, where other shortcuts do nothing.
+  relay.find("#setting-signal-url").focus();
+  await relay.key("Escape");
+  assert.equal(relay.focused(), "Incoming Files");
+  // The key is still held down.
+  await relay.key("Escape", { repeat: true });
+  assert.equal(relay.focused(), "Incoming Files");
+  assert.equal(relay.calls.length, before, "the backend heard nothing");
+
+  // Now the offer is on top, and a new press is meant for it.
+  await relay.key("Escape");
+  assert.deepEqual(relay.calls.at(-1), ["accept_transfer", { sessionId: "s1", accept: false }]);
+});
+
+test("Escape closes Settings and leaves a waiting code alone", async () => {
+  const relay = await openRelay();
+  await relay.press("Send");
+  await relay.press("Select Files");
+  await relay.press("Start Sending");
+  await relay.key(",", { metaKey: true, ctrlKey: true });
+  const before = relay.calls.length;
+  await relay.key("Escape");
+  assert.equal(relay.focused(), "Transfer Code");
+  assert.ok(relay.has("7-cabin-crane"));
+  assert.equal(relay.calls.length, before);
+});

@@ -1,1 +1,4 @@
-export declare function escapeAction(phase: string): "cancel" | "decline" | "leave" | "none";
+export declare function escapeAction(
+  phase: string,
+  settingsOpen: boolean
+): "close-settings" | "cancel" | "decline" | "leave" | "none";

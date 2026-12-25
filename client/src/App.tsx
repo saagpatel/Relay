@@ -101,6 +101,15 @@ export default function App() {
       const isMac = navigator.platform.toUpperCase().indexOf("MAC") >= 0;
       const metaKey = isMac ? e.metaKey : e.ctrlKey;
 
+      // Escape closes Settings first, also from one of its fields. A key held
+      // down closes only that: the repeats must not reach what comes up behind.
+      const escape = e.key === "Escape" ? escapeAction(transfer.phase, showSettings()) : "none";
+      if (escape === "close-settings") {
+        e.preventDefault();
+        if (!e.repeat) setShowSettings(false);
+        return;
+      }
+
       // Don't trigger shortcuts when user is typing in an input/textarea
       const target = e.target as HTMLElement;
       if (target.tagName === "INPUT" || target.tagName === "TEXTAREA") {
@@ -143,14 +152,12 @@ export default function App() {
       }
 
       // Escape: cancel the transfer, decline the offer, or go back
-      if (e.key === "Escape") {
-        const action = escapeAction(transfer.phase);
-        if (action === "none") return;
+      if (escape !== "none" && !e.repeat) {
         e.preventDefault();
         if (transfer.sessionId) {
           try {
-            if (action === "cancel") await cancelTransfer(transfer.sessionId);
-            if (action === "decline") await acceptTransfer(transfer.sessionId, false);
+            if (escape === "cancel") await cancelTransfer(transfer.sessionId);
+            if (escape === "decline") await acceptTransfer(transfer.sessionId, false);
           } catch (err) {
             console.warn("Telling the other side failed:", err);
           }
