@@ -343,6 +343,11 @@ func TestLeavingWhileTheOtherAsksForTheRelayNeverHangs(t *testing.T) {
 
 				switch got := releasedCopyWaitsForRelay(t, asker, 3*time.Second); got {
 				case "error":
+					// The request came first and found both peers there, so
+					// it decides: the leaver must not get in between.
+					if stopIn == "request" {
+						t.Fatal("the leaving peer got in while the relay was being started")
+					}
 				case "active":
 					_ = asker.WriteJSON(SignalMessage{Type: "relay_ready"})
 					_ = asker.SetReadDeadline(time.Now().Add(3 * time.Second))
