@@ -26,6 +26,8 @@ pub enum Habit {
     Friendly,
     /// A new outside port for every address it talks to. Phones, large offices.
     Blocking,
+    /// Lets nothing in, so whoever is there starts a handshake and never goes on.
+    Deaf,
 }
 
 /// Where the server is that tells a socket its outside address.
@@ -67,6 +69,9 @@ impl Home {
 
     /// The computer that gets a packet from outside, if any does.
     fn back_in(&self, port: u16, from: SocketAddrV4) -> Option<SocketAddrV4> {
+        if self.habit == Habit::Deaf {
+            return None;
+        }
         let door = self.doors.get(usize::from(port.checked_sub(FIRST_PORT)?))?;
         door.sent_to.contains(&from).then_some(door.inside)
     }
@@ -196,6 +201,7 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
+    use crate::network::lock::KxPolicy;
     use crate::network::quic::QuicEndpoint;
 
     /// Long enough for the second try of a first packet that came too early.
@@ -210,15 +216,17 @@ mod tests {
             [one, two].map(|habit| world.computer(world.home(habit), "192.168.1.20:50000"));
         let [sender_seen, receiver_seen] =
             [&sender_at, &receiver_at].map(|socket| socket.seen_from_outside());
-        let sender = QuicEndpoint::on_pretend_socket(sender_at).unwrap();
-        let receiver = QuicEndpoint::on_pretend_socket(receiver_at).unwrap();
+        let sender = QuicEndpoint::on_pretend_socket(sender_at, KxPolicy::Preferred).unwrap();
+        let receiver = QuicEndpoint::on_pretend_socket(receiver_at, KxPolicy::Preferred).unwrap();
         let (pin, receiver_pin) = (sender.cert_fingerprint(), receiver.cert_fingerprint());
         sender.pin_peer(receiver_pin).unwrap();
 
         let accept = async {
             if sender_knocks {
                 let peer = receiver_seen.into();
-                sender.accept_peer_behind_router(peer, receiver_pin).await
+                sender
+                    .accept_peer_behind_router(peer, receiver_pin, None)
+                    .await
             } else {
                 sender.accept_peer_with_lock().await
             }
@@ -262,5 +270,43 @@ mod tests {
             they_meet(blocking, blocking, true),
         );
         assert_eq!([one, two, both], [false; 3]);
+    }
+
+    /// The sender was told a wrong address. From there one handshake after another
+    /// comes in and goes silent, before the receiver in the same home connects.
+    #[tokio::test]
+    async fn a_stranger_at_a_wrong_address_does_not_keep_the_receiver_out() {
+        for policy in [KxPolicy::Preferred, KxPolicy::PostQuantumOnly] {
+            let world = Arc::new(World::default());
+            let (home, elsewhere) = (world.home(Habit::Friendly), world.home(Habit::Deaf));
+            let [sender_at, receiver_at, stranger_at] = [
+                (home, "192.168.1.20:50000"),
+                (home, "192.168.1.31:50000"),
+                (elsewhere, "192.168.1.20:50000"),
+            ]
+            .map(|(home, inside)| world.computer(home, inside));
+            let [door, wrong] = [&sender_at, &stranger_at].map(|at| at.seen_from_outside().into());
+            let [sender, receiver, stranger] = [sender_at, receiver_at, stranger_at]
+                .map(|at| Arc::new(QuicEndpoint::on_pretend_socket(at, policy).unwrap()));
+            let (pin, receiver_pin) = (sender.cert_fingerprint(), receiver.cert_fingerprint());
+            sender.pin_peer(receiver_pin).unwrap();
+            let knocking = tokio::spawn(async move {
+                loop {
+                    let stranger = stranger.clone();
+                    tokio::spawn(async move { stranger.connect(door, pin).await.ok() });
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            });
+            let accept = sender.accept_peer_behind_router(wrong, receiver_pin, None);
+            let connect = async {
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                let there = "192.168.1.20:50000".parse().unwrap();
+                timeout(LIMIT, receiver.connect_with_lock(there, pin)).await
+            };
+            let (accepted, connected) = tokio::join!(timeout(LIMIT * 2, accept), connect);
+            knocking.abort();
+            assert!(connected.is_ok_and(|c| c.is_ok()), "{policy:?}");
+            assert!(accepted.is_ok_and(|a| a.is_ok()), "{policy:?}");
+        }
     }
 }

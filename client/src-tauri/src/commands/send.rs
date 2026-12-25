@@ -205,7 +205,7 @@ pub async fn run_send_with_route(
     // 1-2. Already connected and registered by start_send (nameplate allocated).
 
     // 3. Wait for receiver to join
-    let _peer_info = tokio::select! {
+    let peer_info = tokio::select! {
         peer = signaling.wait_for_peer() => peer?,
         // Nobody to tell. Leave at once, so that the code is free again.
         _ = cancel.cancelled() => return Err(crate::error::AppError::Cancelled),
@@ -254,7 +254,9 @@ pub async fn run_send_with_route(
         match in_another_home(their_address, our_address) {
             Some(peer) => {
                 info!("send: the receiver may be in another home");
-                quic.accept_peer_behind_router(peer, peer_fingerprint).await
+                let seen = peer_info.public_ip.parse().ok();
+                quic.accept_peer_behind_router(peer, peer_fingerprint, seen)
+                    .await
             }
             None => quic.accept_peer_with_lock().await,
         }

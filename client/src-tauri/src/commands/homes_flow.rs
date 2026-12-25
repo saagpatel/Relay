@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use super::receive::run_receive_with_signaling;
 use super::send::run_send_with_signaling;
 use crate::network::homes::OwnEnd;
+use crate::network::lock::KxPolicy;
 use crate::network::quic::QuicEndpoint;
 use crate::network::routers::{Habit, Socket, World};
 use crate::network::signaling::SignalingClient;
@@ -77,7 +78,7 @@ fn end(socket: Arc<Socket>, hears: Hears, side: u8) -> OwnEnd {
         Truth => Some(socket.seen_from_outside()),
         Lie => Some(SocketAddrV4::new([198, 51, 100, 7 + side].into(), 40_001)),
     };
-    let endpoint = QuicEndpoint::on_pretend_socket(socket).unwrap();
+    let endpoint = QuicEndpoint::on_pretend_socket(socket, KxPolicy::Preferred).unwrap();
     OwnEnd::Ready(Box::new(endpoint), outside)
 }
 

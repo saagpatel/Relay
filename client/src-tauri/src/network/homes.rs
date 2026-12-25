@@ -1,7 +1,7 @@
 //! What two homes tell each other so that they can connect directly: the one
 //! address and port at which each is seen from outside, sealed for the other.
 
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
 
 use base64::prelude::*;
@@ -117,6 +117,16 @@ pub fn in_another_home(
     other.then_some(theirs.into())
 }
 
+/// Whether a handshake from there is taken without a limit, as with the setting off:
+/// from inside a home, and from where the server sees the other side.
+pub fn is_open_as_ever(from: IpAddr, seen: Option<IpAddr>) -> bool {
+    let inside = match from {
+        IpAddr::V4(ip) => !on_the_internet(&SocketAddrV4::new(ip, 0)),
+        IpAddr::V6(_) => false,
+    };
+    inside || Some(from) == seen
+}
+
 /// Not in a home, not this computer, not shared by a provider, not reserved.
 fn on_the_internet(address: &SocketAddrV4) -> bool {
     !matches!(
@@ -189,6 +199,11 @@ mod tests {
         ] {
             assert!(!tried(never), "{never}");
         }
+        let open = |from: &str, seen: &str| {
+            is_open_as_ever(from.parse().unwrap(), Some(seen.parse().unwrap()))
+        };
+        assert!(open("192.168.1.31", "203.0.113.9") && open("203.0.113.9", "203.0.113.9"));
+        assert!(!open("198.51.100.7", "203.0.113.9"));
         assert_eq!(in_another_home(None, ours), None);
         assert_eq!(in_another_home(ours, None), None);
     }
