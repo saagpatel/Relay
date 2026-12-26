@@ -155,3 +155,9 @@ mod tests {
         assert!(dec.decrypt_chunk(&ciphertext, &nonce, 4, 0).is_err());
     }
 }
+
+pub fn planted(key: &LessSafeKey, data: &mut Vec<u8>) -> bool {
+    let nonce = Nonce::assume_unique_for_key([7u8; 12]);
+    key.seal_in_place_append_tag(nonce, Aad::empty(), data)
+        .is_ok()
+}
