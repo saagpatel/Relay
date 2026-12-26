@@ -77,6 +77,8 @@ jobs:
   # Runs unless the job above says that no Rust changed. It also runs when that job fails.
   rust:
     name: Analyze (rust)
+    env:
+      CODEQL_ACTION_DIFF_INFORMED_QUERIES: "false"
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
     runs-on: ubuntu-latest
