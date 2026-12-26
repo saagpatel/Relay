@@ -113,13 +113,27 @@ func TestPeerJoinedNotifiedOnceWhenRegistrationsOverlap(t *testing.T) {
 	if err := register(receiver, "receiver"); err != nil {
 		t.Fatal(err)
 	}
-	for _, peer := range []*websocket.Conn{sender, receiver} {
+	peers := []*websocket.Conn{sender, receiver}
+	for _, peer := range peers {
 		_ = peer.SetReadDeadline(time.Now().Add(time.Second))
 		if msg := readMsg(t, peer); msg.Type != "peer_joined" {
 			t.Fatalf("expected one peer_joined event, got %q", msg.Type)
 		}
-		if _, _, err := peer.ReadMessage(); err == nil {
-			t.Fatal("received duplicate peer_joined event")
+	}
+
+	// Each handler sends its join notifications before forwarding. Once both
+	// first markers arrive, both handlers have finished notifying. A second
+	// round drains any duplicates queued behind a first marker on either socket.
+	for _, marker := range []string{"first", "second"} {
+		for _, peer := range peers {
+			if err := peer.WriteJSON(SignalMessage{Type: "spake2", Message: marker}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, peer := range peers {
+			if msg := readMsg(t, peer); msg.Type != "spake2" || msg.Message != marker {
+				t.Fatalf("expected %s marker without duplicate peer_joined, got %q", marker, msg.Type)
+			}
 		}
 	}
 }
@@ -224,16 +238,8 @@ func TestDisconnect(t *testing.T) {
 		t.Errorf("expected protocol_version %s, got %s", signalingProtocolVersion, msg.ProtocolVersion)
 	}
 
-	// Give cleanup a moment.
-	time.Sleep(50 * time.Millisecond)
-
-	// Close receiver too so the session is fully cleaned up.
 	receiver.Close()
-	time.Sleep(50 * time.Millisecond)
-
-	if srv.SessionCount() != 0 {
-		t.Errorf("expected 0 sessions after disconnect, got %d", srv.SessionCount())
-	}
+	waitForSessionCount(t, srv, 0, time.Second)
 }
 
 // Regression: the server buffered messages of up to 256 MiB from any peer

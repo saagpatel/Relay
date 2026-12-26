@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# Local feedback only. Keep make check as the full gate.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+usage() {
+    cat <<'HELP'
+Usage: scripts/test-affected PATH [PATH ...]
+Pass existing repo-relative files. All inputs must be supported.
+  server/*.go, server/go.mod or server/go.sum  Go race suite, 250-pair churn
+  client/src-tauri/src/transfer/{code,progress,receiver}.rs  Rust transfer tests
+  client/src-tauri/tests/signaling_e2e.rs  Rust signaling integration tests
+Use make check for full verification, including the five-second Go soak.
+HELP
+}
+
+reject() { printf '%s\n' "$1" >&2; exit 2; }
+if [[ $# == 1 && ( $1 == -h || $1 == --help ) ]]; then usage; exit; fi
+if [[ $# == 0 ]]; then usage >&2; exit 2; fi
+
+# Ignore inherited test filters, even ones persisted in the Go environment.
+export GOFLAGS=-mod=readonly
+go_suite=false
+go_files=
+lib=false
+integration=false
+for file in "$@"; do
+    [[ $file != /* && $file != *..* ]] || reject "Missing or unsupported file: $file"
+    part=$file
+    while [[ $part == */* ]]; do
+        [[ ! -L $part ]] || reject "Linked path: $file"
+        part=${part%/*}
+    done
+    [[ ! -L $part && -f $file ]] || reject "Missing or linked path: $file"
+    case "$file" in
+        server/go.mod|server/go.sum) go_suite=true ;;
+        server/*.go)
+            if [[ -z $go_files ]]; then
+                go_files=$(cd server && go list -race -f '{{join .GoFiles "\n"}}{{println}}{{join .TestGoFiles "\n"}}{{println}}{{join .XTestGoFiles "\n"}}' .)
+            fi
+            if [[ $file == *$'\n'* ]] || ! grep -Fxq -- "${file#server/}" <<<"$go_files"; then
+                reject "Not compiled by the server race suite: $file"
+            fi
+            go_suite=true ;;
+        client/src-tauri/src/transfer/code.rs|client/src-tauri/src/transfer/progress.rs|client/src-tauri/src/transfer/receiver.rs)
+            lib=true ;;
+        client/src-tauri/tests/signaling_e2e.rs) integration=true ;;
+        *) reject "Unsupported change: $file. Run make check." ;;
+    esac
+done
+
+if $go_suite; then
+    (cd server && RELAY_TEST_CHURN=count go test -race -count=1 -v .) |
+        awk '
+            /^--- PASS: / { n++ }
+            /^[[:space:]]*--- SKIP: / { skipped++ }
+            { print }
+            END { if (!n || skipped) { print "Empty or incomplete Go suite"; exit 1 } }
+        '
+fi
+
+manifest=client/src-tauri/Cargo.toml
+if $lib; then
+    # Include destination checks for the reserved folder. Require a real pass
+    # in every mapped module so another group cannot hide a renamed suite.
+    cargo test --manifest-path "$manifest" --locked --lib -- --test-threads=1 \
+        transfer::code:: transfer::progress:: transfer::receiver:: transfer::unfinished:: |
+        awk '
+            /^test transfer::code::.* \.\.\. ok$/ { code++ }
+            /^test transfer::progress::.* \.\.\. ok$/ { progress++ }
+            /^test transfer::receiver::.* \.\.\. ok$/ { receiver++ }
+            /^test transfer::unfinished::.* \.\.\. ok$/ { unfinished++ }
+            /^test result: ok\. [1-9].*; 0 ignored;/ { completed++ }
+            { print }
+            END {
+                if (!code || !progress || !receiver || !unfinished || completed != 1) {
+                    print "Empty or incomplete transfer suite"; exit 1
+                }
+            }
+        '
+fi
+
+if $integration; then
+    unset RELAY_SERVER_BIN
+    cargo test --manifest-path "$manifest" --locked --test signaling_e2e -- --test-threads=1 |
+        awk '
+            /^test result: ok\. [1-9].*; 0 ignored;.*; 0 filtered out;/ { n++ }
+            { print }
+            END { if (n != 1) { print "Empty or incomplete signaling suite"; exit 1 } }
+        '
+fi

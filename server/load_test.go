@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -119,7 +120,7 @@ func TestSessionTTLCleanup(t *testing.T) {
 	waitForSessionCount(t, srv, 0, 1*time.Second)
 }
 
-// TestMemoryStability runs relay for extended period with constant churn
+// TestMemoryStability checks for retained sessions across repeated connection churn.
 func TestMemoryStability(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping memory stability test in short mode")
@@ -128,7 +129,36 @@ func TestMemoryStability(t *testing.T) {
 	srv, ts := newTestServer(t, 100, 10*time.Minute)
 	defer ts.Close()
 
-	duration := 5 * time.Second // Reduced for test performance
+	if os.Getenv("RELAY_TEST_CHURN") == "count" {
+		churnPairs(t, ts)
+	} else {
+		soakPairs(t, ts)
+	}
+
+	waitForSessionCount(t, srv, 0, 3*time.Second)
+}
+
+func churnPairs(t *testing.T, ts *httptest.Server) {
+	// A five-second loop paced at 20 ms could attempt at most 250 pairs,
+	// and ignored failures. Require all 250 to join and disconnect on the
+	// same server. Bound concurrency independently of scheduler timing.
+	const pairs, workers = 250, 4
+	var wg sync.WaitGroup
+	for worker := range workers {
+		wg.Go(func() {
+			for i := worker; i < pairs; i += workers {
+				if err := simulatePair(ts, fmt.Sprintf("churn-%d", i)); err != nil {
+					t.Errorf("churn pair %d: %v", i, err)
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// Keep the paced five-second soak in the normal suite.
+func soakPairs(t *testing.T, ts *httptest.Server) {
+	duration := 5 * time.Second
 	deadline := time.Now().Add(duration)
 
 	var sessionCounter int
@@ -142,21 +172,23 @@ func TestMemoryStability(t *testing.T) {
 
 		go func(c string) {
 			defer wg.Done()
-			simulateSender(ts, c)
+			if err := simulateSender(ts, c); err != nil {
+				t.Errorf("sender %s: %v", c, err)
+			}
 		}(code)
 
 		go func(c string) {
 			defer wg.Done()
 			time.Sleep(10 * time.Millisecond)
-			simulateReceiver(ts, c)
+			if err := simulateReceiver(ts, c); err != nil {
+				t.Errorf("receiver %s: %v", c, err)
+			}
 		}(code)
 
 		time.Sleep(20 * time.Millisecond)
 	}
 
 	wg.Wait()
-
-	waitForSessionCount(t, srv, 0, 3*time.Second)
 }
 
 // TestSessionCleanupLatency ensures cleanup stays within a practical bound.

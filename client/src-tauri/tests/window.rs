@@ -145,6 +145,12 @@ async fn the_reason_for_a_stop_reaches_a_busy_sender() {
         let work = tempfile::tempdir().unwrap();
         let files = make_files(work.path(), 1, 16 * 1024 * 1024);
         let pair = Pair::new().await;
+        let (done, finished) = oneshot::channel();
+        let sending = async {
+            let sent = pair.send(&files).await;
+            done.send(()).unwrap();
+            sent
+        };
         let by_hand = async {
             let (mut transport, filled) = pair.receiver_parts().await;
             let (mut channel, _) =
@@ -157,10 +163,11 @@ async fn the_reason_for_a_stop_reaches_a_busy_sender() {
                 let cancel = PeerMessage::Cancel { reason };
                 channel.send(&cancel).await.unwrap();
             }
-            // Stay, without a word.
-            tokio::time::sleep(Duration::from_secs(8)).await;
+            // Keep the silent peer open until the sender decides. Closing it
+            // first could give the sender a different reason to stop.
+            within(8, finished).await.unwrap();
         };
-        let (sent, ()) = within(20, async { tokio::join!(pair.send(&files), by_hand) }).await;
+        let (sent, ()) = within(20, async { tokio::join!(sending, by_hand) }).await;
         let told = sent.unwrap_err().to_string();
         assert!(told.contains(reason.unwrap_or("went silent")), "{told}");
     }

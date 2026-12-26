@@ -1,14 +1,15 @@
 // End-to-end integration test: signaling → SPAKE2 → cert fingerprint → QUIC → file transfer.
 //
-// Requires the Go signaling server binary. Tests fail if it cannot be built or found.
-// Build with: cd server && go build -o relay-server .
-// Or run: RELAY_SERVER_BIN=/path/to/relay-server cargo test --test signaling_e2e
+// Tests build the Go signaling server. To supply a fallback explicitly, use
+// RELAY_SERVER_BIN=/path/to/relay-server cargo test --test signaling_e2e
 
 mod common;
+#[path = "common/server.rs"]
+mod server;
+
+use server::TestServer;
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::process::{Child, Command};
 use std::time::Duration;
 
 use relay_lib::crypto::session_keys::Role;
@@ -26,63 +27,34 @@ use relay_lib::transfer::progress::ProgressEvent;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-/// Start the Go signaling server on a random port.
-struct TestServer {
-    child: Child,
-    addr: String,
-}
-
-impl TestServer {
-    fn start(binary: &PathBuf) -> Self {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0")
-            .expect("failed to reserve an ephemeral port for test server");
-        let addr = probe
-            .local_addr()
-            .expect("failed to read reserved ephemeral port");
-        drop(probe);
-        let addr = format!("127.0.0.1:{}", addr.port());
-
-        let child = Command::new(binary)
-            .arg("-addr")
-            .arg(&addr)
-            .arg("-session-ttl")
-            .arg("30s")
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("failed to start signaling server");
-
-        std::thread::sleep(Duration::from_millis(500));
-
-        Self {
-            child,
-            addr: format!("ws://{addr}"),
+// The simulated user accepts only after the UI receives the offer.
+fn accept_offer() -> (
+    mpsc::UnboundedSender<ProgressEvent>,
+    oneshot::Receiver<bool>,
+) {
+    let (progress_tx, mut events) = mpsc::unbounded_channel();
+    let (accept_tx, accept_rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while let Ok(Some(event)) = tokio::time::timeout_at(deadline, events.recv()).await {
+            if matches!(event, ProgressEvent::FileOffer { .. }) {
+                let _ = accept_tx.send(true);
+                return;
+            }
         }
-    }
-
-    fn ws_url(&self) -> &str {
-        &self.addr
-    }
-}
-
-impl Drop for TestServer {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
+    });
+    (progress_tx, accept_rx)
 }
 
 /// Test: Two clients connect through signaling, exchange SPAKE2 keys, get the same key.
 #[tokio::test]
 async fn test_signaling_spake2_exchange() {
-    let binary = common::server_binary();
-
-    let server = TestServer::start(&binary);
+    let server = TestServer::start();
     // The sender gets its nameplate from the server and hands the full code
     // to the receiver, as a person reading it out would.
     let (code_tx, code_rx) = oneshot::channel::<String>();
 
-    let ws_url = server.ws_url().to_string();
+    let ws_url = server.url.clone();
     let sender_task = tokio::spawn(async move {
         let mut client = SignalingClient::allocate(&ws_url).await.unwrap();
         client.register("sender", None).await.unwrap();
@@ -101,7 +73,7 @@ async fn test_signaling_spake2_exchange() {
 
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    let ws_url = server.ws_url().to_string();
+    let ws_url = server.url.clone();
     let code_r = code_rx.await.unwrap();
     let receiver_task = tokio::spawn(async move {
         let mut client = SignalingClient::connect(&ws_url, &code_r).await.unwrap();
@@ -158,8 +130,6 @@ async fn test_quic_basic_connectivity() {
         channel.finish_send().await.unwrap();
     });
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
     let conn = client_quic.connect(connect_addr, server_fp).await.unwrap();
     let (send, recv) = conn.accept_bi().await.unwrap();
     let mut transport = Transport::Direct { send, recv };
@@ -181,9 +151,7 @@ async fn test_full_file_transfer() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("relay=debug,quinn=info")
         .try_init();
-    let binary = common::server_binary();
-
-    let server = TestServer::start(&binary);
+    let server = TestServer::start();
     // The sender gets its nameplate from the server and hands the full code
     // to the receiver, as a person reading it out would.
     let (code_tx, code_rx) = oneshot::channel::<String>();
@@ -194,7 +162,7 @@ async fn test_full_file_transfer() {
     std::fs::write(&send_file, &test_data).unwrap();
 
     let recv_dir = tempfile::tempdir().unwrap();
-    let ws_url = server.ws_url().to_string();
+    let ws_url = server.url.clone();
 
     // Sender
     let ws_url_s = ws_url.clone();
@@ -225,8 +193,6 @@ async fn test_full_file_transfer() {
             .unwrap();
         quic.pin_peer(peer_fp).unwrap();
         signaling.disconnect().await.unwrap();
-
-        tokio::time::sleep(Duration::from_millis(200)).await;
 
         // Accept QUIC connection and create transport
         let conn = quic.accept_peer().await.unwrap();
@@ -288,14 +254,8 @@ async fn test_full_file_transfer() {
         let (send, recv) = conn.accept_bi().await.unwrap();
         let mut transport = Transport::Direct { send, recv };
 
-        let (progress_tx, _) = mpsc::unbounded_channel::<ProgressEvent>();
-        let (accept_tx, accept_rx) = oneshot::channel::<bool>();
+        let (progress_tx, accept_rx) = accept_offer();
         let cancel = CancellationToken::new();
-
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            let _ = accept_tx.send(true);
-        });
 
         relay_lib::transfer::receiver::run_receive(
             "test-full-file-transfer".to_string(),
@@ -328,9 +288,7 @@ async fn test_relay_transport_transfer() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("relay=debug,quinn=info")
         .try_init();
-    let binary = common::server_binary();
-
-    let server = TestServer::start(&binary);
+    let server = TestServer::start();
     // The sender gets its nameplate from the server and hands the full code
     // to the receiver, as a person reading it out would.
     let (code_tx, code_rx) = oneshot::channel::<String>();
@@ -342,7 +300,7 @@ async fn test_relay_transport_transfer() {
     std::fs::write(&send_file, &test_data).unwrap();
 
     let recv_dir = tempfile::tempdir().unwrap();
-    let ws_url = server.ws_url().to_string();
+    let ws_url = server.url.clone();
 
     // Sender: connect via signaling, then request relay directly (skip QUIC)
     let ws_url_s = ws_url.clone();
@@ -416,14 +374,8 @@ async fn test_relay_transport_transfer() {
             ws: Box::new(RelayStream::new(ws)),
         };
 
-        let (progress_tx, _) = mpsc::unbounded_channel::<ProgressEvent>();
-        let (accept_tx, accept_rx) = oneshot::channel::<bool>();
+        let (progress_tx, accept_rx) = accept_offer();
         let cancel = CancellationToken::new();
-
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            let _ = accept_tx.send(true);
-        });
 
         relay_lib::transfer::receiver::run_receive(
             "test-relay-transport".to_string(),
@@ -459,9 +411,7 @@ async fn test_folder_transfer() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("relay=debug,quinn=info")
         .try_init();
-    let binary = common::server_binary();
-
-    let server = TestServer::start(&binary);
+    let server = TestServer::start();
     // The sender gets its nameplate from the server and hands the full code
     // to the receiver, as a person reading it out would.
     let (code_tx, code_rx) = oneshot::channel::<String>();
@@ -478,7 +428,7 @@ async fn test_folder_transfer() {
     std::fs::write(root.join(".DS_Store"), "junk").unwrap();
 
     let recv_dir = tempfile::tempdir().unwrap();
-    let ws_url = server.ws_url().to_string();
+    let ws_url = server.url.clone();
 
     // Expand the directory into files + infos
     let (files, file_infos) = {
@@ -533,8 +483,6 @@ async fn test_folder_transfer() {
         quic.pin_peer(peer_fp).unwrap();
         signaling.disconnect().await.unwrap();
 
-        tokio::time::sleep(Duration::from_millis(200)).await;
-
         let conn = quic.accept_peer().await.unwrap();
         let (send, recv) = conn.open_bi().await.unwrap();
         let mut transport = Transport::Direct { send, recv };
@@ -587,14 +535,8 @@ async fn test_folder_transfer() {
         let (send, recv) = conn.accept_bi().await.unwrap();
         let mut transport = Transport::Direct { send, recv };
 
-        let (progress_tx, _) = mpsc::unbounded_channel::<ProgressEvent>();
-        let (accept_tx, accept_rx) = oneshot::channel::<bool>();
+        let (progress_tx, accept_rx) = accept_offer();
         let cancel = CancellationToken::new();
-
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            let _ = accept_tx.send(true);
-        });
 
         relay_lib::transfer::receiver::run_receive(
             "test-folder-transfer".to_string(),

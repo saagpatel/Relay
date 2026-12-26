@@ -169,14 +169,23 @@ mod tests {
     async fn twenty_five_seeded_nights_have_no_red_one() {
         relay_lib::network::secure::set_idle_limit(Duration::from_secs(3));
         let dir = tempfile::tempdir().unwrap();
-        let cfg = RunConfig {
+        // Even with four round-robin parts, the long waits at seeds 10 and 22
+        // share one server. Run two halves with two servers each instead.
+        // The row filenames include the first seed, so the halves can share a report.
+        let first = RunConfig {
             first_seed: 1,
-            nights: 25,
+            nights: 13,
             parts: 2,
             deadline: Duration::from_secs(120),
             out: dir.path().to_path_buf(),
         };
-        run_all(&cfg).await.unwrap();
+        let second = RunConfig {
+            first_seed: first.first_seed + first.nights,
+            nights: 25 - first.nights,
+            out: first.out.clone(),
+            ..first
+        };
+        tokio::try_join!(run_all(&first), run_all(&second)).unwrap();
         let summary = report(dir.path(), 1, 25).unwrap();
         assert!(summary.starts_with("25 of 25 nights ran"), "{summary}");
         // The page has the limits that a replay needs.

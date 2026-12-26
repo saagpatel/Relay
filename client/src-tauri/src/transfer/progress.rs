@@ -158,7 +158,6 @@ pub struct FileOfferInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::thread::sleep;
     use std::time::Duration;
 
     #[test]
@@ -185,11 +184,17 @@ mod tests {
     #[test]
     fn test_speed_calculation() {
         let mut tracker = ProgressTracker::new(10_000_000);
-        // Simulate transfer over time
-        sleep(Duration::from_millis(100));
+        let interval = Duration::from_millis(100);
+        tracker.start_time -= interval;
+        tracker.speed_samples[0].0 = tracker.start_time;
+        let before = Instant::now();
         tracker.update(1_000_000);
+        let recorded = tracker.speed_samples[1].0;
+        assert!((before..=Instant::now()).contains(&recorded));
+        // Normalize only the initial sample after checking the real update time.
+        tracker.speed_samples[0].0 = recorded - interval;
         let speed = tracker.speed_bps();
-        // Should be roughly 10 MB/s (1MB in 0.1s) — allow wide tolerance
+        assert_eq!(speed, 10_000_000);
         assert!(speed > 1_000_000, "speed should be > 1 MB/s, got {speed}");
     }
 }

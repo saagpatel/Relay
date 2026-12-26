@@ -40,6 +40,24 @@ Use the toolchains and native OS packages in
 `server/go.mod`, Node 24 from `.node-version`, pnpm 12.12.1, Rust 1.98.1).
 Linux also needs GTK/WebKit Tauri prerequisites.
 
+For quick local feedback, pass existing repo-relative files to
+`scripts/test-affected`. The command checks all inputs before running the union
+of the selected tests. Run `scripts/test-affected --help` for supported paths.
+
+```sh
+scripts/test-affected server/handler.go
+scripts/test-affected client/src-tauri/src/transfer/progress.rs
+```
+
+Server changes run the server race suite with 250 verified connection pairs
+instead of paced churn. The normal Go suite keeps the five-second soak.
+Supported transfer files select the code, progress, receiver and unfinished
+modules. The signaling test file selects the entire signaling integration
+target. Include it explicitly to exercise the Go server with the Rust client.
+The selector resets inherited Go filters and requires a fresh server build.
+Use the usual resource limits, especially when Rust needs a cold build.
+Run `make check` for full verification or changes outside these paths.
+
 Focused offline configuration coverage:
 
 ```sh
@@ -56,8 +74,8 @@ cargo test --manifest-path client/src-tauri/Cargo.toml --lib --bins
 (cd client && pnpm build)
 ```
 
-Rust tests can be narrowed with a test-name filter. Root Makefile targets cover
-Rust only. For changed Rust files, check formatting with
+Rust tests can be narrowed with a test-name filter. The root `make check` covers
+all three lanes. For changed Rust files, check formatting with
 `cargo fmt --manifest-path client/src-tauri/Cargo.toml --all -- --check` and lint
 with `cargo clippy --manifest-path client/src-tauri/Cargo.toml --all-targets -- -D warnings`.
 There is no frontend unit-test script in `client/package.json`; typecheck/build
@@ -71,9 +89,8 @@ cargo test --manifest-path client/src-tauri/Cargo.toml --test signaling_e2e -- -
 
 Inspect its preconditions before execution: it rebuilds `server/relay-server`,
 starts a test-owned loopback signaling process and QUIC endpoints, and uses
-synthetic temporary files. Some cases print `SKIP` when Go/server binaries are
-unavailable; a successful exit alone does not prove that they ran. Use an
-isolated checkout for this lane, and retain skipped-case output.
+synthetic temporary files. A direct Cargo invocation can explicitly supply
+a fallback through `RELAY_SERVER_BIN`. Use an isolated checkout for this lane.
 
 The [managed verification contract](.codex/verify.commands) and its
 [runner](.codex/scripts/run_verify_commands.sh) also include vulnerability scans,
