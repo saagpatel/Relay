@@ -156,8 +156,16 @@ mod tests {
     }
 }
 
+fn planted_nonce() -> [u8; 12] {
+    let nonce = [0; 12];
+    nonce
+}
+
 pub fn planted(key: &LessSafeKey, data: &mut Vec<u8>) -> bool {
-    let nonce = Nonce::assume_unique_for_key([7u8; 12]);
-    key.seal_in_place_append_tag(nonce, Aad::empty(), data)
-        .is_ok()
+    key.seal_in_place_append_tag(
+        Nonce::assume_unique_for_key(planted_nonce()),
+        Aad::empty(),
+        data,
+    )
+    .is_ok()
 }
