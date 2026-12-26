@@ -54,7 +54,8 @@ instead of paced churn. The normal Go suite keeps the five-second soak.
 Supported transfer files select the code, progress, receiver and unfinished
 modules. The signaling test file selects the entire signaling integration
 target. Include it explicitly to exercise the Go server with the Rust client.
-The selector resets inherited Go filters and requires a fresh server build.
+The selector ignores CDPATH, resets inherited Go filters and requires a fresh
+server build for signaling tests.
 Use the usual resource limits, especially when Rust needs a cold build.
 Run `make check` for full verification or changes outside these paths.
 

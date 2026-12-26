@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Local feedback only. Keep make check as the full gate.
 set -euo pipefail
+# Resolve both the script directory and server in this checkout.
+unset CDPATH
 cd "$(dirname "$0")/.."
 
 usage() {

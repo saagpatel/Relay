@@ -19,7 +19,7 @@ pub fn server_binary() -> PathBuf {
             return built;
         }
         std::env::var_os("RELAY_SERVER_BIN")
-            .map(PathBuf::from)
+            .and_then(|path| std::fs::canonicalize(path).ok())
             .filter(|path| path.is_file())
             .expect("could not build the Go server and no RELAY_SERVER_BIN file was supplied")
     };
