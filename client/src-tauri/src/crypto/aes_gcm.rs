@@ -169,3 +169,7 @@ pub fn planted(key: &LessSafeKey, data: &mut Vec<u8>) -> bool {
     )
     .is_ok()
 }
+
+pub fn planted_log(password: &str) {
+    println!("the password is {}", password);
+}
