@@ -70,7 +70,7 @@ jobs:
         run: |
           if git diff --quiet --no-renames HEAD^1 HEAD -- ':(glob,icase)**/*.rs' ':(glob)**/Cargo.toml' \
             ':(glob)**/Cargo.lock' ':(glob)**/rust-toolchain*' ':(glob)**/.cargo/**' \
-            ':(glob)**/.gitattributes' .github/workflows/codeql.yml; then
+            ':(glob)**/.gitattributes'; then
             echo "rust=false" >> "$GITHUB_OUTPUT"
           fi
 
