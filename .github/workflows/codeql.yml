@@ -1,0 +1,101 @@
+name: CodeQL
+
+# The same scan as GitHub's default setup, with one difference: a pull request to main gets the slow
+# Rust scan only when it changes Rust. Main and the weekly run always scan everything.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "41 9 * * 1"
+
+permissions:
+  contents: read
+
+# A newer push to a pull request stops the older run. Other runs never stop each other.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write  # upload the results
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {language: actions, build-mode: none}
+          - {language: go, build-mode: autobuild}
+          - {language: javascript-typescript, build-mode: none}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+          # Pull requests only read the cache.
+          dependency-caching: ${{ github.event_name == 'pull_request' && 'restore' || 'full' }}
+
+      - if: matrix.build-mode == 'autobuild'
+        uses: github/codeql-action/autobuild@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: "/language:${{ matrix.language }}"
+
+  changes:
+    name: what changed
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.scope.outputs.rust }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      # The checkout is the merge of the pull request into main, so its first parent is main.
+      - name: Compare with main
+        id: scope
+        if: github.event_name == 'pull_request' && github.base_ref == 'main'
+        run: |
+          if git diff --quiet --no-renames HEAD^1 HEAD -- ':(glob,icase)**/*.rs' ':(glob)**/Cargo.toml' \
+            ':(glob)**/Cargo.lock' ':(glob)**/rust-toolchain*' ':(glob)**/.cargo/**' \
+            ':(glob)**/.gitattributes' .github/workflows/codeql.yml; then
+            echo "rust=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Runs unless the job above says that no Rust changed. It also runs when that job fails.
+  rust:
+    name: Analyze (rust)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write  # upload the results
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: rust
+          build-mode: none
+          # Pull requests only read the cache.
+          dependency-caching: ${{ github.event_name == 'pull_request' && 'restore' || 'full' }}
+
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: "/language:rust"
