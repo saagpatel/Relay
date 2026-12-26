@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -206,5 +209,43 @@ func TestMaxSessions(t *testing.T) {
 	_, err = srv.GetOrCreateSession("s3", "sender")
 	if err == nil {
 		t.Fatal("expected error when exceeding max sessions, got nil")
+	}
+}
+
+func TestAnnouncedListenerBelongsToServingChild(t *testing.T) {
+	// Start two independent servers. Each must answer on its own announced
+	// address even with both listeners alive at once.
+	type endpoint struct{ address, tag string }
+	var endpoints []endpoint
+	for _, tag := range []string{"first", "second"} {
+		s := &http.Server{Addr: "127.0.0.1:0", Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("X-Test-Server", tag)
+		})}
+		reader, writer := io.Pipe()
+		t.Cleanup(func() { reader.Close(); s.Close() })
+		received := make(chan string, 1)
+		go func() { line, _ := bufio.NewReader(reader).ReadString('\n'); received <- line }()
+		go func() { defer writer.Close(); _ = serveHTTP(s, writer) }()
+		select {
+		case line := <-received:
+			addr := strings.TrimSuffix(line, "\n")
+			if line == addr || addr == s.Addr || !strings.HasPrefix(addr, "127.0.0.1:") {
+				t.Fatalf("invalid address %q", line)
+			}
+			endpoints = append(endpoints, endpoint{addr, tag})
+		case <-time.After(3 * time.Second):
+			t.Fatal("missing address")
+		}
+	}
+	client := http.Client{Timeout: 3 * time.Second}
+	for _, e := range endpoints {
+		resp, err := client.Get("http://" + e.address + "/")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.Header.Get("X-Test-Server") != e.tag {
+			t.Fatal("wrong server answered")
+		}
 	}
 }
