@@ -4,8 +4,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::OnceLock;
 
-/// Built from this checkout, so that the tests run the current source. Where that is not possible,
-/// the one that `RELAY_SERVER_BIN` names, and at last one that was built before.
+/// Build the current checkout. Never silently reuse a stale binary on failure.
 pub fn server_binary() -> PathBuf {
     // Once: a second build would replace the file while a server runs from it.
     static FOUND: OnceLock<PathBuf> = OnceLock::new();
@@ -16,13 +15,13 @@ pub fn server_binary() -> PathBuf {
             .args(["build", "-o", "relay-server", "."])
             .current_dir(&dir)
             .status();
-        if status.is_ok_and(|status| status.success()) {
+        if status.is_ok_and(|status| status.success()) && built.is_file() {
             return built;
         }
-        let named = std::env::var_os("RELAY_SERVER_BIN").map(PathBuf::from);
-        let found = named.filter(|path| path.exists()).unwrap_or(built);
-        assert!(found.exists(), "the Go server could not be built or found");
-        found
+        std::env::var_os("RELAY_SERVER_BIN")
+            .and_then(|path| std::fs::canonicalize(path).ok())
+            .filter(|path| path.is_file())
+            .expect("could not build the Go server and no RELAY_SERVER_BIN file was supplied")
     };
     FOUND.get_or_init(find).clone()
 }

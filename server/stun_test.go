@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -408,24 +409,33 @@ func (c *flakyConn) Close() error {
 }
 
 func TestAFailedReadDoesNotEndTheService(t *testing.T) {
-	conn := &flakyConn{request: mustHex(t, stunVectorRequest)}
-	err := serveAddresses(context.Background(), conn, newAddressLimiter(3, 100))
-	if conn.replies != 1 {
-		t.Fatalf("expected an answer after the failed reads, got %d", conn.replies)
-	}
-	// A read that works starts the count again.
-	if conn.reads != 2*stunReadAttempts {
-		t.Fatalf("expected the end after %d reads, got %d", 2*stunReadAttempts, conn.reads)
-	}
-	if err == nil || !strings.Contains(err.Error(), "20 reads in a row failed") {
-		t.Fatalf("a socket that keeps failing must be reported, got %v", err)
-	}
-	if !conn.closed {
-		t.Fatal("the port must not stay taken with nobody reading")
-	}
-	if conn.room < 65507 {
-		t.Fatalf("there must be room for any datagram, or Windows reports a failed read: %d", conn.room)
-	}
+	// Only the fake socket is involved. Count both runs of failed reads
+	// without making the suite sleep through each retry.
+	synctest.Test(t, func(t *testing.T) {
+		started := time.Now()
+		conn := &flakyConn{request: mustHex(t, stunVectorRequest)}
+		err := serveAddresses(context.Background(), conn, newAddressLimiter(3, 100))
+		if conn.replies != 1 {
+			t.Fatalf("expected an answer after the failed reads, got %d", conn.replies)
+		}
+		// A read that works starts the count again.
+		if conn.reads != 2*stunReadAttempts {
+			t.Fatalf("expected the end after %d reads, got %d", 2*stunReadAttempts, conn.reads)
+		}
+		if err == nil || !strings.Contains(err.Error(), "20 reads in a row failed") {
+			t.Fatalf("a socket that keeps failing must be reported, got %v", err)
+		}
+		if !conn.closed {
+			t.Fatal("the port must not stay taken with nobody reading")
+		}
+		if conn.room < 65507 {
+			t.Fatalf("there must be room for any datagram, or Windows reports a failed read: %d", conn.room)
+		}
+		want := 2 * 19 * 50 * time.Millisecond
+		if elapsed := time.Since(started); elapsed != want {
+			t.Fatalf("retry pauses took %v, want %v", elapsed, want)
+		}
+	})
 }
 
 // The numbers that docs/SELF_HOSTING.md promises.

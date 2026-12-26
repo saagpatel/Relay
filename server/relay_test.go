@@ -7,33 +7,36 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gorilla/websocket"
 )
 
 func TestRateLimiter(t *testing.T) {
-	// 1 MB/s rate limit
-	limiter := NewRateLimiter(1024 * 1024)
+	synctest.Test(t, func(t *testing.T) {
+		// 1 MB/s rate limit
+		limiter := NewRateLimiter(1024 * 1024)
 
-	// Small request should complete instantly
-	start := time.Now()
-	limiter.Wait(1024) // 1KB
-	elapsed := time.Since(start)
-	if elapsed > 100*time.Millisecond {
-		t.Errorf("small request took too long: %v", elapsed)
-	}
+		// Small request should complete instantly
+		start := time.Now()
+		limiter.Wait(1024) // 1KB
+		elapsed := time.Since(start)
+		if elapsed > 100*time.Millisecond {
+			t.Errorf("small request took too long: %v", elapsed)
+		}
 
-	// Drain the bucket
-	limiter.Wait(2 * 1024 * 1024) // drain the 2MB bucket
+		// Drain the bucket
+		limiter.Wait(2 * 1024 * 1024) // drain the 2MB bucket
 
-	// Next request should be rate-limited
-	start = time.Now()
-	limiter.Wait(512 * 1024) // 512KB should take ~0.5s at 1MB/s
-	elapsed = time.Since(start)
-	if elapsed < 200*time.Millisecond {
-		t.Errorf("expected rate limiting, but request completed in %v", elapsed)
-	}
+		// Next request should be rate-limited
+		start = time.Now()
+		limiter.Wait(512 * 1024) // 512KB should take ~0.5s at 1MB/s
+		elapsed = time.Since(start)
+		if elapsed < 200*time.Millisecond {
+			t.Errorf("expected rate limiting, but request completed in %v", elapsed)
+		}
+	})
 }
 
 func TestRateLimiterAllowsFrameLargerThanBucket(t *testing.T) {

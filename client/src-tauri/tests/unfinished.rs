@@ -25,15 +25,27 @@ async fn an_offer_into_the_kept_folder_is_refused() {
         file.relative_path = Some(path.into());
         let by_hand = async {
             let mut transport = pair.sender_transport().await;
-            let (mut channel, _keys, _answer) =
-                offer_as(CURRENT_PROTOCOL_VERSION, &mut transport, vec![file]).await;
-            channel.linger(Duration::from_secs(5)).await;
+            // After the refusal arrives, let the receiver see the sender close.
+            offer_as(CURRENT_PROTOCOL_VERSION, &mut transport, vec![file])
+                .await
+                .2
         };
-        let ((), received) = within(20, async {
+        let (answer, received) = within(20, async {
             tokio::join!(by_hand, pair.receive(out.path(), Duration::ZERO))
         })
         .await;
+        assert!(
+            matches!(answer, PeerMessage::Cancel { .. }),
+            "{path}: {answer:?}"
+        );
         assert!(received.is_err(), "{path}");
+        assert!(
+            received
+                .unwrap_err()
+                .to_string()
+                .contains("keeps for itself"),
+            "{path}"
+        );
         assert!(names(out.path()).is_empty(), "{path}");
     }
 }

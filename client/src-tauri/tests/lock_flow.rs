@@ -8,10 +8,13 @@
 // The last tests cancel start_send and start_receive while the other side is silent.
 
 mod common;
+#[path = "common/server.rs"]
+mod server;
+
+use server::TestServer;
 
 use std::net::SocketAddr;
 use std::path::Path;
-use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -44,37 +47,6 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
 use tokio_util::sync::CancellationToken;
-
-struct TestServer {
-    child: Child,
-    url: String,
-}
-
-impl TestServer {
-    fn start() -> Self {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = format!("127.0.0.1:{}", probe.local_addr().unwrap().port());
-        drop(probe);
-        let child = Command::new(common::server_binary())
-            .args(["-addr", &addr, "-session-ttl", "30s"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("failed to start signaling server");
-        std::thread::sleep(Duration::from_millis(500));
-        Self {
-            child,
-            url: format!("ws://{addr}"),
-        }
-    }
-}
-
-impl Drop for TestServer {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
 
 /// Collects log lines so a test can check what Relay wrote.
 #[derive(Clone, Default)]
@@ -533,6 +505,9 @@ async fn receiver_leaves_signaling_before_it_connects() {
     )
     .await;
     received.unwrap();
+    // The real receiver drops its stream on return. Keeping it open here
+    // makes the sender wait for the full idle limit after its goodbye.
+    drop(transport);
     sender.await.unwrap().unwrap();
 
     let mut events = Vec::new();
