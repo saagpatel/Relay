@@ -3,7 +3,10 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
+	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -18,6 +21,7 @@ func main() {
 	}
 
 	addr := flag.String("addr", cfg.Addr, "listen address")
+	printAddr := flag.Bool("print-listen-addr", false, "write the bound TCP address to stdout once after listening")
 	maxSessions := flag.Int("max-sessions", cfg.MaxSessions, "maximum concurrent sessions")
 	sessionTTL := flag.Duration("session-ttl", cfg.SessionTTL, "session time-to-live")
 	relayRateLimit := flag.Int64("relay-rate-limit", cfg.RelayRateLimit, "relay rate limit in bytes/sec (default 10 MB/s)")
@@ -59,9 +63,30 @@ func main() {
 			log.Printf("server shutdown error: %v", err)
 		}
 	}()
-	if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	var announcement io.Writer
+	if *printAddr {
+		announcement = os.Stdout
+	}
+	if err := serveHTTP(httpServer, announcement); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("server failed: %v", err)
 	}
+}
+
+// Let a test parent learn the port chosen by the kernel without ever
+// releasing and reacquiring the socket. Normal startup stays unchanged.
+func serveHTTP(server *http.Server, announcement io.Writer) error {
+	if announcement == nil {
+		return server.ListenAndServe()
+	}
+	listener, err := net.Listen("tcp", server.Addr)
+	if err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintln(announcement, listener.Addr()); err != nil {
+		listener.Close()
+		return err
+	}
+	return server.Serve(listener)
 }
 
 // newMux wires the HTTP routes; tests use the same routes as the binary.

@@ -12,6 +12,8 @@ go build -o relay-server .
 ./relay-server
 ```
 
+For local tests, `--addr 127.0.0.1:0 --print-listen-addr` asks the OS for a free TCP port. The server writes its actual address to standard output on one line after binding. It keeps that socket open to serve requests. The startup log on standard error describes the requested address, which can still show port zero.
+
 The server listens on `:8080` by default. Senders connect to `/ws` and are allocated a nameplate; receivers join `/ws/{nameplate}`. The health endpoint is `GET /health`, with `GET /api/health` as a compatibility alias.
 
 ## Configuration
