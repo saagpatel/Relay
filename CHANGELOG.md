@@ -24,6 +24,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Files can be received onto a USB stick or disk in exFAT or FAT format, on macOS and Linux. Before, every file was deleted again after it had fully arrived, because Relay gave it its name in a way these formats do not know.
 - A transfer no longer fails after about half a minute when the first message of the other side arrives before the word that they joined.
 - When the sender cancels, the receiver is told so. It used to see a lost connection, and on a slow line it still can. A receiver that cancels while the last file is being saved still gets that file.
 - A file that arrives damaged, or is not the size that was offered, is named to both people. The transfer still stops there.
