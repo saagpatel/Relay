@@ -326,18 +326,17 @@ mod tests {
         }
     }
 
-    /// A received file of seven bytes, checked and ready for its name.
+    /// A file of seven bytes that has fully arrived, and its checksum. Written past the
+    /// decryption, which is not what these tests are about.
     async fn received(dir: &Path) -> (FileReassembler, [u8; 32]) {
-        let key = [7; 32];
-        let (cipher, nonce) = ChunkEncryptor::new(&key, 0)
-            .unwrap()
-            .encrypt_chunk(b"payload")
+        let decryptor = ChunkDecryptor::new(&[8; 32]).unwrap();
+        let mut file = FileReassembler::new(&dir.join("output.txt"), decryptor)
+            .await
             .unwrap();
-        let mut file =
-            FileReassembler::new(&dir.join("output.txt"), ChunkDecryptor::new(&key).unwrap())
-                .await
-                .unwrap();
-        file.write_chunk(&cipher, &nonce, 0, 0).await.unwrap();
+        let open = file.file.as_mut().unwrap();
+        open.write_all(b"payload").await.unwrap();
+        file.checksum.as_mut().unwrap().update(b"payload");
+        file.bytes_written = 7;
         let mut checksum = StreamingChecksum::new();
         checksum.update(b"payload");
         (file, checksum.finalize())
