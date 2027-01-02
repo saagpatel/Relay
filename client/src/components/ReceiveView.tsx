@@ -46,7 +46,8 @@ export default function ReceiveView() {
   }
 
   async function handleCodeSubmit(code: string) {
-    const dir = saveDir().trim() || settings.defaultSaveDir.trim() || (await askForFolder());
+    // Only to see whether it is empty: a folder name may begin or end with a space.
+    const dir = [saveDir(), settings.defaultSaveDir].find((folder) => folder.trim()) ?? (await askForFolder());
     if (!dir) return;
     setTransfer("phase", "connecting");
     // Cancel, Escape or Settings while start_receive is in flight end this visit:
@@ -95,7 +96,7 @@ export default function ReceiveView() {
               aria-label="Folder to save received files in"
               placeholder={
                 settings.defaultSaveDir.trim()
-                  ? `Save to (default: ${settings.defaultSaveDir.trim()})`
+                  ? `Save to (default: ${settings.defaultSaveDir})`
                   : "Save to (Relay asks if this is empty)"
               }
             />

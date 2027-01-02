@@ -154,6 +154,10 @@ impl FileReassembler {
     /// The real name on a disk that gives a file only one (exFAT, FAT). An empty
     /// file claims the name, which fails when it is taken, and the partial then
     /// replaces only that one. No waiting in between: nothing can be dropped halfway.
+    /// Two gaps of an instant remain, because macOS refuses a rename that never replaces
+    /// (renamex_np with RENAME_EXCL) on these disks: a program that puts its own file in
+    /// the place of the empty one just before the rename loses it, and a kill just before
+    /// it leaves the empty file.
     fn claim_and_rename(mut self) -> AppResult<()> {
         let claim = std::fs::OpenOptions::new()
             .write(true)

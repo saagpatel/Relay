@@ -820,18 +820,18 @@ test("without a folder Relay asks for one before it connects, and only once", as
   await enterCode(relay);
   assert.deepEqual(receives(relay), [], "no answer, no start");
   assert.equal(relay.field(NUMBER).value, "7", "the code stays");
-  relay.answers["plugin:dialog|open"] = "/pretend/picked";
+  relay.answers["plugin:dialog|open"] = "/pretend/picked ";
   await relay.press("Connect");
-  assert.deepEqual(receives(relay), ["/pretend/picked"]);
+  assert.deepEqual(receives(relay), ["/pretend/picked "]);
   assert.ok(relay.has("Connecting to sender..."));
   assert.deepEqual(picks(relay).map((options) => [options.directory, options.multiple]), [[true, false], [true, false]]);
   await relay.press("Cancel");
   await enterCode(relay);
-  assert.deepEqual(receives(relay), ["/pretend/picked", "/pretend/picked"]);
+  assert.deepEqual(receives(relay), ["/pretend/picked ", "/pretend/picked "], "as it was picked, the space too");
   assert.equal(picks(relay).length, 2, "not asked again");
   await relay.press("Cancel");
   await relay.press("Settings");
-  assert.equal(relay.find("#setting-save-dir").value, "/pretend/picked");
+  assert.equal(relay.find("#setting-save-dir").value, "/pretend/picked ");
 });
 
 test("a folder picked after the screen was left starts nothing and is not kept", async () => {
