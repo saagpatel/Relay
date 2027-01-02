@@ -33,7 +33,7 @@ These mechanisms provide confidentiality and tamper detection for chunk payloads
 
 ## Destination handling
 
-The receiver writes incoming files to the selected save directory. When no directory is configured, the current UI uses `/tmp/relay-received`. The receiver validates offered paths and uses temporary partial files before making verified outputs available. Existing destination files must not be truncated or removed by a failed or cancelled transfer.
+The receiver writes incoming files to the selected save directory. When no directory is configured, the UI asks for one before it connects. The receiver validates offered paths and uses temporary partial files before making verified outputs available. Existing destination files must not be truncated or removed by a failed or cancelled transfer.
 
 ## Known limitations
 

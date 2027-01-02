@@ -1,7 +1,8 @@
 import { createSignal, onCleanup, Show } from "solid-js";
+import { open } from "@tauri-apps/plugin-dialog";
 import { thisVisit, transfer, setTransfer, resetTransfer } from "../stores/transfer";
 import { settingsSettled } from "../stores/connect-homes";
-import { settings } from "../stores/settings";
+import { settings, updateSetting } from "../stores/settings";
 import { startReceive } from "../lib/tauri-bridge";
 import { formatBytes } from "../lib/format";
 import { startSession } from "../lib/start-session.mjs";
@@ -21,9 +22,33 @@ export default function ReceiveView() {
     }
   });
 
+  let asking = false;
+
+  /** Asks where files go, once: the answer is the default from then on. Null without an answer. */
+  async function askForFolder(): Promise<string | null> {
+    if (asking) return null;
+    asking = true;
+    const here = thisVisit();
+    try {
+      const folder = await open({ multiple: false, directory: true, title: "Save received files in" });
+      if (!folder || !here()) return null;
+      updateSetting("defaultSaveDir", folder);
+      return folder;
+    } catch (e) {
+      if (here()) {
+        setTransfer("error", String(e));
+        setTransfer("phase", "error");
+      }
+      return null;
+    } finally {
+      asking = false;
+    }
+  }
+
   async function handleCodeSubmit(code: string) {
+    const dir = saveDir().trim() || settings.defaultSaveDir.trim() || (await askForFolder());
+    if (!dir) return;
     setTransfer("phase", "connecting");
-    const dir = saveDir() || settings.defaultSaveDir || "/tmp/relay-received";
     // Cancel, Escape or Settings while start_receive is in flight end this visit:
     // that session is cancelled instead of shown.
     await startSession(
@@ -68,7 +93,11 @@ export default function ReceiveView() {
               onInput={(e) => setSaveDir(e.currentTarget.value)}
               class="w-full px-3 py-2 text-sm bg-raised border border-line rounded-lg focus:border-focus focus:outline-none"
               aria-label="Folder to save received files in"
-              placeholder="Save to (default: /tmp/relay-received)"
+              placeholder={
+                settings.defaultSaveDir.trim()
+                  ? `Save to (default: ${settings.defaultSaveDir.trim()})`
+                  : "Save to (Relay asks if this is empty)"
+              }
             />
           </div>
 
