@@ -54,7 +54,7 @@ export default function Settings(props: Props) {
               updateSetting("defaultSaveDir", e.currentTarget.value)
             }
             class="w-full px-3 py-2 text-sm bg-raised border border-line rounded-lg focus:border-focus focus:outline-none"
-            placeholder="System Downloads folder"
+            placeholder="Relay asks when you first receive files"
           />
         </div>
 

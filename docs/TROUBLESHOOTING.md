@@ -300,7 +300,7 @@ The WebSocket path carries only the nameplate (the code's leading number). The d
 
 ## Receiver save directory
 
-The receiver uses the selected save directory. If no default directory is configured and none is selected for the transfer, the UI currently falls back to `/tmp/relay-received`. Set the default in Settings or choose a directory for the transfer.
+The receiver uses the selected save directory. If no default directory is configured and none is selected for the transfer, Relay asks for a folder before it connects and keeps it as the default. Without an answer it does not connect. Versions before this one saved to `/tmp/relay-received`, which macOS and many Linux systems empty by themselves.
 
 ### File Integrity Check
 

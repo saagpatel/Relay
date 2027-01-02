@@ -150,6 +150,58 @@ impl FileReassembler {
     pub fn bytes_written(&self) -> u64 {
         self.bytes_written
     }
+
+    /// The real name on a disk that gives a file only one (exFAT, FAT). An empty
+    /// file claims the name, which fails when it is taken, and the partial then
+    /// replaces only that one. No waiting in between: nothing can be dropped halfway.
+    /// Two gaps of an instant remain, because macOS refuses a rename that never replaces
+    /// (renamex_np with RENAME_EXCL) on these disks: a program that puts its own file in
+    /// the place of the empty one just before the rename loses it, and a kill just before
+    /// it leaves the empty file.
+    fn claim_and_rename(mut self) -> AppResult<()> {
+        let claim = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&self.target)?;
+        let untouched = || -> std::io::Result<bool> {
+            Ok(!was_replaced(&self.target, &claim)? && claim.metadata()?.len() == 0)
+        };
+        let renamed = match (untouched(), self.was_replaced(&self.partial)) {
+            (Ok(true), Ok(false)) => {
+                std::fs::rename(&self.partial, &self.target).map_err(AppError::from)
+            }
+            (Err(e), _) => Err(e.into()),
+            (_, Err(e)) => Err(e),
+            _ => Err(AppError::Transfer(
+                "another program changed the file while it got its name".into(),
+            )),
+        };
+        if let Err(e) = renamed {
+            if matches!(untouched(), Ok(true)) {
+                let _ = std::fs::remove_file(&self.target);
+            }
+            return Err(e);
+        }
+        self.partial = PathBuf::new(); // it has the real name now
+        if self.was_replaced(&self.target)? {
+            return Err(AppError::Transfer(
+                "another program replaced the file right after it got its name".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Whether the disk refused because it gives no file a second name.
+fn has_no_links(error: &std::io::Error) -> bool {
+    let code = error.raw_os_error();
+    if cfg!(target_os = "macos") {
+        matches!(code, Some(45 | 102)) // ENOTSUP, EOPNOTSUPP
+    } else if cfg!(target_os = "linux") {
+        matches!(code, Some(1 | 95)) // EPERM, as vfat and exfat say it, and EOPNOTSUPP
+    } else {
+        false // files cannot be told apart there, so a claim could not be checked
+    }
 }
 
 /// A file whose size and checksum were right. Only this can get its real name.
@@ -168,7 +220,10 @@ impl Verified {
 
     async fn link(self) -> AppResult<()> {
         let Self(mut file) = self;
-        tokio::fs::hard_link(&file.partial, &file.target).await?;
+        match tokio::fs::hard_link(&file.partial, &file.target).await {
+            Err(e) if has_no_links(&e) => return file.claim_and_rename(),
+            linked => linked?,
+        }
         if !file.was_replaced(&file.partial)? {
             // Some network drives do not delete a file that is open.
             file.ours = None;
@@ -268,6 +323,88 @@ mod tests {
             assert!(published.is_err());
             assert_eq!(target.exists(), after_the_look);
             assert_eq!(std::fs::read(&partial).unwrap(), b"unchecked");
+        }
+    }
+
+    /// A file of seven bytes that has fully arrived, and its checksum. Written past the
+    /// decryption, which is not what these tests are about.
+    async fn received(dir: &Path) -> (FileReassembler, [u8; 32]) {
+        let decryptor = ChunkDecryptor::new(&[8; 32]).unwrap();
+        let mut file = FileReassembler::new(&dir.join("output.txt"), decryptor)
+            .await
+            .unwrap();
+        let open = file.file.as_mut().unwrap();
+        open.write_all(b"payload").await.unwrap();
+        file.checksum.as_mut().unwrap().update(b"payload");
+        file.bytes_written = 7;
+        let mut checksum = StreamingChecksum::new();
+        checksum.update(b"payload");
+        (file, checksum.finalize())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn without_second_names_the_file_gets_its_name_and_a_taken_name_stays() {
+        for taken in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (file, sum) = received(dir.path()).await;
+            let Verified(file) = file.check(&sum, 7).await.unwrap();
+            let target = file.target.clone();
+            if taken {
+                std::fs::write(&target, b"keep me").unwrap();
+            }
+            assert_eq!(file.claim_and_rename().is_err(), taken);
+            let expected: &[u8] = if taken { b"keep me" } else { b"payload" };
+            assert_eq!(std::fs::read(&target).unwrap(), expected);
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn without_second_names_a_replaced_partial_gets_no_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = swapped(dir.path()).await;
+        let (partial, target) = (file.partial.clone(), file.target.clone());
+        assert!(file.claim_and_rename().is_err());
+        assert!(!target.exists());
+        assert_eq!(std::fs::read(&partial).unwrap(), b"unchecked");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn only_a_disk_without_second_names_takes_the_other_way() {
+        let os = std::io::Error::from_raw_os_error;
+        let code = if cfg!(target_os = "macos") { 45 } else { 1 };
+        assert!(has_no_links(&os(code)));
+        for other in [2, 13, 17, 28] {
+            assert!(!has_no_links(&os(other))); // missing, no right, taken, disk full
+        }
+    }
+
+    /// By hand, with a folder on an exFAT or FAT disk in RELAY_STICK.
+    #[tokio::test]
+    #[ignore = "needs a disk without hard links"]
+    async fn saves_to_a_stick() {
+        let stick = std::env::var("RELAY_STICK").expect("RELAY_STICK names a folder there");
+        let dir = tempfile::tempdir_in(stick).unwrap();
+        let (probe, second) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::write(&probe, b"").unwrap();
+        assert!(has_no_links(
+            &std::fs::hard_link(&probe, &second).unwrap_err()
+        ));
+        std::fs::remove_file(&probe).unwrap();
+        for taken in [false, true] {
+            let (file, sum) = received(dir.path()).await;
+            let target = file.target.clone();
+            if taken {
+                std::fs::write(&target, b"keep me").unwrap();
+            }
+            assert_eq!(file.verify(&sum, 7).await.is_err(), taken);
+            let expected: &[u8] = if taken { b"keep me" } else { b"payload" };
+            assert_eq!(std::fs::read(&target).unwrap(), expected);
+            std::fs::remove_file(&target).unwrap();
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
         }
     }
 

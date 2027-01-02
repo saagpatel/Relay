@@ -169,7 +169,7 @@ Relay is a peer-to-peer file transfer application with automatic connection fall
 - **Offer Limits**: File count and metadata size are bounded
 - **Message Length**: peers refuse frames above 4 MiB before authenticating them, and the server refuses peer messages above one frame
 - **Signaling route**: senders use `/ws` (nameplate allocation), receivers `/ws/{nameplate}`; the default client URL is `ws://localhost:8080`
-- **Destination default**: When no save directory is configured, the UI uses `/tmp/relay-received`
+- **Destination default**: When no save directory is configured, the UI asks for one before it connects and keeps the answer as the default
 
 ## Performance Characteristics
 

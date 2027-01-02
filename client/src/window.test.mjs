@@ -38,11 +38,12 @@ after(() => opened.forEach((window) => window.close()));
 const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
 
 /** A freshly started Relay, and what a person can do and find in it. */
-async function openRelay() {
+async function openRelay({ folder = "/pretend/received" } = {}) {
   const page = '<!doctype html><body><div id="root"></div></body>';
   const { window } = new JSDOM(page, { runScripts: "outside-only", url: "http://localhost/" });
   opened.push(window);
   const { document } = window;
+  if (folder) window.localStorage.setItem("relay:defaultSaveDir", folder);
   const callbacks = [];
   const calls = [];
   /** Commands that fail, by name. */
@@ -808,6 +809,56 @@ test("receiving starts with the code, the folder and the server of the click", a
   assert.deepEqual({ ...asked }, {
     code: "7-cabin-crane", saveDir: "/pretend/folder", signalServerUrl: "ws://localhost:8080",
   });
+});
+
+const receives = (relay) => relay.calls.filter(([command]) => command === "start_receive").map(([, args]) => args.saveDir);
+const picks = (relay) => relay.calls.filter(([command]) => command === "plugin:dialog|open").map(([, args]) => args.options);
+
+test("without a folder Relay asks for one before it connects, and only once", async () => {
+  const relay = await openRelay({ folder: "" });
+  relay.answers["plugin:dialog|open"] = null;
+  await enterCode(relay);
+  assert.deepEqual(receives(relay), [], "no answer, no start");
+  assert.equal(relay.field(NUMBER).value, "7", "the code stays");
+  relay.answers["plugin:dialog|open"] = "/pretend/picked ";
+  await relay.press("Connect");
+  assert.deepEqual(receives(relay), ["/pretend/picked "]);
+  assert.ok(relay.has("Connecting to sender..."));
+  assert.deepEqual(picks(relay).map((options) => [options.directory, options.multiple]), [[true, false], [true, false]]);
+  await relay.press("Cancel");
+  await enterCode(relay);
+  assert.deepEqual(receives(relay), ["/pretend/picked ", "/pretend/picked "], "as it was picked, the space too");
+  assert.equal(picks(relay).length, 2, "not asked again");
+  await relay.press("Cancel");
+  await relay.press("Settings");
+  assert.equal(relay.find("#setting-save-dir").value, "/pretend/picked ");
+});
+
+test("a folder picked after the screen was left starts nothing and is not kept", async () => {
+  for (const leave of [(relay) => relay.press("Back"), (relay) => relay.key("Escape")]) {
+    const relay = await openRelay({ folder: "" });
+    relay.answers["plugin:dialog|open"] = "/pretend/picked";
+    let choose;
+    relay.late.set("plugin:dialog|open", new Promise((resolve) => (choose = resolve)));
+    await enterCode(relay);
+    await relay.press("Connect");
+    assert.equal(picks(relay).length, 1, "one question at a time");
+    await leave(relay);
+    await relay.press("Receive");
+    choose();
+    await settle();
+    assert.deepEqual(receives(relay), []);
+    assert.equal(relay.window.localStorage.getItem("relay:defaultSaveDir"), null);
+    assert.ok(relay.field(NUMBER), "the new screen stays");
+  }
+});
+
+test("a folder question that fails says so", async () => {
+  const relay = await openRelay({ folder: "" });
+  relay.refused.add("plugin:dialog|open");
+  await enterCode(relay);
+  assert.deepEqual(receives(relay), []);
+  assert.ok(relay.has("plugin:dialog|open refused"));
 });
 
 test("Settings opened while a start waits end that start, and the next one works", async () => {
